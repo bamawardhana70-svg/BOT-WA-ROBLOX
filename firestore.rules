@@ -1,0 +1,253 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'bamawardhana70@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwnerResource() {
+      return isVerified() && resource != null && existing().ownerId == request.auth.uid;
+    }
+
+    function isValidSpeed(speed) {
+      return speed is string && speed in ['1x', '1.25x', '1.5x', '2x', '3x', '4x'];
+    }
+
+    function isValidPlatform(platform) {
+      return platform is string && platform in ['youtube', 'tiktok'];
+    }
+
+    function isValidWhatsappUser(data) {
+      return data.keys().hasAll(['ownerId', 'waPhone', 'robloxUserId', 'robloxUsername', 'encryptedApiKey', 'keyMasked', 'scopesVerified', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'waPhone', 'robloxUserId', 'robloxUsername', 'robloxDisplayName', 'robloxAvatarUrl', 'encryptedApiKey', 'keyMasked', 'scopesVerified', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.waPhone is string && data.waPhone.size() >= 6 && data.waPhone.size() <= 32 && data.waPhone.matches('^[0-9]{6,20}$')
+        && data.robloxUserId is string && data.robloxUserId.size() >= 1 && data.robloxUserId.size() <= 32 && data.robloxUserId.matches('^[0-9]+$')
+        && data.robloxUsername is string && data.robloxUsername.size() >= 1 && data.robloxUsername.size() <= 64
+        && (!('robloxDisplayName' in data) || (data.robloxDisplayName is string && data.robloxDisplayName.size() <= 64))
+        && (!('robloxAvatarUrl' in data) || (data.robloxAvatarUrl is string && data.robloxAvatarUrl.size() <= 512))
+        && data.encryptedApiKey is string && data.encryptedApiKey.size() >= 16 && data.encryptedApiKey.size() <= 2048
+        && data.keyMasked is string && data.keyMasked.size() >= 4 && data.keyMasked.size() <= 32
+        && data.scopesVerified is bool
+        && data.status is string && data.status in ['active', 'revoked']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUploadQueue(data) {
+      return data.keys().hasAll(['ownerId', 'waPhone', 'batchId', 'sourceUrl', 'platform', 'title', 'speed', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'waPhone', 'batchId', 'sourceUrl', 'platform', 'title', 'speed', 'status', 'operationPath', 'assetId', 'error', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.waPhone is string && data.waPhone.size() >= 6 && data.waPhone.size() <= 32 && data.waPhone.matches('^[0-9]{6,20}$')
+        && isValidId(data.batchId)
+        && data.sourceUrl is string && data.sourceUrl.size() >= 8 && data.sourceUrl.size() <= 512
+        && isValidPlatform(data.platform)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 256
+        && isValidSpeed(data.speed)
+        && data.status is string && data.status in ['WAITING', 'DOWNLOADING', 'PROCESSING SPEED', 'UPLOADING', 'ROBLOX PROCESSING', 'SUCCESS', 'FAILED']
+        && (!('operationPath' in data) || (data.operationPath is string && data.operationPath.size() <= 256))
+        && (!('assetId' in data) || (data.assetId is string && data.assetId.size() <= 64))
+        && (!('error' in data) || (data.error is string && data.error.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUploadHistory(data) {
+      return data.keys().hasAll(['ownerId', 'waPhone', 'title', 'sourceUrl', 'platform', 'speed', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'waPhone', 'title', 'assetId', 'operationPath', 'sourceUrl', 'platform', 'speed', 'robloxUserId', 'status', 'error', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.waPhone is string && data.waPhone.size() >= 6 && data.waPhone.size() <= 32 && data.waPhone.matches('^[0-9]{6,20}$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 256
+        && (!('assetId' in data) || (data.assetId is string && data.assetId.size() <= 64))
+        && (!('operationPath' in data) || (data.operationPath is string && data.operationPath.size() <= 256))
+        && data.sourceUrl is string && data.sourceUrl.size() >= 8 && data.sourceUrl.size() <= 512
+        && isValidPlatform(data.platform)
+        && isValidSpeed(data.speed)
+        && (!('robloxUserId' in data) || (data.robloxUserId is string && data.robloxUserId.size() <= 32))
+        && data.status is string && data.status in ['SUCCESS', 'FAILED']
+        && (!('error' in data) || (data.error is string && data.error.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMusicLibrary(data) {
+      return data.keys().hasAll(['ownerId', 'waPhone', 'title', 'assetId', 'sourceUrl', 'platform', 'speed', 'robloxUserId', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'waPhone', 'title', 'assetId', 'sourceUrl', 'platform', 'speed', 'robloxUserId', 'moderationStatus', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.waPhone is string && data.waPhone.size() >= 6 && data.waPhone.size() <= 32 && data.waPhone.matches('^[0-9]{6,20}$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 256
+        && data.assetId is string && data.assetId.size() >= 1 && data.assetId.size() <= 64
+        && data.sourceUrl is string && data.sourceUrl.size() >= 8 && data.sourceUrl.size() <= 512
+        && isValidPlatform(data.platform)
+        && isValidSpeed(data.speed)
+        && data.robloxUserId is string && data.robloxUserId.size() >= 1 && data.robloxUserId.size() <= 32
+        && (!('moderationStatus' in data) || (data.moderationStatus is string && data.moderationStatus.size() <= 64))
+        && data.status is string && data.status in ['SUCCESS', 'FAILED']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWhatsappSession(data) {
+      return data.keys().hasAll(['ownerId', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'phoneNumber', 'status', 'workerLockId', 'lastHeartbeat', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32))
+        && data.status is string && data.status in ['DISCONNECTED', 'PAIRING_PENDING', 'CONNECTING', 'CONNECTED', 'RECONNECTING', 'LOGGED_OUT']
+        && (!('workerLockId' in data) || (data.workerLockId is string && data.workerLockId.size() <= 128))
+        && (!('lastHeartbeat' in data) || (data.lastHeartbeat is string && data.lastHeartbeat.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppSettings(data) {
+      return data.keys().hasAll(['ownerId', 'maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'robloxDescription', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'robloxDescription', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.maxLinksPerBatch is int && data.maxLinksPerBatch >= 1 && data.maxLinksPerBatch <= 20
+        && data.maxConcurrentConversions is int && data.maxConcurrentConversions >= 1 && data.maxConcurrentConversions <= 4
+        && data.maxAudioDurationSec is int && data.maxAudioDurationSec >= 30 && data.maxAudioDurationSec <= 1200
+        && data.maxFileSizeMb is int && data.maxFileSizeMb >= 1 && data.maxFileSizeMb <= 50
+        && isValidSpeed(data.defaultSpeed)
+        && data.robloxDescription is string && data.robloxDescription.size() <= 256
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBotLog(data) {
+      return data.keys().hasAll(['ownerId', 'level', 'category', 'message', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'level', 'category', 'message', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.level is string && data.level in ['INFO', 'WARN', 'ERROR']
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 64
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 1024
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && request.auth.uid == adminId;
+      allow list, write: if false;
+    }
+
+    match /whatsapp_users/{waId} {
+      allow get: if isValidId(waId) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(waId) && isValidWhatsappUser(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(waId) && isValidWhatsappUser(incoming()) && (isOwnerResource() || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['robloxUserId', 'robloxUsername', 'robloxDisplayName', 'robloxAvatarUrl', 'encryptedApiKey', 'keyMasked', 'scopesVerified', 'status', 'updatedAt']);
+      allow delete: if isValidId(waId) && (isOwnerResource() || isAdmin());
+    }
+
+    match /upload_queues/{queueId} {
+      allow get: if isValidId(queueId) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(queueId) && isValidUploadQueue(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(queueId) && isValidUploadQueue(incoming()) && (isOwnerResource() || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && !(existing().status in ['SUCCESS', 'FAILED'] && !isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['speed', 'status', 'operationPath', 'assetId', 'error', 'title', 'updatedAt']);
+      allow delete: if isValidId(queueId) && (isOwnerResource() || isAdmin());
+    }
+
+    match /upload_history/{historyId} {
+      allow get: if isValidId(historyId) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(historyId) && isValidUploadHistory(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(historyId) && isValidUploadHistory(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assetId', 'error', 'updatedAt']);
+      allow delete: if isValidId(historyId) && (isOwnerResource() || isAdmin());
+    }
+
+    match /music_library/{trackId} {
+      allow get: if isValidId(trackId) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(trackId) && isValidMusicLibrary(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(trackId) && isValidMusicLibrary(incoming()) && (isOwnerResource() || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'moderationStatus', 'status', 'updatedAt']);
+      allow delete: if isValidId(trackId) && (isOwnerResource() || isAdmin());
+    }
+
+    match /whatsapp_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isValidId(sessionId) && isValidWhatsappSession(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(sessionId) && isValidWhatsappSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['phoneNumber', 'status', 'workerLockId', 'lastHeartbeat', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(sessionId);
+    }
+
+    match /app_settings/{settingId} {
+      allow get: if isValidId(settingId) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isValidId(settingId) && isValidAppSettings(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(settingId) && isValidAppSettings(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'robloxDescription', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /bot_logs/{logId} {
+      allow get: if isValidId(logId) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isValidId(logId) && isValidBotLog(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+  }
+}

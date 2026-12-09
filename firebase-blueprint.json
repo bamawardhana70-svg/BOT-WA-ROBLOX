@@ -1,0 +1,162 @@
+{
+  "entities": {
+    "WhatsappUser": {
+      "title": "WhatsappUser",
+      "description": "Linked WhatsApp user with encrypted Roblox Open Cloud credentials.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "waPhone": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[0-9]{6,20}$" },
+        "robloxUserId": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[0-9]+$" },
+        "robloxUsername": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "robloxDisplayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "robloxAvatarUrl": { "type": "string", "maxLength": 512 },
+        "encryptedApiKey": { "type": "string", "minLength": 16, "maxLength": 2048 },
+        "keyMasked": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "scopesVerified": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "waPhone", "robloxUserId", "robloxUsername", "encryptedApiKey", "keyMasked", "scopesVerified", "status", "createdAt", "updatedAt"]
+    },
+    "UploadQueueItem": {
+      "title": "UploadQueueItem",
+      "description": "Active or completed track processing job in a user upload batch.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "waPhone": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[0-9]{6,20}$" },
+        "batchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceUrl": { "type": "string", "minLength": 8, "maxLength": 512 },
+        "platform": { "type": "string", "enum": ["youtube", "tiktok"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "speed": { "type": "string", "enum": ["1x", "1.25x", "1.5x", "2x", "3x", "4x"] },
+        "status": { "type": "string", "enum": ["WAITING", "DOWNLOADING", "PROCESSING SPEED", "UPLOADING", "ROBLOX PROCESSING", "SUCCESS", "FAILED"] },
+        "operationPath": { "type": "string", "maxLength": 256 },
+        "assetId": { "type": "string", "maxLength": 64 },
+        "error": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "waPhone", "batchId", "sourceUrl", "platform", "title", "speed", "status", "createdAt", "updatedAt"]
+    },
+    "UploadHistoryItem": {
+      "title": "UploadHistoryItem",
+      "description": "Completed or failed Roblox audio upload record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "waPhone": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[0-9]{6,20}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "assetId": { "type": "string", "maxLength": 64 },
+        "operationPath": { "type": "string", "maxLength": 256 },
+        "sourceUrl": { "type": "string", "minLength": 8, "maxLength": 512 },
+        "platform": { "type": "string", "enum": ["youtube", "tiktok"] },
+        "speed": { "type": "string", "enum": ["1x", "1.25x", "1.5x", "2x", "3x", "4x"] },
+        "robloxUserId": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["SUCCESS", "FAILED"] },
+        "error": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "waPhone", "title", "sourceUrl", "platform", "speed", "status", "createdAt", "updatedAt"]
+    },
+    "MusicLibraryItem": {
+      "title": "MusicLibraryItem",
+      "description": "Successfully uploaded Roblox Audio asset saved in user library.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "waPhone": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[0-9]{6,20}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "assetId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "sourceUrl": { "type": "string", "minLength": 8, "maxLength": 512 },
+        "platform": { "type": "string", "enum": ["youtube", "tiktok"] },
+        "speed": { "type": "string", "enum": ["1x", "1.25x", "1.5x", "2x", "3x", "4x"] },
+        "robloxUserId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "moderationStatus": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["SUCCESS", "FAILED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "waPhone", "title", "assetId", "sourceUrl", "platform", "speed", "robloxUserId", "status", "createdAt", "updatedAt"]
+    },
+    "WhatsappSessionState": {
+      "title": "WhatsappSessionState",
+      "description": "WhatsApp Linked Devices session metadata and worker lock state.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phoneNumber": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["DISCONNECTED", "PAIRING_PENDING", "CONNECTING", "CONNECTED", "RECONNECTING", "LOGGED_OUT"] },
+        "workerLockId": { "type": "string", "maxLength": 128 },
+        "lastHeartbeat": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "status", "createdAt", "updatedAt"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global operational limits and audio defaults for BAXDEV WA MUSIC UPLOADER.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "maxLinksPerBatch": { "type": "integer" },
+        "maxConcurrentConversions": { "type": "integer" },
+        "maxAudioDurationSec": { "type": "integer" },
+        "maxFileSizeMb": { "type": "integer" },
+        "defaultSpeed": { "type": "string", "enum": ["1x", "1.25x", "1.5x", "2x", "3x", "4x"] },
+        "robloxDescription": { "type": "string", "maxLength": 256 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "maxLinksPerBatch", "maxConcurrentConversions", "maxAudioDurationSec", "maxFileSizeMb", "defaultSpeed", "robloxDescription", "createdAt", "updatedAt"]
+    },
+    "BotLogEntry": {
+      "title": "BotLogEntry",
+      "description": "Sanitized operational or error log entry without secrets.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "level": { "type": "string", "enum": ["INFO", "WARN", "ERROR"] },
+        "category": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "level", "category", "message", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/whatsapp_users/{waId}": {
+      "schema": { "$ref": "#/entities/WhatsappUser" },
+      "description": "Linked WhatsApp accounts and encrypted Roblox credentials."
+    },
+    "/upload_queues/{queueId}": {
+      "schema": { "$ref": "#/entities/UploadQueueItem" },
+      "description": "Active and recent upload queue items."
+    },
+    "/upload_history/{historyId}": {
+      "schema": { "$ref": "#/entities/UploadHistoryItem" },
+      "description": "Historical upload attempts and outcomes."
+    },
+    "/music_library/{trackId}": {
+      "schema": { "$ref": "#/entities/MusicLibraryItem" },
+      "description": "Saved Roblox Audio library items per user."
+    },
+    "/whatsapp_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/WhatsappSessionState" },
+      "description": "WhatsApp Baileys connection state metadata."
+    },
+    "/app_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Admin-configurable limits and defaults."
+    },
+    "/bot_logs/{logId}": {
+      "schema": { "$ref": "#/entities/BotLogEntry" },
+      "description": "Sanitized system and error logs."
+    }
+  }
+}

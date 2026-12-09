@@ -1,0 +1,6 @@
+{
+  "name": "BAXDEV WA MUSIC UPLOADER",
+  "description": "WhatsApp Linked Devices bot with 8-digit Pairing Code, Roblox Open Cloud Audio Uploader, YouTube/TikTok Downloader, FFmpeg Playback Speed, and Liquid Glass Admin Dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
