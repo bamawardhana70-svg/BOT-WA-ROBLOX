@@ -418,6 +418,234 @@ export async function uploadAudioToRoblox(params: {
   };
 }
 
+export async function uploadImageToRoblox(params: {
+  apiKey: string;
+  userId?: string;
+  groupId?: string;
+  displayName: string;
+  description: string;
+  pngBuffer: Buffer;
+  filename: string;
+  assetType?: 'Image' | 'Decal';
+}): Promise<RobloxUploadResult> {
+  const creator = params.groupId
+    ? { groupId: params.groupId }
+    : { userId: params.userId };
+
+  const requestPayload = {
+    assetType: params.assetType || 'Image',
+    displayName: params.displayName.slice(0, 50),
+    description: params.description.slice(0, 1000),
+    creationContext: {
+      creator,
+    },
+  };
+
+  const formData = new FormData();
+  formData.append('request', JSON.stringify(requestPayload));
+  const imgBlob = new Blob([new Uint8Array(params.pngBuffer)], { type: 'image/png' });
+  formData.append('fileContent', imgBlob, params.filename);
+
+  const resp = await fetchWithTimeout(
+    'https://apis.roblox.com/assets/v1/assets',
+    {
+      method: 'POST',
+      headers: {
+        'x-api-key': params.apiKey,
+      },
+      body: formData,
+    },
+    60_000,
+  );
+
+  const text = await resp.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // raw text
+  }
+
+  if (!resp.ok) {
+    const errMsg =
+      (json.message as string) ||
+      ((json.error as Record<string, unknown>)?.message as string) ||
+      text.slice(0, 240) ||
+      `HTTP ${resp.status}`;
+    throw new Error(`Roblox Image Upload failed (HTTP ${resp.status}): ${errMsg}`);
+  }
+
+  const operationPath = String(json.path || '');
+  const done = Boolean(json.done);
+  const responseObj = json.response as Record<string, unknown> | undefined;
+  const assetId = responseObj?.assetId ? String(responseObj.assetId) : undefined;
+  const errorObj = json.error as Record<string, unknown> | undefined;
+  const errorMsg = errorObj?.message ? String(errorObj.message) : undefined;
+
+  if (!operationPath && !assetId) {
+    throw new Error('Roblox returned empty operation path');
+  }
+
+  return {
+    operationPath,
+    done,
+    assetId,
+    error: errorMsg,
+  };
+}
+
+export async function uploadModelToRoblox(params: {
+  apiKey: string;
+  userId?: string;
+  groupId?: string;
+  displayName: string;
+  description: string;
+  glbBuffer: Buffer;
+  filename: string;
+}): Promise<RobloxUploadResult> {
+  const creator = params.groupId
+    ? { groupId: params.groupId }
+    : { userId: params.userId };
+
+  const requestPayload = {
+    assetType: 'Model',
+    displayName: params.displayName.slice(0, 50),
+    description: params.description.slice(0, 1000),
+    creationContext: {
+      creator,
+    },
+  };
+
+  const formData = new FormData();
+  formData.append('request', JSON.stringify(requestPayload));
+  const modelBlob = new Blob([new Uint8Array(params.glbBuffer)], { type: 'model/gltf-binary' });
+  formData.append('fileContent', modelBlob, params.filename);
+
+  const resp = await fetchWithTimeout(
+    'https://apis.roblox.com/assets/v1/assets',
+    {
+      method: 'POST',
+      headers: {
+        'x-api-key': params.apiKey,
+      },
+      body: formData,
+    },
+    60_000,
+  );
+
+  const text = await resp.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // raw text
+  }
+
+  if (!resp.ok) {
+    const errMsg =
+      (json.message as string) ||
+      ((json.error as Record<string, unknown>)?.message as string) ||
+      text.slice(0, 240) ||
+      `HTTP ${resp.status}`;
+    throw new Error(`Roblox 3D Model Upload failed (HTTP ${resp.status}): ${errMsg}`);
+  }
+
+  const operationPath = String(json.path || '');
+  const done = Boolean(json.done);
+  const responseObj = json.response as Record<string, unknown> | undefined;
+  const assetId = responseObj?.assetId ? String(responseObj.assetId) : undefined;
+  const errorObj = json.error as Record<string, unknown> | undefined;
+  const errorMsg = errorObj?.message ? String(errorObj.message) : undefined;
+
+  if (!operationPath && !assetId) {
+    throw new Error('Roblox returned empty operation path');
+  }
+
+  return {
+    operationPath,
+    done,
+    assetId,
+    error: errorMsg,
+  };
+}
+
+export async function uploadMeshToRoblox(params: {
+  apiKey: string;
+  userId?: string;
+  groupId?: string;
+  displayName: string;
+  description: string;
+  meshBuffer: Buffer;
+  filename: string;
+}): Promise<RobloxUploadResult> {
+  const creator = params.groupId
+    ? { groupId: params.groupId }
+    : { userId: params.userId };
+
+  const requestPayload = {
+    assetType: 'Mesh',
+    displayName: params.displayName.slice(0, 50),
+    description: params.description.slice(0, 1000),
+    creationContext: {
+      creator,
+    },
+  };
+
+  const formData = new FormData();
+  formData.append('request', JSON.stringify(requestPayload));
+  const meshBlob = new Blob([new Uint8Array(params.meshBuffer)], {
+    type: 'model/x-file-mesh-data',
+  });
+  formData.append('fileContent', meshBlob, params.filename);
+
+  const resp = await fetchWithTimeout(
+    'https://apis.roblox.com/assets/v1/assets',
+    {
+      method: 'POST',
+      headers: {
+        'x-api-key': params.apiKey,
+      },
+      body: formData,
+    },
+    60_000,
+  );
+
+  const text = await resp.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // raw text
+  }
+
+  if (!resp.ok) {
+    const errMsg =
+      (json.message as string) ||
+      ((json.error as Record<string, unknown>)?.message as string) ||
+      text.slice(0, 240) ||
+      `HTTP ${resp.status}`;
+    throw new Error(`Roblox Mesh Upload failed (HTTP ${resp.status}): ${errMsg}`);
+  }
+
+  const operationPath = String(json.path || '');
+  const done = Boolean(json.done);
+  const responseObj = json.response as Record<string, unknown> | undefined;
+  const assetId = responseObj?.assetId ? String(responseObj.assetId) : undefined;
+  const errorObj = json.error as Record<string, unknown> | undefined;
+  const errorMsg = errorObj?.message ? String(errorObj.message) : undefined;
+
+  if (!operationPath && !assetId) {
+    throw new Error('Roblox returned empty operation path');
+  }
+
+  return {
+    operationPath,
+    done,
+    assetId,
+    error: errorMsg,
+  };
+}
+
 export async function getRobloxOperationStatus(
   apiKey: string,
   operationPath: string,
@@ -531,3 +759,4 @@ export async function grantRobloxAssetPermission(params: {
   }
   return resp.json();
 }
+

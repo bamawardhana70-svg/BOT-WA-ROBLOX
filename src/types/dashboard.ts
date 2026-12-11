@@ -1,5 +1,5 @@
 export type PlaybackSpeed = '1x' | '1.25x' | '1.5x' | '2x' | '3x' | '4x';
-export type MediaPlatform = 'youtube' | 'tiktok';
+export type MediaPlatform = 'youtube' | 'tiktok' | 'image' | 'mesh';
 
 export type QueueStatus =
   | 'WAITING'
@@ -122,8 +122,36 @@ export interface AppSettings {
   xyloServers?: string;
   ytBackendUrl?: string;
   hasTheresavApiKey?: boolean;
+  theresavKeyMasked?: string;
   hasYtBackendSecret?: boolean;
+  ytBackendSecretMasked?: string;
+  hasDefaultRobloxApiKey?: boolean;
+  defaultRobloxKeyMasked?: string;
+  defaultRobloxUsername?: string;
+  defaultRobloxUserId?: string;
   updatedAt: string;
+}
+
+export interface ServerStorageStatus {
+  storageDir: string;
+  vaultFileExists: boolean;
+  backupFileExists: boolean;
+  vaultSizeBytes: number;
+  recentMediaCacheExists: boolean;
+  lastSavedAt: string | null;
+  counts: {
+    usersWithApiKey: number;
+    vipUsers: number;
+    bannedPhones: number;
+    baileysAuthKeys: number;
+    baileysCredsSaved: boolean;
+    history: number;
+    library: number;
+    queues: number;
+    dailyUsageRecords: number;
+    logs: number;
+    providerKeysSaved: string[];
+  };
 }
 
 export interface BotLogEntry {
@@ -146,6 +174,8 @@ export interface DashboardStateResponse {
     libraryCount: number;
   };
   users: WhatsappUserRecord[];
+  vipUsers?: VipUserRecord[];
+  bannedPhones?: string[];
   queues: UploadQueueItem[];
   history: UploadHistoryItem[];
   library: MusicLibraryItem[];
@@ -155,6 +185,8 @@ export interface DashboardStateResponse {
     uptimeSec: number;
     ffmpeg: { available: boolean; version: string };
     environment: string;
+    vaultEmpty?: boolean;
+    storage?: ServerStorageStatus;
     envConfigured: {
       theresavApiKey: boolean;
       sessionEncryptionKey: boolean;

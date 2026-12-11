@@ -5,7 +5,8 @@ import path from 'node:path';
 import express from 'express';
 import { verifyFfmpegAvailable } from './src/server/audio/ffmpeg.js';
 import { whatsappBot } from './src/server/bot/whatsapp.js';
-import { store } from './src/server/database/store.js';
+import { firestoreMirror } from './src/server/database/firestoreMirror.js';
+import { normalizeWaPhone, store } from './src/server/database/store.js';
 import { resolveTikTokAudio } from './src/server/downloader/tiktok.js';
 import { resolveYoutubeAudio } from './src/server/downloader/youtube.js';
 import { cancelUserQueue, enqueueUploadBatch, resumePendingRobloxOperations } from './src/server/queue/worker.js';
@@ -16,13 +17,20 @@ import {
   validateRobloxApiKey,
 } from './src/server/roblox/api.js';
 import {
+  issueOperatorToken,
   rateLimit,
   requireAdminAuth,
   validatePlatformMediaUrl,
   verifyFirebaseIdToken,
+  verifyOperatorToken,
   type AuthedRequest,
 } from './src/server/security/authMiddleware.js';
-import { encryptSecret, hasConfiguredEncryptionKey, maskApiKey } from './src/server/security/encryption.js';
+import {
+  decryptSecret,
+  encryptSecret,
+  hasConfiguredEncryptionKey,
+  maskApiKey,
+} from './src/server/security/encryption.js';
 import type { PlaybackSpeed } from './src/server/types.js';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -61,6 +69,30 @@ async function startServer(): Promise<void> {
         sessionEncryptionKey: hasConfiguredEncryptionKey(),
         customYtBackend: Boolean(process.env.YT_BACKEND_URL?.trim() || store.getSettings().ytBackendUrl?.trim()),
       },
+      storage: store.getServerStorageStatus(),
+    });
+  });
+
+  // Operator session endpoints (no Google login gate required; optional ADMIN_PASSCODE)
+  app.get('/api/auth/mode', (_req, res) => {
+    res.json({ passcodeRequired: Boolean(process.env.ADMIN_PASSCODE?.trim()) });
+  });
+
+  app.post('/api/auth/operator', rateLimit(60_000, 30), (req, res) => {
+    const configuredPasscode = process.env.ADMIN_PASSCODE?.trim();
+    if (configuredPasscode) {
+      const provided = String(req.body?.passcode || '').trim();
+      const expectedDigest = crypto.createHash('sha256').update(configuredPasscode).digest();
+      const providedDigest = crypto.createHash('sha256').update(provided).digest();
+      if (!provided || !crypto.timingSafeEqual(expectedDigest, providedDigest)) {
+        res.status(401).json({ error: 'Invalid admin passcode', passcodeRequired: true });
+        return;
+      }
+    }
+    res.json({
+      ok: true,
+      token: issueOperatorToken(),
+      passcodeRequired: Boolean(configuredPasscode),
     });
   });
 
@@ -107,6 +139,8 @@ async function startServer(): Promise<void> {
         uptimeSec: Math.floor((Date.now() - bootTime) / 1000),
         ffmpeg: ffmpegStatus,
         environment: NODE_ENV,
+        vaultEmpty: store.isVaultEmptyForRestore(),
+        storage: store.getServerStorageStatus(),
         envConfigured: {
           theresavApiKey: Boolean(store.getTheresavApiKey()),
           sessionEncryptionKey: hasConfiguredEncryptionKey(),
@@ -117,6 +151,111 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.get('/api/storage/status', requireAdminAuth, (_req, res) => {
+    res.json({
+      ok: true,
+      storage: store.getServerStorageStatus(),
+    });
+  });
+
+  app.post('/api/storage/flush', requireAdminAuth, (_req, res) => {
+    whatsappBot.flushRecentMediaCache();
+    store.flushPendingSave();
+    const storage = store.getServerStorageStatus();
+    store.addLog(
+      'INFO',
+      'SERVER_STORAGE',
+      `Flushed all vault state & API keys to hosting disk (${storage.vaultSizeBytes} bytes, ${storage.counts.usersWithApiKey} user keys, ${storage.counts.providerKeysSaved.length} provider keys)`,
+    );
+    res.json({ ok: true, storage });
+  });
+
+  app.post('/api/auth/firebase-sync', requireAdminAuth, (req: AuthedRequest, res) => {
+    if (req.user?.idToken && req.user?.uid) {
+      firestoreMirror.setAdminAuth(req.user.idToken, req.user.uid);
+    }
+    res.json({
+      ok: true,
+      cloudMirrorActive: firestoreMirror.hasActiveAuth(),
+    });
+  });
+
+  app.get('/api/state/backup', requireAdminAuth, (_req, res) => {
+    const vaultChunk = store.exportVaultStateForCloudChunks();
+    res.json({
+      ok: true,
+      isEmpty: store.isVaultEmptyForRestore(),
+      users: store.getRawUsersForSync(),
+      vipUsers: store.listVips(),
+      bannedPhones: store.listBanned(),
+      encryptedVaultPayload: vaultChunk.encryptedPayload,
+      vaultChecksum: vaultChunk.checksum,
+    });
+  });
+
+  app.post('/api/state/restore', requireAdminAuth, (req, res) => {
+    try {
+      const restored = store.restoreFromFirebaseBackup(req.body || {});
+      if (store.hasBaileysCreds() && store.getSessionInfo().status === 'DISCONNECTED') {
+        void whatsappBot.autoRestoreIfRegistered();
+      }
+      res.json({ ok: true, restored, hasBaileysCreds: store.hasBaileysCreds() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed' });
+    }
+  });
+
+  app.get('/api/state/snapshot-encrypted', requireAdminAuth, (_req, res) => {
+    res.json({
+      ok: true,
+      ...store.exportFullEncryptedSnapshot(),
+    });
+  });
+
+  app.post('/api/state/restore-encrypted', requireAdminAuth, (req, res) => {
+    try {
+      const encryptedSnapshot = String(req.body?.encryptedSnapshot || '');
+      if (!encryptedSnapshot) {
+        res.status(400).json({ error: 'encryptedSnapshot is required' });
+        return;
+      }
+      const restored = store.importFullEncryptedSnapshot(encryptedSnapshot);
+      if (store.hasBaileysCreds() && store.getSessionInfo().status === 'DISCONNECTED') {
+        void whatsappBot.autoRestoreIfRegistered();
+      }
+      res.json({ ok: true, restored, hasBaileysCreds: store.hasBaileysCreds() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Encrypted restore failed' });
+    }
+  });
+
+  app.post('/api/vip', requireAdminAuth, (req, res) => {
+    try {
+      const waPhone = String(req.body?.waPhone || '').replace(/\D/g, '');
+      const daysRaw = req.body?.days;
+      const days =
+        daysRaw === 0 || daysRaw === '0' || daysRaw === null || daysRaw === ''
+          ? 0
+          : Math.max(1, Number.parseInt(String(daysRaw), 10) || 30);
+      const record = store.addVip(waPhone, days, 'dashboard-admin');
+      store.addLog('INFO', 'VIP_ADMIN', `Dashboard added VIP +${record.waPhone} (${days === 0 ? 'permanent' : `${days}d`})`);
+      res.json({ ok: true, vip: record });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to add VIP' });
+    }
+  });
+
+  app.delete('/api/vip/:waPhone', requireAdminAuth, (req, res) => {
+    const waPhone = String(req.params.waPhone || '').replace(/\D/g, '');
+    const removed = store.removeVip(waPhone);
+    if (!removed) {
+      res.status(404).json({ error: 'VIP record not found' });
+      return;
+    }
+    store.addLog('INFO', 'VIP_ADMIN', `Dashboard removed VIP +${waPhone}`);
+    res.json({ ok: true });
+  });
+
   // WhatsApp Pairing Code & Connection Controls (NO QR CODE)
   app.post(
     '/api/whatsapp/connect',
@@ -124,7 +263,7 @@ async function startServer(): Promise<void> {
     rateLimit(60_000, 10),
     async (req, res) => {
       try {
-        const phoneNumber = String(req.body?.phoneNumber || '').replace(/\D/g, '');
+        const phoneNumber = normalizeWaPhone(String(req.body?.phoneNumber || ''));
         const forceFreshPairing = Boolean(req.body?.forceFreshPairing);
         const session = await whatsappBot.connect(phoneNumber, forceFreshPairing);
         res.json({ ok: true, session });
@@ -184,8 +323,15 @@ async function startServer(): Promise<void> {
     rateLimit(60_000, 20),
     async (req, res) => {
       try {
-        const usernameOrId = String(req.body?.usernameOrId || '').trim();
-        const apiKey = String(req.body?.apiKey || '').trim();
+        const savedSettings = store.getSettings();
+        const usernameOrId = String(
+          req.body?.usernameOrId || savedSettings.defaultRobloxUsername || savedSettings.defaultRobloxUserId || '',
+        ).trim();
+        const useSavedKey = Boolean(req.body?.useSavedKey);
+        const providedKey = String(req.body?.apiKey || '').trim();
+        const apiKey = providedKey || (useSavedKey ? store.getDefaultRobloxApiKey() : '');
+        const saveToServer = Boolean(req.body?.saveToServer);
+
         if (!usernameOrId || !apiKey) {
           res.status(400).json({ error: 'Username/User ID and Roblox API Key are required' });
           return;
@@ -194,11 +340,28 @@ async function startServer(): Promise<void> {
           resolveRobloxUser(usernameOrId),
           validateRobloxApiKey(apiKey),
         ]);
+
+        let savedOnServer = false;
+        if (saveToServer) {
+          store.setProviderSecrets({
+            defaultRobloxApiKey: apiKey,
+            defaultRobloxUserId: profile.id,
+            defaultRobloxUsername: profile.name,
+          });
+          store.addLog(
+            'INFO',
+            'ROBLOX_KEY_SAVED',
+            `Saved default Roblox Open Cloud API key on hosting server for @${profile.name} (${profile.id})`,
+          );
+          savedOnServer = true;
+        }
+
         res.json({
           ok: true,
           profile,
           validation,
           keyMasked: maskApiKey(apiKey),
+          savedOnServer,
         });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Validation failed' });
@@ -267,19 +430,28 @@ async function startServer(): Promise<void> {
 
   app.post('/api/roblox/inspect', requireAdminAuth, async (req, res) => {
     try {
-      const waPhone = String(req.body?.waPhone || '').replace(/\D/g, '');
+      const rawPhone = String(req.body?.waPhone || '').trim();
       const assetId = String(req.body?.assetId || '').trim();
-      const user = store.getUserByPhone(waPhone);
-      if (!user) {
-        res.status(404).json({ error: 'Linked WhatsApp user not found' });
-        return;
-      }
       if (!/^\d+$/.test(assetId)) {
         res.status(400).json({ error: 'Numeric Asset ID required' });
         return;
       }
-      const { decryptSecret } = await import('./src/server/security/encryption.js');
-      const apiKey = decryptSecret(user.encryptedApiKey);
+      let apiKey = '';
+      if (rawPhone === '__server_default__') {
+        apiKey = store.getDefaultRobloxApiKey();
+        if (!apiKey) {
+          res.status(404).json({ error: 'Default Roblox API key is not saved on hosting server' });
+          return;
+        }
+      } else {
+        const waPhone = rawPhone.replace(/\D/g, '');
+        const user = store.getUserByPhone(waPhone);
+        if (!user) {
+          res.status(404).json({ error: 'Linked WhatsApp user not found' });
+          return;
+        }
+        apiKey = decryptSecret(user.encryptedApiKey);
+      }
       const asset = await inspectRobloxAsset(apiKey, assetId);
       res.json({ ok: true, asset });
     } catch (err) {
@@ -289,22 +461,31 @@ async function startServer(): Promise<void> {
 
   app.patch('/api/roblox/permissions', requireAdminAuth, async (req, res) => {
     try {
-      const waPhone = String(req.body?.waPhone || '').replace(/\D/g, '');
+      const rawPhone = String(req.body?.waPhone || '').trim();
       const assetId = String(req.body?.assetId || '').trim();
       const universeId = String(req.body?.universeId || '').trim();
       const action = req.body?.action === 'Edit' ? 'Edit' : 'Use';
 
-      const user = store.getUserByPhone(waPhone);
-      if (!user) {
-        res.status(404).json({ error: 'Linked WhatsApp user not found' });
-        return;
-      }
       if (!/^\d+$/.test(assetId) || !/^\d+$/.test(universeId)) {
         res.status(400).json({ error: 'Numeric Asset ID and Universe ID are required' });
         return;
       }
-      const { decryptSecret } = await import('./src/server/security/encryption.js');
-      const apiKey = decryptSecret(user.encryptedApiKey);
+      let apiKey = '';
+      if (rawPhone === '__server_default__') {
+        apiKey = store.getDefaultRobloxApiKey();
+        if (!apiKey) {
+          res.status(404).json({ error: 'Default Roblox API key is not saved on hosting server' });
+          return;
+        }
+      } else {
+        const waPhone = rawPhone.replace(/\D/g, '');
+        const user = store.getUserByPhone(waPhone);
+        if (!user) {
+          res.status(404).json({ error: 'Linked WhatsApp user not found' });
+          return;
+        }
+        apiKey = decryptSecret(user.encryptedApiKey);
+      }
       const result = await grantRobloxAssetPermission({ apiKey, assetId, universeId, action });
       res.json({ ok: true, result });
     } catch (err) {
@@ -469,15 +650,36 @@ async function startServer(): Promise<void> {
     const maxAudioDurationSec = Math.min(1200, Math.max(30, Number(body.maxAudioDurationSec || 420)));
     const maxFileSizeMb = Math.min(50, Math.max(1, Number(body.maxFileSizeMb || 20)));
     const defaultSpeed = VALID_SPEEDS.has(body.defaultSpeed) ? body.defaultSpeed : '1x';
+    const freeDailyLimit = Math.min(500, Math.max(1, Number(body.freeDailyLimit || store.getSettings().freeDailyLimit || 10)));
+    const botMode =
+      body.botMode === 'vip' || body.botMode === 'owner' || body.botMode === 'public'
+        ? body.botMode
+        : store.getSettings().botMode || 'public';
     const robloxDescription = String(body.robloxDescription || 'Uploaded via BAXDEV WA Music Uploader').slice(0, 256);
     const xyloServers = String(body.xyloServers || 'server1,server2,server3').slice(0, 128);
     const ytBackendUrl = String(body.ytBackendUrl || '').trim().slice(0, 256);
 
-    if (typeof body.theresavApiKey === 'string' && body.theresavApiKey.trim()) {
+    if (body.clearTheresavApiKey) {
+      store.setProviderSecrets({ clearTheresavApiKey: true });
+    } else if (typeof body.theresavApiKey === 'string' && body.theresavApiKey.trim()) {
       store.setProviderSecrets({ theresavApiKey: body.theresavApiKey.trim() });
     }
-    if (typeof body.ytBackendSecret === 'string' && body.ytBackendSecret.trim()) {
+
+    if (body.clearYtBackendSecret) {
+      store.setProviderSecrets({ clearYtBackendSecret: true });
+    } else if (typeof body.ytBackendSecret === 'string' && body.ytBackendSecret.trim()) {
       store.setProviderSecrets({ ytBackendSecret: body.ytBackendSecret.trim() });
+    }
+
+    if (body.clearDefaultRobloxApiKey) {
+      store.setProviderSecrets({ clearDefaultRobloxApiKey: true });
+    } else if (typeof body.defaultRobloxApiKey === 'string' && body.defaultRobloxApiKey.trim()) {
+      store.setProviderSecrets({
+        defaultRobloxApiKey: body.defaultRobloxApiKey.trim(),
+        ...(typeof body.defaultRobloxUsername === 'string' && body.defaultRobloxUsername.trim()
+          ? { defaultRobloxUsername: body.defaultRobloxUsername.trim() }
+          : {}),
+      });
     }
 
     const updated = store.updateSettings({
@@ -486,11 +688,13 @@ async function startServer(): Promise<void> {
       maxAudioDurationSec,
       maxFileSizeMb,
       defaultSpeed,
+      freeDailyLimit,
+      botMode,
       robloxDescription,
       xyloServers,
       ytBackendUrl,
     });
-    res.json({ ok: true, settings: updated });
+    res.json({ ok: true, settings: updated, storage: store.getServerStorageStatus() });
   });
 
   app.delete('/api/logs', requireAdminAuth, (_req, res) => {
@@ -507,7 +711,19 @@ async function startServer(): Promise<void> {
         res.status(401).json({ authenticated: false });
         return;
       }
-      const user = await verifyFirebaseIdToken(match[1]);
+      const token = match[1].trim();
+      const opUser = verifyOperatorToken(token);
+      if (opUser) {
+        res.json({
+          authenticated: true,
+          uid: opUser.uid,
+          email: opUser.email,
+          emailVerified: opUser.emailVerified,
+          isAdmin: opUser.isAdmin,
+        });
+        return;
+      }
+      const user = await verifyFirebaseIdToken(token);
       res.json({
         authenticated: true,
         uid: user.uid,
@@ -547,7 +763,16 @@ async function startServer(): Promise<void> {
     void resumePendingRobloxOperations();
   });
 
+  // Lightweight self-health heartbeat to keep timers/event loop warm while container is active
+  const selfKeepAliveTimer = setInterval(() => {
+    void fetch(`http://127.0.0.1:${PORT}/api/health`).catch(() => {});
+  }, 4 * 60_000);
+  if (typeof selfKeepAliveTimer.unref === 'function') {
+    selfKeepAliveTimer.unref();
+  }
+
   const gracefulShutdown = async (signal: string) => {
+    clearInterval(selfKeepAliveTimer);
     store.addLog('WARN', 'LIFECYCLE', `Received ${signal}. Shutting down WhatsApp socket and persisting state...`);
     await whatsappBot.shutdownGracefully();
     server.close(() => {
@@ -556,6 +781,18 @@ async function startServer(): Promise<void> {
     setTimeout(() => process.exit(0), 5000);
   };
 
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    store.addLog('ERROR', 'PROCESS_GUARD', `Unhandled rejection caught safely: ${msg.slice(0, 240)}`);
+  });
+  process.on('uncaughtException', (err) => {
+    store.addLog('ERROR', 'PROCESS_GUARD', `Uncaught exception caught safely: ${err.message.slice(0, 240)}`);
+  });
+
+  process.on('beforeExit', () => {
+    whatsappBot.flushRecentMediaCache();
+    store.flushPendingSave();
+  });
   process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
   process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
 }

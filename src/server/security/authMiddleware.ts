@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
+import { firestoreMirror } from '../database/firestoreMirror.js';
+import { getOperatorSigningKey } from './encryption.js';
 
 interface FirebaseCertCache {
   certs: Record<string, string>;
@@ -9,7 +11,14 @@ interface FirebaseCertCache {
 }
 
 let certCache: FirebaseCertCache | null = null;
-const ADMIN_EMAIL = 'bamawardhana70@gmail.com';
+const DEFAULT_ADMIN_EMAIL = 'raydaanakkecil@gmail.com';
+function getAdminEmails(): Set<string> {
+  const configured = (process.env.ADMIN_EMAIL || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return new Set([DEFAULT_ADMIN_EMAIL.toLowerCase(), ...configured]);
+}
 
 function loadFirebaseProjectId(): string {
   try {
@@ -126,9 +135,70 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<Authentica
     uid: payload.sub,
     email,
     emailVerified,
-    isAdmin: emailVerified && email === ADMIN_EMAIL.toLowerCase(),
+    isAdmin: emailVerified && getAdminEmails().has(email),
     idToken,
   };
+}
+
+function passcodeFingerprint(): string {
+  const passcode = process.env.ADMIN_PASSCODE?.trim() || '';
+  if (!passcode) return 'open';
+  return crypto.createHash('sha256').update(passcode).digest('hex').slice(0, 16);
+}
+
+export function issueOperatorToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: 'operator-admin',
+      role: 'operator',
+      pfp: passcodeFingerprint(),
+      exp: Math.floor(Date.now() / 1000) + 12 * 3600,
+    }),
+    'utf8',
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getOperatorSigningKey())
+    .update(payload)
+    .digest('base64url');
+  return `op.${payload}.${sig}`;
+}
+
+export function verifyOperatorToken(token: string): AuthenticatedUser | null {
+  if (!token.startsWith('op.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigB64] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getOperatorSigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+  const a = Buffer.from(sigB64);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      sub?: string;
+      role?: string;
+      pfp?: string;
+      exp?: number;
+    };
+    if (parsed.role !== 'operator' || !parsed.exp || parsed.exp <= Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    if (parsed.pfp !== passcodeFingerprint()) {
+      return null;
+    }
+    return {
+      uid: parsed.sub || 'operator-admin',
+      email: DEFAULT_ADMIN_EMAIL,
+      emailVerified: true,
+      isAdmin: true,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function requireAdminAuth(
@@ -147,7 +217,7 @@ export async function requireAdminAuth(
     ) {
       req.user = {
         uid: 'internal-admin',
-        email: ADMIN_EMAIL,
+        email: DEFAULT_ADMIN_EMAIL,
         emailVerified: true,
         isAdmin: true,
       };
@@ -158,11 +228,19 @@ export async function requireAdminAuth(
     const authHeader = req.header('authorization') || '';
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
     if (!match) {
-      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token)' });
+      res.status(401).json({ error: 'Authentication required' });
       return;
     }
 
-    const user = await verifyFirebaseIdToken(match[1]);
+    const token = match[1].trim();
+    const operatorUser = verifyOperatorToken(token);
+    if (operatorUser) {
+      req.user = operatorUser;
+      next();
+      return;
+    }
+
+    const user = await verifyFirebaseIdToken(token);
     if (!user.emailVerified) {
       res.status(403).json({ error: 'Verified email required' });
       return;
@@ -173,6 +251,7 @@ export async function requireAdminAuth(
     }
 
     req.user = user;
+    firestoreMirror.setAdminAuth(user.idToken, user.uid);
     next();
   } catch (err) {
     res.status(401).json({
@@ -218,6 +297,7 @@ const ALLOWED_TIKTOK_HOSTS = new Set([
   'vm.tiktok.com',
   'vt.tiktok.com',
   'm.tiktok.com',
+  'lite.tiktok.com',
 ]);
 
 export function validatePlatformMediaUrl(

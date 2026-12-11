@@ -1,11 +1,14 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import makeWASocket, {
   Browsers,
   BufferJSON,
   DisconnectReason,
+  downloadContentFromMessage,
   extractMessageContent,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   generateWAMessageFromContent,
   initAuthCreds,
   makeCacheableSignalKeyStore,
@@ -14,6 +17,7 @@ import makeWASocket, {
   proto,
   type AuthenticationCreds,
   type AuthenticationState,
+  type MediaType,
   type SignalDataSet,
   type SignalDataType,
   type SignalDataTypeMap,
@@ -22,16 +26,19 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { normalizeWaPhone, store } from '../database/store.js';
+import { ensureAudioStickerProtoPatched } from '../media/audioStickerNative.js';
+import { getStoreDirPath } from '../security/encryption.js';
 import type { WhatsappSessionInfo } from '../types.js';
 import {
   handleIncomingWhatsappCommand,
+  hasPendingAudioStickerSession,
   isBotCommandOrBatchReply,
   type SendButtonsOptions,
 } from './commands.js';
 
 const BOT_PHOTO_PATH = path.resolve(
   process.cwd(),
-  'public/assets/aistudio/IMG_20261208_182954_494_c486ff2a.jpg',
+  'public/assets/aistudio/file_00000000788c8211a54727a57f355843_bd7f84b8.png',
 );
 
 const TYPES_WITH_PREFIX_COLLISIONS: SignalDataType[] = ['sender-key', 'sender-key-memory'];
@@ -142,10 +149,12 @@ function useEncryptedStoreAuthState(): {
   };
 }
 
-function unwrapBaileysMessage(rawMessage: proto.IMessage | null | undefined): proto.IMessage | null {
+export function unwrapBaileysMessage(
+  rawMessage: proto.IMessage | null | undefined,
+): proto.IMessage | null {
   if (!rawMessage) return null;
   let current: proto.IMessage | null | undefined = normalizeMessageContent(rawMessage) || rawMessage;
-  for (let depth = 0; depth < 6 && current; depth += 1) {
+  for (let depth = 0; depth < 8 && current; depth += 1) {
     if (current.ephemeralMessage?.message) {
       current = current.ephemeralMessage.message;
       continue;
@@ -174,6 +183,22 @@ function unwrapBaileysMessage(rawMessage: proto.IMessage | null | undefined): pr
       current = current.documentWithCaptionMessage.message;
       continue;
     }
+    if (current.botInvokeMessage?.message) {
+      current = current.botInvokeMessage.message;
+      continue;
+    }
+    if (current.associatedChildMessage?.message) {
+      current = current.associatedChildMessage.message;
+      continue;
+    }
+    if (current.groupStatusMessage?.message) {
+      current = current.groupStatusMessage.message;
+      continue;
+    }
+    if (current.groupStatusMessageV2?.message) {
+      current = current.groupStatusMessageV2.message;
+      continue;
+    }
     const extracted = extractMessageContent(current);
     if (extracted && extracted !== current) {
       current = extracted;
@@ -184,26 +209,288 @@ function unwrapBaileysMessage(rawMessage: proto.IMessage | null | undefined): pr
   return current || null;
 }
 
-function findContextInfo(content: proto.IMessage | null): proto.IContextInfo | undefined {
-  if (!content) return undefined;
+export function findContextInfoDeep(raw: unknown): proto.IContextInfo | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const visited = new WeakSet<object>();
+  let fallbackCtx: proto.IContextInfo | undefined;
+
+  const walk = (node: unknown, depth: number): proto.IContextInfo | undefined => {
+    if (!node || typeof node !== 'object' || depth > 8) return undefined;
+    if (visited.has(node)) return undefined;
+    visited.add(node);
+
+    const rec = node as Record<string, unknown>;
+    const directCtx = rec.contextInfo;
+    if (directCtx && typeof directCtx === 'object') {
+      const ctx = directCtx as proto.IContextInfo;
+      if (ctx.quotedMessage || ctx.stanzaId) {
+        return ctx;
+      }
+      if (!fallbackCtx) fallbackCtx = ctx;
+    }
+
+    for (const [key, val] of Object.entries(rec)) {
+      if (key === 'contextInfo' || key === 'quotedMessage') continue;
+      if (val && typeof val === 'object' && !Buffer.isBuffer(val) && !(val instanceof Uint8Array)) {
+        const found = walk(val, depth + 1);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  };
+
   return (
-    content.extendedTextMessage?.contextInfo ||
-    content.imageMessage?.contextInfo ||
-    content.videoMessage?.contextInfo ||
-    content.stickerMessage?.contextInfo ||
-    content.documentMessage?.contextInfo ||
-    content.buttonsResponseMessage?.contextInfo ||
-    content.listResponseMessage?.contextInfo ||
-    content.templateButtonReplyMessage?.contextInfo ||
-    undefined
+    walk(raw, 0) ||
+    walk(unwrapBaileysMessage(raw as proto.IMessage), 0) ||
+    fallbackCtx
   );
+}
+
+function findContextInfo(content: proto.IMessage | null): proto.IContextInfo | undefined {
+  return findContextInfoDeep(content);
+}
+
+function hasDownloadableSticker(content: proto.IMessage | null): boolean {
+  if (!content) return false;
+  return Boolean(content.stickerMessage);
 }
 
 function hasDownloadableImage(content: proto.IMessage | null): boolean {
   if (!content) return false;
   if (content.imageMessage || content.stickerMessage) return true;
-  if (content.documentMessage?.mimetype?.toLowerCase().startsWith('image/')) return true;
+  if (content.documentMessage) {
+    const mime = (content.documentMessage.mimetype || '').toLowerCase();
+    const fname = (content.documentMessage.fileName || '').toLowerCase();
+    if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fname)) {
+      return true;
+    }
+  }
   return false;
+}
+
+function hasDownloadableVideo(content: proto.IMessage | null): boolean {
+  if (!content) return false;
+  if (content.videoMessage) return true;
+  if (content.documentMessage) {
+    const mime = (content.documentMessage.mimetype || '').toLowerCase();
+    const fname = (content.documentMessage.fileName || '').toLowerCase();
+    if (mime.startsWith('video/') || /\.(mp4|mov|mkv|webm|m4v)$/i.test(fname)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDownloadableAudio(content: proto.IMessage | null): boolean {
+  if (!content) return false;
+  if (content.audioMessage) return true;
+  if (content.documentMessage) {
+    const mime = (content.documentMessage.mimetype || '').toLowerCase();
+    const fname = (content.documentMessage.fileName || '').toLowerCase();
+    if (mime.startsWith('audio/') || /\.(mp3|ogg|m4a|wav|opus|aac)$/i.test(fname)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasViewOnceWrapper(rawMsg: proto.IMessage | null | undefined): boolean {
+  if (!rawMsg || typeof rawMsg !== 'object') return false;
+  const visited = new WeakSet<object>();
+
+  const walk = (cur: unknown, depth: number): boolean => {
+    if (!cur || typeof cur !== 'object' || depth > 8) return false;
+    if (visited.has(cur)) return false;
+    visited.add(cur);
+
+    const msg = cur as proto.IMessage;
+    if (msg.viewOnceMessage || msg.viewOnceMessageV2 || msg.viewOnceMessageV2Extension) {
+      return true;
+    }
+    if (
+      msg.imageMessage?.viewOnce ||
+      msg.videoMessage?.viewOnce ||
+      msg.audioMessage?.viewOnce
+    ) {
+      return true;
+    }
+
+    const nestedCandidates = [
+      msg.ephemeralMessage?.message,
+      msg.editedMessage?.message,
+      msg.deviceSentMessage?.message,
+      msg.documentWithCaptionMessage?.message,
+      msg.botInvokeMessage?.message,
+      msg.associatedChildMessage?.message,
+      msg.groupStatusMessage?.message,
+      msg.groupStatusMessageV2?.message,
+    ];
+    for (const next of nestedCandidates) {
+      if (next && walk(next, depth + 1)) return true;
+    }
+    return false;
+  };
+
+  return walk(rawMsg, 0);
+}
+
+export interface ExtractedMediaCandidate {
+  kind: 'image' | 'video' | 'audio' | 'document';
+  mediaType: MediaType;
+  mediaObj: {
+    url?: string | null;
+    directPath?: string | null;
+    thumbnailDirectPath?: string | null;
+    mediaKey?: Uint8Array | Buffer | null;
+    mimetype?: string | null;
+    caption?: string | null;
+    fileName?: string | null;
+    ptt?: boolean | null;
+    viewOnce?: boolean | null;
+  };
+  wrappedForBaileys: proto.IMessage;
+  mimetype: string;
+  caption?: string;
+  fileName?: string;
+  ptt?: boolean;
+  isViewOnce: boolean;
+  hasCredentials: boolean;
+}
+
+export function findMediaInMessage(
+  rawMsg: proto.IMessage | null | undefined,
+): ExtractedMediaCandidate | null {
+  if (!rawMsg || typeof rawMsg !== 'object') return null;
+  const voFlag = hasViewOnceWrapper(rawMsg);
+  const visited = new WeakSet<object>();
+
+  const checkContentNode = (node: proto.IMessage | null | undefined): ExtractedMediaCandidate | null => {
+    if (!node || typeof node !== 'object') return null;
+
+    if (node.imageMessage) {
+      const m = node.imageMessage;
+      return {
+        kind: 'image',
+        mediaType: 'image',
+        mediaObj: m,
+        wrappedForBaileys: { imageMessage: m },
+        mimetype: m.mimetype || 'image/jpeg',
+        caption: m.caption || undefined,
+        isViewOnce: voFlag || Boolean(m.viewOnce),
+        hasCredentials: Boolean(m.mediaKey && (m.url || m.directPath)),
+      };
+    }
+
+    if (node.videoMessage) {
+      const m = node.videoMessage;
+      return {
+        kind: 'video',
+        mediaType: 'video',
+        mediaObj: m,
+        wrappedForBaileys: { videoMessage: m },
+        mimetype: m.mimetype || 'video/mp4',
+        caption: m.caption || undefined,
+        isViewOnce: voFlag || Boolean(m.viewOnce),
+        hasCredentials: Boolean(m.mediaKey && (m.url || m.directPath)),
+      };
+    }
+
+    if (node.audioMessage) {
+      const m = node.audioMessage;
+      return {
+        kind: 'audio',
+        mediaType: 'audio',
+        mediaObj: m,
+        wrappedForBaileys: { audioMessage: m },
+        mimetype: m.mimetype || 'audio/ogg; codecs=opus',
+        isViewOnce: voFlag || Boolean(m.viewOnce),
+        ptt: Boolean(m.ptt),
+        hasCredentials: Boolean(m.mediaKey && (m.url || m.directPath)),
+      };
+    }
+
+    if (node.stickerMessage) {
+      const m = node.stickerMessage;
+      return {
+        kind: 'image',
+        mediaType: 'sticker',
+        mediaObj: m,
+        wrappedForBaileys: { stickerMessage: m },
+        mimetype: m.mimetype || 'image/webp',
+        isViewOnce: voFlag,
+        hasCredentials: Boolean(m.mediaKey && (m.url || m.directPath)),
+      };
+    }
+
+    if (node.documentMessage) {
+      const m = node.documentMessage;
+      const mime = (m.mimetype || '').toLowerCase();
+      const fname = (m.fileName || '').toLowerCase();
+      let kind: 'image' | 'video' | 'audio' | 'document' = 'document';
+      if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(fname)) {
+        kind = 'image';
+      } else if (mime.startsWith('video/') || /\.(mp4|mov|mkv|webm|m4v)$/i.test(fname)) {
+        kind = 'video';
+      } else if (mime.startsWith('audio/') || /\.(mp3|ogg|m4a|wav|opus|aac)$/i.test(fname)) {
+        kind = 'audio';
+      }
+      return {
+        kind,
+        mediaType: 'document',
+        mediaObj: m,
+        wrappedForBaileys: { documentMessage: m },
+        mimetype: m.mimetype || 'application/octet-stream',
+        caption: m.caption || undefined,
+        fileName: m.fileName || undefined,
+        isViewOnce: voFlag,
+        hasCredentials: Boolean(m.mediaKey && (m.url || m.directPath)),
+      };
+    }
+
+    return null;
+  };
+
+  const walk = (node: unknown, depth: number): ExtractedMediaCandidate | null => {
+    if (!node || typeof node !== 'object' || depth > 8) return null;
+    if (visited.has(node)) return null;
+    visited.add(node);
+
+    const msg = node as proto.IMessage;
+    const direct = checkContentNode(msg);
+    if (direct) return direct;
+
+    const nestedCandidates = [
+      msg.viewOnceMessage?.message,
+      msg.viewOnceMessageV2?.message,
+      msg.viewOnceMessageV2Extension?.message,
+      msg.ephemeralMessage?.message,
+      msg.editedMessage?.message,
+      msg.deviceSentMessage?.message,
+      msg.documentWithCaptionMessage?.message,
+      msg.botInvokeMessage?.message,
+      msg.associatedChildMessage?.message,
+      msg.groupStatusMessage?.message,
+      msg.groupStatusMessageV2?.message,
+    ];
+    for (const next of nestedCandidates) {
+      if (next) {
+        const res = walk(next, depth + 1);
+        if (res) return res;
+      }
+    }
+    return null;
+  };
+
+  return walk(rawMsg, 0) || checkContentNode(unwrapBaileysMessage(rawMsg));
+}
+
+function hasReadableTextInMessage(rawMsg: proto.IMessage | null | undefined): boolean {
+  const unwrapped = unwrapBaileysMessage(rawMsg);
+  if (!unwrapped) return false;
+  return Boolean(
+    (unwrapped.conversation && unwrapped.conversation.trim()) ||
+      (unwrapped.extendedTextMessage?.text && unwrapped.extendedTextMessage.text.trim()),
+  );
 }
 
 function extractTextFromBaileysMessage(rawMessage: proto.IMessage | null | undefined): string {
@@ -248,15 +535,155 @@ function extractTextFromBaileysMessage(rawMessage: proto.IMessage | null | undef
   );
 }
 
+const RECENT_MEDIA_CACHE_FILE = path.join(getStoreDirPath(), 'recent-media.json');
+
 class WhatsappBotManager {
   private sock: WASocket | null = null;
   private isConnecting = false;
   private manualStop = false;
+  private stopReasonPermanent = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private lastSocketActivityAt = Date.now();
+  private lastPresenceSentAt = 0;
+  private recentCacheWriteTimer: NodeJS.Timeout | null = null;
   private logger = pino({ level: 'silent' });
   private recentMessages = new Map<string, proto.IMessage>();
   private botSentMessageIds = new Set<string>();
   private botPhotoBuffer: Buffer | null | undefined = undefined;
+
+  constructor() {
+    this.loadRecentMediaCache();
+    this.ensureWatchdogRunning();
+  }
+
+  private ensureWatchdogRunning(): void {
+    if (this.watchdogTimer) return;
+    this.watchdogTimer = setInterval(() => {
+      if (this.manualStop || this.stopReasonPermanent || this.isConnecting || this.reconnectTimer) {
+        return;
+      }
+      if (!store.hasBaileysCreds()) return;
+      const session = store.getSessionInfo();
+      if (session.status === 'DISCONNECTED' || session.status === 'RECONNECTING') {
+        store.addLog('WARN', 'WHATSAPP_WATCHDOG', 'Detected disconnected session with saved credentials; triggering auto-reconnect...');
+        void this.connect(undefined, false).catch(() => {
+          // reconnect handled internally
+        });
+      }
+    }, 30_000);
+    if (typeof this.watchdogTimer.unref === 'function') {
+      this.watchdogTimer.unref();
+    }
+  }
+
+  private startSocketHeartbeat(targetSock: WASocket): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.lastSocketActivityAt = Date.now();
+    this.lastPresenceSentAt = Date.now();
+
+    this.heartbeatTimer = setInterval(() => {
+      if (this.sock !== targetSock || this.manualStop) {
+        if (this.heartbeatTimer) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
+        }
+        return;
+      }
+
+      const wsState = (targetSock as unknown as { ws?: { isOpen?: boolean; readyState?: number } }).ws;
+      const wsClosed =
+        wsState !== undefined &&
+        (wsState.isOpen === false || wsState.readyState === 2 || wsState.readyState === 3);
+
+      if (wsClosed) {
+        store.addLog('WARN', 'WHATSAPP_HEARTBEAT', 'WebSocket reported closed without close event; forcing reconnect...');
+        this.closeActiveSocket();
+        if (!this.manualStop && !this.stopReasonPermanent && store.hasBaileysCreds()) {
+          void this.connect(undefined, false).catch(() => {});
+        }
+        return;
+      }
+
+      const now = Date.now();
+      if (
+        store.getSessionInfo().status === 'CONNECTED' &&
+        now - this.lastPresenceSentAt >= 120_000
+      ) {
+        this.lastPresenceSentAt = now;
+        void targetSock.sendPresenceUpdate('available').catch(() => {
+          // ignore transient presence update error
+        });
+      }
+    }, 45_000);
+    if (typeof this.heartbeatTimer.unref === 'function') {
+      this.heartbeatTimer.unref();
+    }
+  }
+
+  private loadRecentMediaCache(): void {
+    try {
+      if (!fs.existsSync(RECENT_MEDIA_CACHE_FILE)) return;
+      const raw = fs.readFileSync(RECENT_MEDIA_CACHE_FILE, 'utf8');
+      const parsed = JSON.parse(raw, BufferJSON.reviver) as Array<[string, proto.IMessage]>;
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed.slice(-250)) {
+          if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1]) {
+            this.recentMessages.set(entry[0], entry[1]);
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted cache file
+    }
+  }
+
+  public flushRecentMediaCache(): void {
+    this.schedulePersistRecentMediaCache(true);
+  }
+
+  private schedulePersistRecentMediaCache(immediate = false): void {
+    const flush = () => {
+      try {
+        fs.mkdirSync(path.dirname(RECENT_MEDIA_CACHE_FILE), { recursive: true });
+        const entries: Array<[string, proto.IMessage]> = [];
+        for (const [id, msg] of this.recentMessages.entries()) {
+          if (hasViewOnceWrapper(msg) || Boolean(findMediaInMessage(msg))) {
+            entries.push([id, msg]);
+          }
+        }
+        const trimmed = entries.slice(-200);
+        const tmpFile = `${RECENT_MEDIA_CACHE_FILE}.tmp`;
+        fs.writeFileSync(
+          tmpFile,
+          JSON.stringify(trimmed, BufferJSON.replacer),
+          { encoding: 'utf8', mode: 0o600 },
+        );
+        fs.renameSync(tmpFile, RECENT_MEDIA_CACHE_FILE);
+      } catch {
+        // ignore write failure
+      }
+    };
+
+    if (immediate) {
+      if (this.recentCacheWriteTimer) {
+        clearTimeout(this.recentCacheWriteTimer);
+        this.recentCacheWriteTimer = null;
+      }
+      flush();
+      return;
+    }
+
+    if (this.recentCacheWriteTimer) return;
+    this.recentCacheWriteTimer = setTimeout(() => {
+      this.recentCacheWriteTimer = null;
+      flush();
+    }, 300);
+  }
 
   private getBotPhotoBuffer(): Buffer | null {
     if (this.botPhotoBuffer !== undefined) {
@@ -285,10 +712,21 @@ class WhatsappBotManager {
 
   private rememberIncomingMessage(id?: string | null, msg?: proto.IMessage | null): void {
     if (!id || !msg) return;
+    const existing = this.recentMessages.get(id);
+    if (existing) {
+      const existingMedia = findMediaInMessage(existing);
+      const nextMedia = findMediaInMessage(msg);
+      if (existingMedia?.hasCredentials && !nextMedia?.hasCredentials) {
+        return;
+      }
+    }
     this.recentMessages.set(id, msg);
     if (this.recentMessages.size > 500) {
       const first = this.recentMessages.keys().next().value;
       if (first) this.recentMessages.delete(first);
+    }
+    if (hasViewOnceWrapper(msg) || Boolean(findMediaInMessage(msg))) {
+      this.schedulePersistRecentMediaCache(hasViewOnceWrapper(msg));
     }
   }
 
@@ -297,11 +735,16 @@ class WhatsappBotManager {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     if (this.sock) {
       try {
         this.sock.ev.removeAllListeners('connection.update');
         this.sock.ev.removeAllListeners('creds.update');
         this.sock.ev.removeAllListeners('messages.upsert');
+        this.sock.ev.removeAllListeners('messaging-history.set');
         this.sock.end(undefined);
       } catch {
         // ignore close error
@@ -310,29 +753,105 @@ class WhatsappBotManager {
     }
   }
 
+  private async resolveLatestWaVersion(): Promise<[number, number, number]> {
+    const fallback: [number, number, number] = [2, 3000, 1058525482];
+    const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
+      Promise.race([
+        p,
+        new Promise<T>((_, reject) => setTimeout(() => reject(new Error('WA version fetch timeout')), ms)),
+      ]);
+
+    try {
+      const waWeb = await withTimeout(fetchLatestWaWebVersion(), 4000);
+      if (Array.isArray(waWeb?.version) && waWeb.version.length === 3) {
+        return waWeb.version as [number, number, number];
+      }
+    } catch {
+      // fallback to Baileys version endpoint
+    }
+
+    try {
+      const baileysVer = await withTimeout(fetchLatestBaileysVersion(), 4000);
+      if (Array.isArray(baileysVer?.version) && baileysVer.version.length === 3) {
+        return baileysVer.version as [number, number, number];
+      }
+    } catch {
+      // use static fallback
+    }
+
+    return fallback;
+  }
+
+  private async requestPairingCodeSafe(
+    sock: WASocket,
+    cleanPhone: string,
+    waitReadyPromise: Promise<void>,
+    timeoutMs = 25_000,
+  ): Promise<string> {
+    await waitReadyPromise;
+    if (this.sock !== sock) {
+      throw new Error('WhatsApp socket was replaced before pairing code could be requested');
+    }
+
+    let onClose: ((update: { connection?: string; lastDisconnect?: { error?: unknown } }) => void) | null = null;
+    let timer: NodeJS.Timeout | null = null;
+
+    try {
+      return await Promise.race([
+        sock.requestPairingCode(cleanPhone),
+        new Promise<string>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('Waktu permintaan pairing code ke WhatsApp habis (timeout). Silakan coba lagi.'));
+          }, timeoutMs);
+
+          onClose = (update) => {
+            if (update.connection === 'close') {
+              const errMsg =
+                update.lastDisconnect?.error instanceof Error
+                  ? update.lastDisconnect.error.message
+                  : 'Koneksi WhatsApp terputus saat meminta pairing code';
+              reject(new Error(errMsg));
+            }
+          };
+          sock.ev.on('connection.update', onClose);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onClose) sock.ev.off('connection.update', onClose);
+    }
+  }
+
   public async connect(phoneNumber?: string, forceFreshPairing = false): Promise<WhatsappSessionInfo> {
     if (this.isConnecting) {
+      if (forceFreshPairing) {
+        throw new Error('Koneksi WhatsApp sedang diproses, tunggu beberapa detik lalu coba lagi.');
+      }
       return store.getSessionInfo();
     }
 
     this.isConnecting = true;
     this.manualStop = false;
+    this.stopReasonPermanent = false;
+    this.ensureWatchdogRunning();
 
     try {
-      const cleanPhone = (phoneNumber || store.getSessionInfo().phoneNumber || '').replace(/\D/g, '');
-      if (forceFreshPairing) {
-        this.closeActiveSocket();
+      const cleanPhone = normalizeWaPhone(
+        phoneNumber || store.getSessionInfo().phoneNumber || '',
+      );
+      const hadRegisteredCreds = store.hasBaileysCreds();
+      this.closeActiveSocket();
+
+      if (forceFreshPairing || !hadRegisteredCreds) {
         store.clearBaileysAuth();
-      } else {
-        this.closeActiveSocket();
       }
 
       const { state, saveCreds } = useEncryptedStoreAuthState();
       const needsPairing = !state.creds.registered;
 
-      if (needsPairing && (!cleanPhone || cleanPhone.length < 8 || cleanPhone.length > 16)) {
+      if (needsPairing && (!cleanPhone || cleanPhone.length < 8 || cleanPhone.length > 15)) {
         throw new Error(
-          'Valid WhatsApp phone number (e.g. 6281234567890) is required for 8-digit Pairing Code',
+          'Nomor WhatsApp tidak valid. Masukkan kode negara + nomor (contoh: 6281234567890 atau 081234567890).',
         );
       }
 
@@ -340,10 +859,11 @@ class WhatsappBotManager {
         status: 'CONNECTING',
         phoneNumber: cleanPhone || store.getSessionInfo().phoneNumber,
         pairingCode: null,
+        pairingExpiresAt: null,
         lastDisconnectReason: null,
       });
 
-      const { version } = await fetchLatestBaileysVersion();
+      const version = await this.resolveLatestWaVersion();
 
       const sock = makeWASocket({
         version,
@@ -356,7 +876,12 @@ class WhatsappBotManager {
         browser: Browsers.ubuntu('Chrome'),
         syncFullHistory: false,
         markOnlineOnConnect: true,
+        emitOwnEvents: true,
+        keepAliveIntervalMs: 25_000,
+        defaultQueryTimeoutMs: 45_000,
+        retryRequestDelayMs: 2_000,
         connectTimeoutMs: 30_000,
+        qrTimeout: 60_000,
         getMessage: async (key) => {
           if (key.id && this.recentMessages.has(key.id)) {
             return this.recentMessages.get(key.id);
@@ -367,16 +892,64 @@ class WhatsappBotManager {
 
       this.sock = sock;
 
+      // Register pairing readiness waiter synchronously right after makeWASocket so we never miss `qr`
+      let pairingReadyPromise: Promise<void> | null = null;
+      if (needsPairing) {
+        pairingReadyPromise = new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(readyTimer);
+            sock.ev.off('connection.update', onReadyUpdate);
+            fn();
+          };
+          const readyTimer = setTimeout(() => {
+            finish(() => reject(new Error('Koneksi handshake ke server WhatsApp timeout. Silakan coba lagi.')));
+          }, 22_000);
+          const onReadyUpdate = (u: {
+            qr?: string;
+            connection?: string;
+            lastDisconnect?: { error?: unknown };
+          }) => {
+            if (u.qr || u.connection === 'open') {
+              finish(resolve);
+            } else if (u.connection === 'close') {
+              const errMsg =
+                u.lastDisconnect?.error instanceof Error
+                  ? u.lastDisconnect.error.message
+                  : 'Koneksi ditolak oleh server WhatsApp sebelum pairing siap';
+              finish(() => reject(new Error(errMsg)));
+            }
+          };
+          sock.ev.on('connection.update', onReadyUpdate);
+        });
+      }
+
       sock.ev.on('creds.update', () => {
+        if (this.sock !== sock) return;
+        this.lastSocketActivityAt = Date.now();
         saveCreds();
       });
 
       sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect } = update;
+        if (this.sock !== sock) return;
+        this.lastSocketActivityAt = Date.now();
+        const { connection, lastDisconnect, isNewLogin } = update;
+
+        if (isNewLogin) {
+          store.addLog('INFO', 'WHATSAPP_PAIRING', 'Kode pairing diterima di HP! Menyelesaikan otentikasi Multi-Device...');
+          store.updateSessionInfo({
+            status: 'CONNECTING',
+            pairingCode: null,
+            pairingExpiresAt: null,
+          });
+        }
 
         if (connection === 'open') {
           const jid = sock.user?.id || null;
           const name = sock.user?.name || null;
+          this.startSocketHeartbeat(sock);
           store.updateSessionInfo({
             status: 'CONNECTED',
             pairingCode: null,
@@ -391,6 +964,11 @@ class WhatsappBotManager {
         }
 
         if (connection === 'close') {
+          if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = null;
+          }
+
           const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } })?.output
             ?.statusCode;
           const reasonMsg =
@@ -401,6 +979,8 @@ class WhatsappBotManager {
           if (this.manualStop) {
             store.updateSessionInfo({
               status: 'DISCONNECTED',
+              pairingCode: null,
+              pairingExpiresAt: null,
               connectedJid: null,
               uptimeStartedAt: null,
               lastDisconnectReason: 'Disconnected by operator',
@@ -409,11 +989,13 @@ class WhatsappBotManager {
           }
 
           if (statusCode === DisconnectReason.loggedOut) {
+            this.stopReasonPermanent = true;
             store.clearBaileysAuth();
             store.updateSessionInfo({
               status: 'LOGGED_OUT',
               connectedJid: null,
               pairingCode: null,
+              pairingExpiresAt: null,
               uptimeStartedAt: null,
               lastDisconnectReason: 'Logged out from WhatsApp Linked Devices',
             });
@@ -421,23 +1003,46 @@ class WhatsappBotManager {
             return;
           }
 
-          const attempts = store.getSessionInfo().reconnectAttempts + 1;
-          if (attempts > 6) {
+          if (statusCode === DisconnectReason.connectionReplaced) {
+            this.stopReasonPermanent = true;
             store.updateSessionInfo({
               status: 'DISCONNECTED',
               connectedJid: null,
+              pairingCode: null,
+              pairingExpiresAt: null,
               uptimeStartedAt: null,
-              lastDisconnectReason: `Reconnect limit reached (${reasonMsg})`,
+              lastDisconnectReason: 'Koneksi digantikan oleh sesi WhatsApp lain (connectionReplaced)',
             });
-            store.addLog(
-              'ERROR',
-              'WHATSAPP_BOT',
-              `Stopped reconnecting after ${attempts - 1} attempts: ${reasonMsg}`,
-            );
+            store.addLog('WARN', 'WHATSAPP_BOT', 'Connection replaced by another session; paused auto-reconnect to avoid conflict.');
             return;
           }
 
-          const delayMs = Math.min(30_000, 2000 * attempts);
+          const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+          const isRegisteredNow = store.hasBaileysCreds();
+
+          // If pairing has NOT completed (`registered === false`) and socket closed, do NOT loop reconnect with dead creds
+          if (!isRegisteredNow) {
+            this.stopReasonPermanent = true;
+            store.clearBaileysAuth();
+            store.updateSessionInfo({
+              status: 'DISCONNECTED',
+              pairingCode: null,
+              pairingExpiresAt: null,
+              connectedJid: null,
+              uptimeStartedAt: null,
+              lastDisconnectReason: `Sesi pairing ditutup (${reasonMsg}). Klik Generate New Pairing Code untuk meminta kode baru.`,
+            });
+            store.addLog('WARN', 'WHATSAPP_PAIRING', `Pairing socket closed before completion (${reasonMsg}, code=${statusCode ?? 'n/a'}).`);
+            return;
+          }
+
+          const prevAttempts = store.getSessionInfo().reconnectAttempts;
+          const attempts = isRestartRequired ? prevAttempts : prevAttempts + 1;
+          const delayMs = isRestartRequired
+            ? 600
+            : Math.min(60_000, 2000 * Math.pow(2, Math.min(Math.max(0, attempts - 1), 5))) +
+              Math.floor(Math.random() * 800);
+
           store.updateSessionInfo({
             status: 'RECONNECTING',
             reconnectAttempts: attempts,
@@ -446,12 +1051,25 @@ class WhatsappBotManager {
           store.addLog(
             'WARN',
             'WHATSAPP_BOT',
-            `Connection closed (${reasonMsg}). Reconnecting in ${delayMs / 1000}s...`,
+            `Connection closed (${reasonMsg}, code=${statusCode ?? 'n/a'}). Auto-reconnecting in ${(delayMs / 1000).toFixed(1)}s (attempt #${attempts})...`,
           );
 
+          if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+          }
           this.reconnectTimer = setTimeout(() => {
-            void this.connect(cleanPhone, false);
+            this.reconnectTimer = null;
+            void this.connect(cleanPhone, false).catch(() => {
+              // handled in catch + watchdog
+            });
           }, delayMs);
+        }
+      });
+
+      sock.ev.on('messaging-history.set', ({ messages }) => {
+        this.lastSocketActivityAt = Date.now();
+        for (const msg of messages) {
+          this.rememberIncomingMessage(msg.key?.id, msg.message);
         }
       });
 
@@ -472,9 +1090,6 @@ class WhatsappBotManager {
           const remoteJid = msg.key.remoteJid || '';
           if (!remoteJid || remoteJid === 'status@broadcast') continue;
 
-          const text = extractTextFromBaileysMessage(msg.message).trim();
-          if (!text) continue;
-
           const keyExt = msg.key as {
             remoteJidAlt?: string;
             participantAlt?: string;
@@ -491,16 +1106,20 @@ class WhatsappBotManager {
             if (selfPhone) waPhone = selfPhone;
           }
 
-          // For self-chat (fromMe) or group messages, only react to valid dot commands or active batch replies
-          if (msg.key.fromMe || isGroup) {
-            if (!isBotCommandOrBatchReply(waPhone, text)) {
-              continue;
-            }
-          } else {
-            // In DMs, also respond only when it's a dot command or active batch reply
-            if (!isBotCommandOrBatchReply(waPhone, text)) {
-              continue;
-            }
+          const rawText = extractTextFromBaileysMessage(msg.message).trim();
+          const unwrappedForCheck = unwrapBaileysMessage(msg.message);
+          const hasPendingAudioMedia =
+            !rawText &&
+            hasPendingAudioStickerSession(remoteJid, waPhone) &&
+            (hasDownloadableAudio(unwrappedForCheck) ||
+              hasDownloadableImage(unwrappedForCheck) ||
+              hasDownloadableVideo(unwrappedForCheck));
+          const text = hasPendingAudioMedia ? '.sa' : rawText;
+          if (!text) continue;
+
+          // Only react to valid dot commands, active batch replies, or active .sa pending media
+          if (!isBotCommandOrBatchReply(waPhone, text)) {
+            continue;
           }
 
           store.addLog(
@@ -513,7 +1132,9 @@ class WhatsappBotManager {
             jid: string,
             body: string,
             customImageBuffer?: Buffer,
+            mentions?: string[],
           ): Promise<void> => {
+            const mentionExtra = mentions && mentions.length > 0 ? { mentions } : {};
             const photoBuf =
               customImageBuffer && customImageBuffer.length > 0
                 ? customImageBuffer
@@ -523,6 +1144,7 @@ class WhatsappBotManager {
                 const sent = await sock.sendMessage(jid, {
                   image: photoBuf,
                   caption: body,
+                  ...mentionExtra,
                 });
                 this.rememberBotMessageId(sent?.key?.id);
                 return;
@@ -534,7 +1156,7 @@ class WhatsappBotManager {
                 );
               }
             }
-            const sent = await sock.sendMessage(jid, { text: body });
+            const sent = await sock.sendMessage(jid, { text: body, ...mentionExtra });
             this.rememberBotMessageId(sent?.key?.id);
           };
 
@@ -573,7 +1195,7 @@ class WhatsappBotManager {
             }
 
             if (nativeButtons.length === 0) {
-              await sendWithPhoto(jid, options.body, options.imageBuffer);
+              await sendWithPhoto(jid, options.body, options.imageBuffer, options.mentions);
               return;
             }
 
@@ -613,6 +1235,13 @@ class WhatsappBotManager {
                   messageParamsJson: '',
                   messageVersion: 1,
                 }),
+                ...(options.mentions && options.mentions.length > 0
+                  ? {
+                      contextInfo: proto.ContextInfo.create({
+                        mentionedJid: options.mentions,
+                      }),
+                    }
+                  : {}),
               });
 
               const waMsg = generateWAMessageFromContent(
@@ -659,24 +1288,229 @@ class WhatsappBotManager {
                 'WHATSAPP_BUTTONS',
                 `Interactive button fallback to photo+text: ${btnErr instanceof Error ? btnErr.message : 'unknown'}`,
               );
-              await sendWithPhoto(jid, options.body, options.imageBuffer);
+              await sendWithPhoto(jid, options.body, options.imageBuffer, options.mentions);
             }
           };
 
+          const reactToMessage = async (emoji: '🕐' | '✅' | '❌'): Promise<void> => {
+            const activeSock = this.sock || sock;
+            try {
+              const sent = await activeSock.sendMessage(remoteJid, {
+                react: {
+                  text: emoji,
+                  key: msg.key,
+                },
+              });
+              this.rememberBotMessageId(sent?.key?.id);
+            } catch (reactErr) {
+              store.addLog(
+                'WARN',
+                'WHATSAPP_REACT',
+                `Reaction "${emoji}" failed for +${waPhone}: ${reactErr instanceof Error ? reactErr.message : 'unknown'}`,
+              );
+            }
+          };
+
+          await reactToMessage('🕐');
+
           try {
-            await handleIncomingWhatsappCommand({
+            const unwrappedMsg = unwrapBaileysMessage(msg.message);
+            const ctxInfo = findContextInfo(unwrappedMsg);
+            const mentionedJids = Array.isArray(ctxInfo?.mentionedJid) ? ctxInfo.mentionedJid : [];
+            const quotedParticipant = ctxInfo?.participant || undefined;
+            const quotedText = ctxInfo?.quotedMessage
+              ? extractTextFromBaileysMessage(ctxInfo.quotedMessage).trim()
+              : undefined;
+            const rawTs = Number(msg.messageTimestamp || 0);
+            const messageTimestampMs = rawTs > 0 ? (rawTs > 1e12 ? rawTs : rawTs * 1000) : Date.now();
+
+            const outcome = await handleIncomingWhatsappCommand({
               waJid: remoteJid,
               waPhone,
+              senderName: msg.pushName || undefined,
+              senderJid: senderSourceJid,
+              botJid: sock.user?.id || undefined,
+              botLid: (sock.user as { lid?: string } | undefined)?.lid || undefined,
+              isGroup,
+              mentionedJids,
+              quotedParticipant,
+              quotedText,
+              quotedSenderName: quotedParticipant
+                ? `+${quotedParticipant.replace(/[:@].*$/, '').replace(/\D/g, '')}`
+                : undefined,
+              messageTimestampMs,
               text,
               sendText: sendWithPhoto,
+              sendPlainText: async (jid, bodyText) => {
+                const sent = await sock.sendMessage(jid, { text: bodyText });
+                this.rememberBotMessageId(sent?.key?.id);
+              },
               sendButtons: sendButtonsMessage,
-              sendSticker: async (jid, stickerBuffer) => {
-                const sent = await sock.sendMessage(jid, { sticker: stickerBuffer });
+              sendSticker: async (jid, stickerBuffer, isAnimated = false) => {
+                const sent = await sock.sendMessage(jid, {
+                  sticker: stickerBuffer,
+                  ...(isAnimated ? { isAnimated: true } : {}),
+                });
+                this.rememberBotMessageId(sent?.key?.id);
+              },
+              sendAudioSticker: async (jid, payload) => {
+                const uploadOpts = {
+                  upload: sock.waUploadToServer,
+                  logger: this.logger,
+                };
+                const [audioMedia, stickerMedia] = await Promise.all([
+                  prepareWAMessageMedia(
+                    { audio: payload.oggBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: true },
+                    uploadOpts,
+                  ),
+                  prepareWAMessageMedia({ sticker: payload.stickerBuffer }, uploadOpts),
+                ]);
+                if (!stickerMedia?.stickerMessage) {
+                  throw new Error('Gagal menyiapkan media stiker');
+                }
+                ensureAudioStickerProtoPatched((stickerMedia as { constructor?: unknown }).constructor);
+                const innerStickerMsg = {
+                  ...stickerMedia.stickerMessage,
+                  isAnimated: payload.isAnimated,
+                  audioMessage: {
+                    ...audioMedia.audioMessage,
+                    mimetype: 'audio/ogg; codecs=opus',
+                    seconds: payload.seconds,
+                    ptt: true,
+                    waveform: payload.waveform,
+                  },
+                };
+                const relayedId = await sock.relayMessage(
+                  jid,
+                  {
+                    audioStickerMessage: {
+                      message: {
+                        stickerMessage: innerStickerMsg,
+                      },
+                    },
+                    messageContextInfo: {
+                      messageSecret: crypto.randomBytes(32),
+                    },
+                  } as unknown as proto.IMessage,
+                  {},
+                );
+                this.rememberBotMessageId(relayedId);
+              },
+              sendImage: async (jid, imageBuffer, caption) => {
+                const sent = await sock.sendMessage(jid, {
+                  image: imageBuffer,
+                  caption,
+                });
+                this.rememberBotMessageId(sent?.key?.id);
+              },
+              sendVideo: async (jid, videoBuffer, caption) => {
+                const sent = await sock.sendMessage(jid, {
+                  video: videoBuffer,
+                  mimetype: 'video/mp4',
+                  caption,
+                });
+                this.rememberBotMessageId(sent?.key?.id);
+              },
+              sendAudio: async (
+                jid,
+                audioBuffer,
+                mimetype = 'audio/mpeg',
+                fileName = 'tiktok-audio.mp3',
+                ptt = false,
+              ) => {
+                const sent = await sock.sendMessage(jid, {
+                  audio: audioBuffer,
+                  mimetype,
+                  fileName,
+                  ptt: Boolean(ptt),
+                });
                 this.rememberBotMessageId(sent?.key?.id);
               },
               getImageBuffer: async () => {
+                const downloadImageCandidate = async (
+                  found: ExtractedMediaCandidate,
+                  keyForDownload: proto.IMessageKey,
+                ): Promise<Buffer | null> => {
+                  try {
+                    const buf = await sock.downloadMediaMessage(
+                      { key: keyForDownload, message: found.wrappedForBaileys },
+                      'buffer',
+                      {},
+                      {
+                        logger: this.logger,
+                        reuploadRequest: sock.updateMediaMessage,
+                      },
+                    );
+                    const out = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                    if (out.length > 0) return out;
+                  } catch (primaryErr) {
+                    if (
+                      found.mediaObj.mediaKey &&
+                      (found.mediaObj.directPath || found.mediaObj.url)
+                    ) {
+                      const rawKey = found.mediaObj.mediaKey;
+                      const stream = await downloadContentFromMessage(
+                        {
+                          mediaKey: Buffer.isBuffer(rawKey) ? rawKey : Buffer.from(rawKey),
+                          directPath: found.mediaObj.directPath || undefined,
+                          url: found.mediaObj.url || undefined,
+                        },
+                        found.mediaType,
+                      );
+                      const chunks: Buffer[] = [];
+                      for await (const chunk of stream) {
+                        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                      }
+                      const out = Buffer.concat(chunks);
+                      if (out.length > 0) return out;
+                    }
+                    throw primaryErr;
+                  }
+                  return null;
+                };
+
                 const unwrapped = unwrapBaileysMessage(msg.message);
-                if (hasDownloadableImage(unwrapped) && unwrapped) {
+                const directFound = findMediaInMessage(unwrapped || msg.message);
+                if (directFound && directFound.kind === 'image') {
+                  const res = await downloadImageCandidate(directFound, msg.key);
+                  if (res) return res;
+                }
+
+                const ctx = findContextInfoDeep(msg.message) || findContextInfo(unwrapped);
+                if (ctx) {
+                  const selfBare = sock.user?.id ? sock.user.id.replace(/[:@].*$/, '') : '';
+                  const quotedParticipantBare = ctx.participant
+                    ? ctx.participant.replace(/[:@].*$/, '')
+                    : '';
+                  const quotedFromMe = Boolean(selfBare && quotedParticipantBare && selfBare === quotedParticipantBare);
+                  const quotedKey: proto.IMessageKey = {
+                    remoteJid,
+                    fromMe: quotedFromMe,
+                    id: ctx.stanzaId || msg.key.id || 'quoted',
+                    participant: ctx.participant,
+                  };
+                  const cachedOrig = ctx.stanzaId ? this.recentMessages.get(ctx.stanzaId) : undefined;
+                  const quotedFound = findMediaInMessage(ctx.quotedMessage);
+                  const cachedFound = findMediaInMessage(cachedOrig);
+                  const candidates =
+                    cachedFound?.hasCredentials && !quotedFound?.hasCredentials
+                      ? [cachedFound, quotedFound]
+                      : [quotedFound, cachedFound];
+                  for (const cand of candidates) {
+                    if (!cand || cand.kind !== 'image') continue;
+                    try {
+                      const res = await downloadImageCandidate(cand, quotedKey);
+                      if (res) return res;
+                    } catch {
+                      // try next candidate
+                    }
+                  }
+                }
+                return null;
+              },
+              getVideoBuffer: async () => {
+                const unwrapped = unwrapBaileysMessage(msg.message);
+                if (hasDownloadableVideo(unwrapped) && unwrapped) {
                   const buf = await sock.downloadMediaMessage(
                     { key: msg.key, message: unwrapped },
                     'buffer',
@@ -689,10 +1523,10 @@ class WhatsappBotManager {
                   return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
                 }
 
-                const ctx = findContextInfo(unwrapped);
+                const ctx = findContextInfoDeep(msg.message) || findContextInfo(unwrapped);
                 if (ctx?.quotedMessage) {
                   const quotedUnwrapped = unwrapBaileysMessage(ctx.quotedMessage);
-                  if (hasDownloadableImage(quotedUnwrapped) && quotedUnwrapped) {
+                  if (hasDownloadableVideo(quotedUnwrapped) && quotedUnwrapped) {
                     const buf = await sock.downloadMediaMessage(
                       {
                         key: {
@@ -715,6 +1549,295 @@ class WhatsappBotManager {
                 }
                 return null;
               },
+              getAudioBuffer: async () => {
+                const unwrapped = unwrapBaileysMessage(msg.message);
+                if (hasDownloadableAudio(unwrapped) && unwrapped) {
+                  const buf = await sock.downloadMediaMessage(
+                    { key: msg.key, message: unwrapped },
+                    'buffer',
+                    {},
+                    {
+                      logger: this.logger,
+                      reuploadRequest: sock.updateMediaMessage,
+                    },
+                  );
+                  return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                }
+
+                const ctx = findContextInfoDeep(msg.message) || findContextInfo(unwrapped);
+                if (ctx?.quotedMessage) {
+                  const quotedUnwrapped = unwrapBaileysMessage(ctx.quotedMessage);
+                  if (hasDownloadableAudio(quotedUnwrapped) && quotedUnwrapped) {
+                    const buf = await sock.downloadMediaMessage(
+                      {
+                        key: {
+                          remoteJid,
+                          fromMe: false,
+                          id: ctx.stanzaId || msg.key.id || 'quoted',
+                          participant: ctx.participant,
+                        },
+                        message: quotedUnwrapped,
+                      },
+                      'buffer',
+                      {},
+                      {
+                        logger: this.logger,
+                        reuploadRequest: sock.updateMediaMessage,
+                      },
+                    );
+                    return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                  }
+                }
+                return null;
+              },
+              getStickerBuffer: async () => {
+                const unwrapped = unwrapBaileysMessage(msg.message);
+                if (hasDownloadableSticker(unwrapped) && unwrapped) {
+                  const buf = await sock.downloadMediaMessage(
+                    { key: msg.key, message: unwrapped },
+                    'buffer',
+                    {},
+                    {
+                      logger: this.logger,
+                      reuploadRequest: sock.updateMediaMessage,
+                    },
+                  );
+                  return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                }
+
+                const ctx = findContextInfoDeep(msg.message) || findContextInfo(unwrapped);
+                if (ctx?.quotedMessage) {
+                  const quotedUnwrapped = unwrapBaileysMessage(ctx.quotedMessage);
+                  if (hasDownloadableSticker(quotedUnwrapped) && quotedUnwrapped) {
+                    const buf = await sock.downloadMediaMessage(
+                      {
+                        key: {
+                          remoteJid,
+                          fromMe: false,
+                          id: ctx.stanzaId || msg.key.id || 'quoted',
+                          participant: ctx.participant,
+                        },
+                        message: quotedUnwrapped,
+                      },
+                      'buffer',
+                      {},
+                      {
+                        logger: this.logger,
+                        reuploadRequest: sock.updateMediaMessage,
+                      },
+                    );
+                    return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                  }
+                }
+                return null;
+              },
+              getShareMedia: async () => {
+                const downloadCandidate = async (
+                  found: ExtractedMediaCandidate,
+                  keyForDownload: proto.IMessageKey,
+                ) => {
+                  const rawBuf = await sock.downloadMediaMessage(
+                    { key: keyForDownload, message: found.wrappedForBaileys },
+                    'buffer',
+                    {},
+                    { logger: this.logger, reuploadRequest: sock.updateMediaMessage },
+                  );
+                  const buffer = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf);
+                  if (buffer.length === 0) return null;
+                  const shareKind =
+                    found.mediaType === 'sticker'
+                      ? 'sticker'
+                      : found.mediaType === 'document'
+                        ? 'document'
+                        : found.kind;
+                  const stickerObj = found.mediaObj as proto.Message.IStickerMessage;
+                  return {
+                    kind: shareKind as 'image' | 'video' | 'audio' | 'sticker' | 'document',
+                    buffer,
+                    mimetype: found.mimetype,
+                    caption: found.caption,
+                    fileName: found.fileName,
+                    ptt: Boolean(found.ptt),
+                    isAnimated: Boolean(stickerObj?.isAnimated),
+                  };
+                };
+
+                const unwrapped = unwrapBaileysMessage(msg.message);
+                const directFound = findMediaInMessage(unwrapped || msg.message);
+                if (directFound && directFound.hasCredentials) {
+                  const directRes = await downloadCandidate(directFound, msg.key);
+                  if (directRes) return directRes;
+                }
+
+                const ctx = findContextInfoDeep(msg.message) || findContextInfo(unwrapped);
+                if (ctx) {
+                  const quotedKey: proto.IMessageKey = {
+                    remoteJid,
+                    fromMe: false,
+                    id: ctx.stanzaId || msg.key.id || 'quoted',
+                    participant: ctx.participant,
+                  };
+                  const cachedOrig = ctx.stanzaId ? this.recentMessages.get(ctx.stanzaId) : undefined;
+                  const quotedFound = findMediaInMessage(ctx.quotedMessage);
+                  const cachedFound = findMediaInMessage(cachedOrig);
+                  const picks =
+                    cachedFound?.hasCredentials && !quotedFound?.hasCredentials
+                      ? [cachedFound, quotedFound]
+                      : [quotedFound, cachedFound];
+                  for (const pick of picks) {
+                    if (!pick) continue;
+                    try {
+                      const res = await downloadCandidate(pick, quotedKey);
+                      if (res) return res;
+                    } catch {
+                      // try next candidate
+                    }
+                  }
+                }
+                return null;
+              },
+              getViewOnceMedia: async () => {
+                const downloadFoundMedia = async (
+                  found: ExtractedMediaCandidate,
+                  keyForDownload: proto.IMessageKey,
+                ): Promise<Buffer> => {
+                  try {
+                    const buf = await sock.downloadMediaMessage(
+                      { key: keyForDownload, message: found.wrappedForBaileys },
+                      'buffer',
+                      {},
+                      { logger: this.logger, reuploadRequest: sock.updateMediaMessage },
+                    );
+                    const out = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                    if (out.length > 0) return out;
+                  } catch (primaryErr) {
+                    if (
+                      found.mediaObj.mediaKey &&
+                      (found.mediaObj.directPath || found.mediaObj.url)
+                    ) {
+                      const rawKey = found.mediaObj.mediaKey;
+                      const stream = await downloadContentFromMessage(
+                        {
+                          mediaKey: Buffer.isBuffer(rawKey) ? rawKey : Buffer.from(rawKey),
+                          directPath: found.mediaObj.directPath || undefined,
+                          url: found.mediaObj.url || undefined,
+                        },
+                        found.mediaType,
+                      );
+                      const chunks: Buffer[] = [];
+                      for await (const chunk of stream) {
+                        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                      }
+                      const out = Buffer.concat(chunks);
+                      if (out.length > 0) return out;
+                    }
+                    throw primaryErr;
+                  }
+                  throw new Error('Buffer media kosong setelah diunduh');
+                };
+
+                const tryExtract = async (
+                  rawCandidate: proto.IMessage | null | undefined,
+                  keyForDownload: proto.IMessageKey,
+                  forceViewOnce = false,
+                ) => {
+                  if (!rawCandidate) return null;
+                  const found = findMediaInMessage(rawCandidate);
+                  if (!found) return null;
+                  const buffer = await downloadFoundMedia(found, keyForDownload);
+                  return {
+                    kind: found.kind,
+                    buffer,
+                    mimetype: found.mimetype,
+                    caption: found.caption,
+                    fileName: found.fileName,
+                    isViewOnce: found.isViewOnce || forceViewOnce,
+                    ptt: found.ptt,
+                  };
+                };
+
+                const unwrappedOuter = unwrapBaileysMessage(msg.message);
+                const ctx = findContextInfoDeep(msg.message) || findContextInfoDeep(unwrappedOuter);
+                const cachedOriginal = ctx?.stanzaId ? this.recentMessages.get(ctx.stanzaId) : undefined;
+
+                store.addLog(
+                  'INFO',
+                  'WA_VIEW_ONCE_DEBUG',
+                  JSON.stringify({
+                    msgKeys: msg.message ? Object.keys(msg.message) : [],
+                    hasCtx: Boolean(ctx),
+                    stanzaId: ctx?.stanzaId || null,
+                    quotedKeys: ctx?.quotedMessage ? Object.keys(ctx.quotedMessage) : [],
+                    hasCached: Boolean(cachedOriginal),
+                    cachedKeys: cachedOriginal ? Object.keys(cachedOriginal) : [],
+                    quotedVo: hasViewOnceWrapper(ctx?.quotedMessage),
+                    cachedVo: hasViewOnceWrapper(cachedOriginal),
+                  }),
+                );
+
+                if (ctx) {
+                  const quotedKey: proto.IMessageKey = {
+                    remoteJid,
+                    fromMe: false,
+                    id: ctx.stanzaId || msg.key.id || 'quoted',
+                    participant: ctx.participant,
+                  };
+
+                  const quotedMedia = findMediaInMessage(ctx.quotedMessage);
+                  const cachedMedia = findMediaInMessage(cachedOriginal);
+                  const forceVo =
+                    hasViewOnceWrapper(ctx.quotedMessage) || hasViewOnceWrapper(cachedOriginal);
+
+                  // Prioritize whichever copy still has mediaKey + url/directPath
+                  const candidates: Array<{ raw: proto.IMessage | undefined; label: string }> = [];
+                  if (cachedOriginal && cachedMedia?.hasCredentials) {
+                    candidates.push({ raw: cachedOriginal, label: 'cached' });
+                    if (ctx.quotedMessage) candidates.push({ raw: ctx.quotedMessage, label: 'quoted' });
+                  } else {
+                    if (ctx.quotedMessage) candidates.push({ raw: ctx.quotedMessage, label: 'quoted' });
+                    if (cachedOriginal) candidates.push({ raw: cachedOriginal, label: 'cached' });
+                  }
+
+                  let lastDownloadErr: Error | null = null;
+                  for (const cand of candidates) {
+                    try {
+                      const res = await tryExtract(cand.raw, quotedKey, forceVo);
+                      if (res) return res;
+                    } catch (err) {
+                      lastDownloadErr = err instanceof Error ? err : new Error(String(err));
+                    }
+                  }
+
+                  // If the user DID reply to a View Once or media message (not plain text), throw a clear error
+                  const quotedLooksLikeStrippedVoOrMedia =
+                    forceVo ||
+                    Boolean(quotedMedia) ||
+                    Boolean(cachedMedia) ||
+                    Boolean(
+                      ctx.quotedMessage &&
+                        !hasReadableTextInMessage(ctx.quotedMessage) &&
+                        !ctx.quotedMessage.conversation &&
+                        !ctx.quotedMessage.extendedTextMessage,
+                    );
+
+                  if (lastDownloadErr) {
+                    throw lastDownloadErr;
+                  }
+                  if (quotedLooksLikeStrippedVoOrMedia) {
+                    throw new Error(
+                      'Media View Once terdeteksi, tetapi kunci media (mediaKey/URL) tidak disertakan WhatsApp. Kirim ulang pesan View Once saat bot sudah aktif (jangan dibuka dulu sebelum bot menerimanya), lalu reply .rvo.',
+                    );
+                  }
+                }
+
+                // Direct View Once message with caption .rvo / .vo
+                if (msg.message && hasViewOnceWrapper(msg.message)) {
+                  const res = await tryExtract(msg.message, msg.key, true);
+                  if (res) return res;
+                }
+
+                return null;
+              },
               sendDocument: async (jid, buffer, fileName, mimetype, caption) => {
                 const sent = await sock.sendMessage(jid, {
                   document: buffer,
@@ -724,30 +1847,101 @@ class WhatsappBotManager {
                 });
                 this.rememberBotMessageId(sent?.key?.id);
               },
+              listJoinedGroups: async () => {
+                const participating = await sock.groupFetchAllParticipating();
+                return Object.values(participating)
+                  .filter((g) => Boolean(g?.id && g.id.endsWith('@g.us')))
+                  .map((g) => ({
+                    id: g.id,
+                    subject: g.subject || g.id,
+                    announce: Boolean(g.announce),
+                  }));
+              },
+              getGroupMetadata: async () => {
+                if (!isGroup) return null;
+                const meta = await sock.groupMetadata(remoteJid);
+                return {
+                  subject: meta.subject,
+                  owner: meta.owner,
+                  desc: meta.desc,
+                  announce: meta.announce,
+                  participants: meta.participants.map((p) => ({
+                    id: p.id,
+                    phoneNumber: (p as { phoneNumber?: string }).phoneNumber,
+                    lid: (p as { lid?: string }).lid,
+                    admin: p.admin ?? null,
+                  })),
+                };
+              },
+              kickGroupParticipants: async (jids) => {
+                await sock.groupParticipantsUpdate(remoteJid, jids, 'remove');
+              },
+              groupParticipantsAction: async (action, jids) => {
+                await sock.groupParticipantsUpdate(remoteJid, jids, action);
+              },
+              groupSettingUpdate: async (setting) => {
+                await sock.groupSettingUpdate(remoteJid, setting);
+              },
+              getGroupInviteCode: async () => {
+                const code = await sock.groupInviteCode(remoteJid);
+                if (!code) throw new Error('Kode undangan grup tidak tersedia');
+                return code;
+              },
+              revokeGroupInviteCode: async () => {
+                const code = await sock.groupRevokeInvite(remoteJid);
+                if (!code) throw new Error('Gagal mereset kode undangan grup');
+                return code;
+              },
+              sendHidetag: async (jid, bodyText, mentions) => {
+                const sent = await sock.sendMessage(jid, {
+                  text: bodyText,
+                  mentions,
+                });
+                this.rememberBotMessageId(sent?.key?.id);
+              },
+              onDeferredOutcome: async (succeeded) => {
+                await reactToMessage(succeeded ? '✅' : '❌');
+              },
             });
+
+            if (outcome === 'success') {
+              await reactToMessage('✅');
+            } else if (outcome === 'failed') {
+              await reactToMessage('❌');
+            }
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : 'unknown error';
             store.addLog('ERROR', 'WHATSAPP_CMD', `Command failed for +${waPhone}: ${errMsg}`);
+            await reactToMessage('❌');
           }
         }
       });
 
-      if (needsPairing && cleanPhone) {
-        await new Promise((r) => setTimeout(r, 1800));
-        if (this.sock !== sock) {
-          return store.getSessionInfo();
-        }
-        const rawCode = await sock.requestPairingCode(cleanPhone);
-        const formatted = rawCode.length === 8 ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}` : rawCode;
-        const expiresAt = new Date(Date.now() + 180_000).toISOString();
+      if (needsPairing && cleanPhone && pairingReadyPromise) {
+        try {
+          const rawCode = await this.requestPairingCodeSafe(sock, cleanPhone, pairingReadyPromise, 25_000);
+          if (this.sock !== sock) {
+            return store.getSessionInfo();
+          }
+          const formatted = rawCode.length === 8 ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}` : rawCode;
+          const expiresAt = new Date(Date.now() + 180_000).toISOString();
 
-        store.updateSessionInfo({
-          status: 'PAIRING_PENDING',
-          phoneNumber: cleanPhone,
-          pairingCode: formatted,
-          pairingExpiresAt: expiresAt,
-        });
-        store.addLog('INFO', 'WHATSAPP_PAIRING', `Generated 8-digit pairing code for ${cleanPhone}`);
+          store.updateSessionInfo({
+            status: 'PAIRING_PENDING',
+            phoneNumber: cleanPhone,
+            pairingCode: formatted,
+            pairingExpiresAt: expiresAt,
+            lastDisconnectReason: null,
+          });
+          store.addLog('INFO', 'WHATSAPP_PAIRING', `Generated 8-digit pairing code for ${cleanPhone}`);
+        } catch (pairErr) {
+          // Ensure failed partial pairing doesn't leave unregistered `creds.me` around
+          this.closeActiveSocket();
+          if (!store.hasBaileysCreds()) {
+            store.clearBaileysAuth();
+          }
+          throw pairErr;
+        }
       }
 
       return store.getSessionInfo();
@@ -756,6 +1950,7 @@ class WhatsappBotManager {
       store.updateSessionInfo({
         status: 'DISCONNECTED',
         pairingCode: null,
+        pairingExpiresAt: null,
         lastDisconnectReason: msg,
       });
       store.addLog('ERROR', 'WHATSAPP_BOT', msg);
@@ -807,8 +2002,13 @@ class WhatsappBotManager {
 
   public async shutdownGracefully(): Promise<void> {
     this.manualStop = true;
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     this.closeActiveSocket();
-    store.persistNow();
+    this.flushRecentMediaCache();
+    store.flushPendingSave();
   }
 }
 

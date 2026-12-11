@@ -1,14 +1,100 @@
 import { auth } from '../firebase';
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Please sign in first');
+const OPERATOR_TOKEN_KEY = 'baxdev_operator_token';
+let memoryOperatorToken: string | null = null;
+let pendingTokenPromise: Promise<string> | null = null;
+
+export class PasscodeRequiredError extends Error {
+  constructor(message = 'Admin passcode required') {
+    super(message);
+    this.name = 'PasscodeRequiredError';
   }
-  const token = await user.getIdToken();
+}
+
+function readStoredOperatorToken(): string | null {
+  if (memoryOperatorToken) return memoryOperatorToken;
+  try {
+    const val = window.sessionStorage.getItem(OPERATOR_TOKEN_KEY);
+    if (val) {
+      memoryOperatorToken = val;
+      return val;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return null;
+}
+
+function writeStoredOperatorToken(token: string | null): void {
+  memoryOperatorToken = token;
+  try {
+    if (token) {
+      window.sessionStorage.setItem(OPERATOR_TOKEN_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(OPERATOR_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage access issues
+  }
+}
+
+export function clearOperatorSession(): void {
+  writeStoredOperatorToken(null);
+}
+
+export async function unlockOperatorWithPasscode(passcode = ''): Promise<string> {
+  const resp = await fetch('/api/auth/operator', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode }),
+  });
+
+  const text = await resp.text();
+  let json: { ok?: boolean; token?: string; error?: string; passcodeRequired?: boolean } = {};
+  try {
+    json = JSON.parse(text) as typeof json;
+  } catch {
+    // non-json
+  }
+
+  if (!resp.ok || !json.token) {
+    if (resp.status === 401 || json.passcodeRequired) {
+      throw new PasscodeRequiredError(json.error || 'Admin passcode required');
+    }
+    throw new Error(json.error || `Failed to create operator session (HTTP ${resp.status})`);
+  }
+
+  writeStoredOperatorToken(json.token);
+  return json.token;
+}
+
+async function getOperatorToken(): Promise<string> {
+  const existing = readStoredOperatorToken();
+  if (existing) return existing;
+
+  if (!pendingTokenPromise) {
+    pendingTokenPromise = unlockOperatorWithPasscode('').finally(() => {
+      pendingTokenPromise = null;
+    });
+  }
+  return pendingTokenPromise;
+}
+
+export async function getAuthHeaders(includeJsonContentType = true): Promise<Record<string, string>> {
+  let token = '';
+  if (auth.currentUser) {
+    try {
+      token = await auth.currentUser.getIdToken();
+    } catch {
+      token = '';
+    }
+  }
+  if (!token) {
+    token = await getOperatorToken();
+  }
   return {
     Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
+    ...(includeJsonContentType ? { 'Content-Type': 'application/json' } : {}),
   };
 }
 
@@ -16,27 +102,59 @@ export async function apiRequest<T>(
   url: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const headers = await getAuthHeaders();
-  const resp = await fetch(url, {
-    ...options,
-    headers: {
-      ...headers,
-      ...(options.headers || {}),
-    },
-  });
+  const perform = async (): Promise<{ resp: Response; text: string; json: Record<string, unknown> }> => {
+    const headers = await getAuthHeaders();
+    const resp = await fetch(url, {
+      ...options,
+      headers: {
+        ...headers,
+        ...(options.headers || {}),
+      },
+    });
+    const text = await resp.text();
+    let json: Record<string, unknown> = {};
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      // non-json
+    }
+    return { resp, text, json };
+  };
 
-  const text = await resp.text();
-  let json: Record<string, unknown> = {};
-  try {
-    json = JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    // non-json
+  let attempt = await perform();
+  if (attempt.resp.status === 401 && !auth.currentUser) {
+    clearOperatorSession();
+    attempt = await perform();
   }
 
+  if (!attempt.resp.ok) {
+    if (attempt.resp.status === 401 && attempt.json.passcodeRequired) {
+      throw new PasscodeRequiredError(String(attempt.json.error || 'Admin passcode required'));
+    }
+    throw new Error(String(attempt.json.error || `Request failed (HTTP ${attempt.resp.status})`));
+  }
+  return attempt.json as T;
+}
+
+export async function downloadAuthorizedText(url: string, filename: string): Promise<void> {
+  let headers = await getAuthHeaders(false);
+  let resp = await fetch(url, { headers });
+  if (resp.status === 401 && !auth.currentUser) {
+    clearOperatorSession();
+    headers = await getAuthHeaders(false);
+    resp = await fetch(url, { headers });
+  }
   if (!resp.ok) {
-    throw new Error(String(json.error || `Request failed (HTTP ${resp.status})`));
+    throw new Error(`Export failed (HTTP ${resp.status})`);
   }
-  return json as T;
+  const text = await resp.text();
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(blobUrl);
 }
 
 export async function subscribeDashboardEvents(handlers: {

@@ -1,20 +1,23 @@
-import { Download, KeyRound, Search, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+import { Crown, Download, KeyRound, Search, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
 import React, { useState } from 'react';
-import { apiRequest } from '../../lib/api';
-import { auth } from '../../firebase';
-import type { MusicLibraryItem, WhatsappUserRecord } from '../../types/dashboard';
+import { apiRequest, downloadAuthorizedText } from '../../lib/api';
+import type { MusicLibraryItem, VipUserRecord, WhatsappUserRecord } from '../../types/dashboard';
 
 interface UsersViewProps {
   users: WhatsappUserRecord[];
+  vipUsers: VipUserRecord[];
   library: MusicLibraryItem[];
   onRefresh: () => Promise<void>;
 }
 
-export const UsersView: React.FC<UsersViewProps> = ({ users, library, onRefresh }) => {
+export const UsersView: React.FC<UsersViewProps> = ({ users, vipUsers, library, onRefresh }) => {
   const [waPhone, setWaPhone] = useState('');
   const [usernameOrId, setUsernameOrId] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [vipPhone, setVipPhone] = useState('');
+  const [vipDays, setVipDays] = useState('0');
   const [submitting, setSubmitting] = useState(false);
+  const [vipSubmitting, setVipSubmitting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -55,22 +58,45 @@ export const UsersView: React.FC<UsersViewProps> = ({ users, library, onRefresh 
     }
   };
 
+  const handleAddVip = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    setVipSubmitting(true);
+    try {
+      const daysNum = Number.parseInt(vipDays || '0', 10) || 0;
+      const resp = await apiRequest<{ ok: boolean; vip: VipUserRecord }>('/api/vip', {
+        method: 'POST',
+        body: JSON.stringify({ waPhone: vipPhone, days: daysNum }),
+      });
+      setMessage(
+        `VIP saved for +${resp.vip.waPhone} (${resp.vip.expiresAt ? `${daysNum} days` : 'Permanent'})`,
+      );
+      setVipPhone('');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add VIP');
+    } finally {
+      setVipSubmitting(false);
+    }
+  };
+
+  const handleRemoveVip = async (phone: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/vip/${encodeURIComponent(phone)}`, { method: 'DELETE' });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove VIP');
+    }
+  };
+
   const handleExportTxt = async (phone: string) => {
     try {
-      const token = await auth.currentUser?.getIdToken();
-      if (!token) return;
-      const resp = await fetch(`/api/library/${encodeURIComponent(phone)}/export`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!resp.ok) throw new Error('Export failed');
-      const text = await resp.text();
-      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `baxdev-library-${phone}.txt`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await downloadAuthorizedText(
+        `/api/library/${encodeURIComponent(phone)}/export`,
+        `baxdev-library-${phone}.txt`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to export TXT');
     }
@@ -214,25 +240,114 @@ export const UsersView: React.FC<UsersViewProps> = ({ users, library, onRefresh 
           )}
         </div>
       </div>
+
+      {/* VIP Access Manager (Persisted to Vault & Firebase) */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <form onSubmit={(e) => void handleAddVip(e)} className="liquid-glass rounded-2xl p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <Crown className="w-4 h-4 text-[#8cfe00]" />
+            <h3 className="text-base font-semibold text-white">Add VIP Access</h3>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs text-zinc-400">WhatsApp Number (Country Code)</label>
+            <input
+              type="text"
+              required
+              value={vipPhone}
+              onChange={(e) => setVipPhone(e.target.value.replace(/\D/g, ''))}
+              placeholder="6281234567890"
+              className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs text-zinc-400">Duration in Days (0 = Permanent)</label>
+            <input
+              type="number"
+              min={0}
+              max={3650}
+              value={vipDays}
+              onChange={(e) => setVipDays(e.target.value)}
+              className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={vipSubmitting}
+            className="w-full py-2.5 rounded-lg bg-[#8cfe00] text-black text-sm font-semibold hover:bg-[#a0ff33] disabled:opacity-50 transition-colors"
+          >
+            {vipSubmitting ? 'Saving VIP...' : 'Save VIP to Firebase'}
+          </button>
+        </form>
+
+        <div className="liquid-glass rounded-2xl p-6 space-y-4 lg:col-span-2">
+          <h3 className="text-base font-semibold text-white">Active VIP Members ({vipUsers.length})</h3>
+          {vipUsers.length === 0 ? (
+            <p className="text-sm text-zinc-500 py-8 text-center">
+              No VIP users yet. Add a VIP here or send .addvip &lt;number&gt; [days] in WhatsApp.
+            </p>
+          ) : (
+            <div className="divide-y divide-white/10">
+              {vipUsers.map((v) => (
+                <div
+                  key={v.waPhone}
+                  className="py-3.5 flex items-center justify-between gap-4"
+                >
+                  <div>
+                    <div className="text-sm font-mono font-semibold text-[#8cfe00]">+{v.waPhone}</div>
+                    <div className="text-xs text-zinc-400">
+                      {v.expiresAt
+                        ? `Expires ${new Date(v.expiresAt).toLocaleString()}`
+                        : 'Permanent VIP Unlimited'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveVip(v.waPhone)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-500/30 bg-red-950/30 text-xs font-medium text-red-300 hover:bg-red-950/50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Revoke VIP
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 };
 
-export const RobloxApiView: React.FC<{ users: WhatsappUserRecord[] }> = ({ users }) => {
-  const [usernameOrId, setUsernameOrId] = useState('');
+interface RobloxApiViewProps {
+  users: WhatsappUserRecord[];
+  settings?: import('../../types/dashboard').AppSettings;
+  onRefresh?: () => Promise<void>;
+}
+
+export const RobloxApiView: React.FC<RobloxApiViewProps> = ({ users, settings, onRefresh }) => {
+  const [usernameOrId, setUsernameOrId] = useState(settings?.defaultRobloxUsername || '');
   const [apiKey, setApiKey] = useState('');
+  const [saveToServer, setSaveToServer] = useState(true);
   const [verifyResult, setVerifyResult] = useState<Record<string, unknown> | null>(null);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
 
-  const [selectedPhone, setSelectedPhone] = useState(users[0]?.waPhone || '');
+  const [selectedPhone, setSelectedPhone] = useState(
+    users[0]?.waPhone || (settings?.hasDefaultRobloxApiKey ? '__server_default__' : ''),
+  );
   const [assetId, setAssetId] = useState('');
   const [universeId, setUniverseId] = useState('');
   const [assetResult, setAssetResult] = useState<string | null>(null);
 
-  const activePhone = selectedPhone || users[0]?.waPhone || '';
+  const activePhone =
+    selectedPhone ||
+    users[0]?.waPhone ||
+    (settings?.hasDefaultRobloxApiKey ? '__server_default__' : '');
 
-  const handleTestKey = async (e: React.FormEvent) => {
+  const handleTestKey = async (e: React.FormEvent, useSavedKey = false) => {
     e.preventDefault();
     setVerifyError(null);
     setVerifyResult(null);
@@ -240,9 +355,17 @@ export const RobloxApiView: React.FC<{ users: WhatsappUserRecord[] }> = ({ users
     try {
       const resp = await apiRequest<Record<string, unknown>>('/api/roblox/validate', {
         method: 'POST',
-        body: JSON.stringify({ usernameOrId, apiKey }),
+        body: JSON.stringify({
+          usernameOrId: usernameOrId.trim() || settings?.defaultRobloxUsername || '',
+          apiKey: useSavedKey ? '' : apiKey.trim(),
+          useSavedKey,
+          saveToServer: useSavedKey ? false : saveToServer,
+        }),
       });
       setVerifyResult(resp);
+      if (resp.savedOnServer && onRefresh) {
+        await onRefresh();
+      }
     } catch (err) {
       setVerifyError(err instanceof Error ? err.message : 'Validation error');
     } finally {
@@ -280,44 +403,79 @@ export const RobloxApiView: React.FC<{ users: WhatsappUserRecord[] }> = ({ users
     <div className="space-y-6">
       <div className="space-y-1">
         <p className="text-xs text-zinc-400">
-          Direct Roblox Open Cloud API · Introspect, Safe Probe, Asset Inspection &amp; Experience Permissions
+          Direct Roblox Open Cloud API · Introspect, Safe Probe, Asset Inspection &amp; Server Key Vault
         </p>
         <h2 className="text-2xl font-semibold text-white">Roblox Open Cloud Tools</h2>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <form onSubmit={(e) => void handleTestKey(e)} className="liquid-glass rounded-2xl p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-[#8cfe00]" />
-            <h3 className="text-base font-semibold text-white">Username &amp; API Key Probe</h3>
+        <form onSubmit={(e) => void handleTestKey(e, false)} className="liquid-glass rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-[#8cfe00]" />
+              <h3 className="text-base font-semibold text-white">Username &amp; API Key Probe</h3>
+            </div>
+            {settings?.hasDefaultRobloxApiKey && (
+              <span className="text-[11px] font-mono text-[#8cfe00]">
+                Saved: {settings.defaultRobloxKeyMasked || 'Encrypted'}
+              </span>
+            )}
           </div>
 
           <input
             type="text"
-            required
+            required={!settings?.defaultRobloxUsername}
             value={usernameOrId}
             onChange={(e) => setUsernameOrId(e.target.value)}
-            placeholder="Roblox username or User ID"
+            placeholder={settings?.defaultRobloxUsername || 'Roblox username or User ID'}
             className="w-full rounded-lg bg-black/70 border border-white/15 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-[#8cfe00]"
           />
 
           <input
             type="password"
-            required
+            required={!settings?.hasDefaultRobloxApiKey}
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
-            placeholder="Roblox Open Cloud API Key (not saved)"
+            placeholder={
+              settings?.hasDefaultRobloxApiKey
+                ? `Tersimpan di server (${settings.defaultRobloxKeyMasked}) — isi untuk ganti`
+                : 'Roblox Open Cloud API Key (akan disimpan terenkripsi)'
+            }
             className="w-full rounded-lg bg-black/70 border border-white/15 px-3.5 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
           />
 
-          <button
-            type="submit"
-            disabled={testing}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#8cfe00] text-black text-sm font-semibold hover:bg-[#a0ff33] disabled:opacity-50"
-          >
-            <ShieldCheck className="w-4 h-4" />
-            {testing ? 'Probing Roblox API...' : 'Run Live Validation'}
-          </button>
+          <label className="flex items-center gap-2 text-xs text-zinc-300 select-none cursor-pointer">
+            <input
+              type="checkbox"
+              checked={saveToServer}
+              onChange={(e) => setSaveToServer(e.target.checked)}
+              className="rounded border-white/20 bg-black/70 accent-[#8cfe00]"
+            />
+            <span>Simpan Roblox API Key terenkripsi di server hosting</span>
+          </label>
+
+          <div className="flex flex-wrap gap-2.5">
+            <button
+              type="submit"
+              disabled={testing || (!apiKey.trim() && !settings?.hasDefaultRobloxApiKey)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#8cfe00] text-black text-sm font-semibold hover:bg-[#a0ff33] disabled:opacity-50"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              {testing ? 'Probing Roblox API...' : saveToServer && apiKey.trim() ? 'Validasi & Simpan ke Server' : 'Run Live Validation'}
+            </button>
+
+            {settings?.hasDefaultRobloxApiKey && !apiKey.trim() && (
+              <button
+                type="button"
+                disabled={testing}
+                onClick={(e) => void handleTestKey(e, true)}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-white/15 bg-white/5 text-white text-sm font-medium hover:bg-white/10 disabled:opacity-50"
+              >
+                <KeyRound className="w-4 h-4 text-[#8cfe00]" />
+                Test Key Tersimpan
+              </button>
+            )}
+          </div>
 
           {verifyError && (
             <div className="rounded-lg border border-red-500/30 bg-red-950/30 p-3 text-xs text-red-200">
@@ -342,14 +500,21 @@ export const RobloxApiView: React.FC<{ users: WhatsappUserRecord[] }> = ({ users
             onChange={(e) => setSelectedPhone(e.target.value)}
             className="w-full rounded-lg bg-black/70 border border-white/15 px-3.5 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
           >
-            {users.length === 0 ? (
-              <option value="">No linked user available</option>
+            {users.length === 0 && !settings?.hasDefaultRobloxApiKey ? (
+              <option value="">No linked user or saved key available</option>
             ) : (
-              users.map((u) => (
-                <option key={u.waPhone} value={u.waPhone}>
-                  +{u.waPhone} ({u.robloxUsername})
-                </option>
-              ))
+              <>
+                {settings?.hasDefaultRobloxApiKey && (
+                  <option value="__server_default__">
+                    Server Default Key ({settings.defaultRobloxUsername || settings.defaultRobloxKeyMasked})
+                  </option>
+                )}
+                {users.map((u) => (
+                  <option key={u.waPhone} value={u.waPhone}>
+                    +{u.waPhone} ({u.robloxUsername})
+                  </option>
+                ))}
+              </>
             )}
           </select>
 

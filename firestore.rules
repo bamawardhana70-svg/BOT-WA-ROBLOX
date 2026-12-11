@@ -16,7 +16,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerified() && (
-        request.auth.token.email == 'bamawardhana70@gmail.com' ||
+        request.auth.token.email == 'raydaanakkecil@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -42,12 +42,12 @@ service cloud.firestore {
     }
 
     function isValidPlatform(platform) {
-      return platform is string && platform in ['youtube', 'tiktok'];
+      return platform is string && platform in ['youtube', 'tiktok', 'image', 'mesh'];
     }
 
     function isValidWhatsappUser(data) {
       return data.keys().hasAll(['ownerId', 'waPhone', 'robloxUserId', 'robloxUsername', 'encryptedApiKey', 'keyMasked', 'scopesVerified', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'waPhone', 'robloxUserId', 'robloxUsername', 'robloxDisplayName', 'robloxAvatarUrl', 'encryptedApiKey', 'keyMasked', 'scopesVerified', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'waPhone', 'robloxUserId', 'robloxUsername', 'robloxDisplayName', 'robloxAvatarUrl', 'encryptedApiKey', 'keyMasked', 'scopesVerified', 'validationDetail', 'status', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && data.waPhone is string && data.waPhone.size() >= 6 && data.waPhone.size() <= 32 && data.waPhone.matches('^[0-9]{6,20}$')
@@ -58,7 +58,31 @@ service cloud.firestore {
         && data.encryptedApiKey is string && data.encryptedApiKey.size() >= 16 && data.encryptedApiKey.size() <= 2048
         && data.keyMasked is string && data.keyMasked.size() >= 4 && data.keyMasked.size() <= 32
         && data.scopesVerified is bool
+        && (!('validationDetail' in data) || (data.validationDetail is string && data.validationDetail.size() <= 256))
         && data.status is string && data.status in ['active', 'revoked']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVipUser(data) {
+      return data.keys().hasAll(['ownerId', 'waPhone', 'addedBy', 'permanent', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'waPhone', 'addedBy', 'expiresAt', 'permanent', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.waPhone is string && data.waPhone.size() >= 6 && data.waPhone.size() <= 32 && data.waPhone.matches('^[0-9]{6,20}$')
+        && data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 32
+        && (!('expiresAt' in data) || (data.expiresAt is string && data.expiresAt.size() <= 64))
+        && data.permanent is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBannedUser(data) {
+      return data.keys().hasAll(['ownerId', 'waPhone', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'waPhone', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.waPhone is string && data.waPhone.size() >= 6 && data.waPhone.size() <= 32 && data.waPhone.matches('^[0-9]{6,20}$')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -134,7 +158,7 @@ service cloud.firestore {
 
     function isValidAppSettings(data) {
       return data.keys().hasAll(['ownerId', 'maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'robloxDescription', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'robloxDescription', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'freeDailyLimit', 'botMode', 'robloxDescription', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && data.maxLinksPerBatch is int && data.maxLinksPerBatch >= 1 && data.maxLinksPerBatch <= 20
@@ -142,6 +166,8 @@ service cloud.firestore {
         && data.maxAudioDurationSec is int && data.maxAudioDurationSec >= 30 && data.maxAudioDurationSec <= 1200
         && data.maxFileSizeMb is int && data.maxFileSizeMb >= 1 && data.maxFileSizeMb <= 50
         && isValidSpeed(data.defaultSpeed)
+        && (!('freeDailyLimit' in data) || (data.freeDailyLimit is int && data.freeDailyLimit >= 1 && data.freeDailyLimit <= 500))
+        && (!('botMode' in data) || (data.botMode is string && data.botMode in ['public', 'vip', 'owner']))
         && data.robloxDescription is string && data.robloxDescription.size() <= 256
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -177,8 +203,28 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['robloxUserId', 'robloxUsername', 'robloxDisplayName', 'robloxAvatarUrl', 'encryptedApiKey', 'keyMasked', 'scopesVerified', 'status', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['robloxUserId', 'robloxUsername', 'robloxDisplayName', 'robloxAvatarUrl', 'encryptedApiKey', 'keyMasked', 'scopesVerified', 'validationDetail', 'status', 'updatedAt']);
       allow delete: if isValidId(waId) && (isOwnerResource() || isAdmin());
+    }
+
+    match /vip_users/{waPhone} {
+      allow get: if isValidId(waPhone) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isValidId(waPhone) && isValidVipUser(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(waPhone) && isValidVipUser(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['addedBy', 'expiresAt', 'permanent', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(waPhone);
+    }
+
+    match /banned_users/{waPhone} {
+      allow get: if isValidId(waPhone) && (isOwnerResource() || isAdmin());
+      allow list: if isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isValidId(waPhone) && isValidBannedUser(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(waPhone);
     }
 
     match /upload_queues/{queueId} {
@@ -238,7 +284,7 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'robloxDescription', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'freeDailyLimit', 'botMode', 'robloxDescription', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(settingId);
     }
 

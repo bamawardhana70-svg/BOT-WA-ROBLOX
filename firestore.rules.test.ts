@@ -11,6 +11,6 @@ export const DIRTY_DOZEN_CASES = [
   { name: 'Non-admin terminal state overwrite', collection: 'upload_history', op: 'update', payload: { status: 'FAILED' } },
   { name: 'Oversized 10KB title value poisoning', collection: 'music_library', op: 'update', payload: { title: 'A'.repeat(10000) } },
   { name: 'Unscoped cross-user list query', collection: 'whatsapp_users', op: 'list', auth: { uid: 'u1', email_verified: true } },
-  { name: 'Non-admin write to app_settings', collection: 'app_settings', op: 'create', auth: { uid: 'u1', email_verified: true } },
+  { name: 'Non-admin write to vip_users', collection: 'vip_users', op: 'create', auth: { uid: 'u1', email_verified: true } },
   { name: 'Self-escalation into admins collection', collection: 'admins', op: 'create', auth: { uid: 'u1', email_verified: true } },
 ];

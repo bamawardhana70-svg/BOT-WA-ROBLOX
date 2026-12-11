@@ -272,6 +272,187 @@ export async function processAudioSpeedAndEncode(params: {
   }
 }
 
+export async function extractMp3FromBuffer(
+  inputBuffer: Buffer,
+  maxSizeMb = 40,
+): Promise<Buffer> {
+  const maxBytes = maxSizeMb * 1024 * 1024;
+  if (inputBuffer.length === 0) {
+    throw new Error('Input media buffer is empty');
+  }
+  if (inputBuffer.length > maxBytes) {
+    throw new Error(`Input media exceeds max size limit (${maxSizeMb} MB)`);
+  }
+
+  const id = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  const inputPath = safeTmpPath(`tt_in_${id}.bin`);
+  const outputPath = safeTmpPath(`tt_out_${id}.mp3`);
+
+  try {
+    fs.writeFileSync(inputPath, inputBuffer);
+    await execFileAsync(
+      resolveFfmpegPath(),
+      ['-y', '-i', inputPath, '-vn', '-acodec', 'libmp3lame', '-b:a', '128k', '-ac', '2', '-ar', '44100', outputPath],
+      { timeout: 90_000 },
+    );
+    if (!fs.existsSync(outputPath)) {
+      throw new Error('FFmpeg did not generate MP3 output');
+    }
+    const out = fs.readFileSync(outputPath);
+    if (out.length < 512) {
+      throw new Error('Converted MP3 output is unexpectedly small');
+    }
+    return out;
+  } finally {
+    for (const p of [inputPath, outputPath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
+export type AudioEffectType = 'bass' | 'nightcore' | 'slow';
+
+export async function convertBufferToVoiceNoteOgg(
+  inputBuffer: Buffer,
+  maxSizeMb = 25,
+): Promise<{ buffer: Buffer; durationSec: number }> {
+  const maxBytes = maxSizeMb * 1024 * 1024;
+  if (!inputBuffer || inputBuffer.length === 0) {
+    throw new Error('Buffer media kosong, tidak dapat dikonversi ke Voice Note');
+  }
+  if (inputBuffer.length > maxBytes) {
+    throw new Error(`Ukuran media melebihi batas ${maxSizeMb} MB`);
+  }
+
+  const id = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  const inputPath = safeTmpPath(`vn_in_${id}.bin`);
+  const outputPath = safeTmpPath(`vn_out_${id}.ogg`);
+
+  try {
+    fs.writeFileSync(inputPath, inputBuffer);
+    await execFileAsync(
+      resolveFfmpegPath(),
+      [
+        '-y',
+        '-i',
+        inputPath,
+        '-vn',
+        '-c:a',
+        'libopus',
+        '-b:a',
+        '48k',
+        '-ac',
+        '1',
+        '-ar',
+        '48000',
+        '-application',
+        'voip',
+        outputPath,
+      ],
+      { timeout: 90_000 },
+    );
+    if (!fs.existsSync(outputPath)) {
+      throw new Error('FFmpeg gagal membuat Voice Note OGG Opus');
+    }
+    const out = fs.readFileSync(outputPath);
+    if (out.length < 256) {
+      throw new Error('Hasil konversi Voice Note terlalu kecil atau rusak');
+    }
+    const probe = await probeAudioFile(outputPath).catch(() => ({
+      durationSec: 0,
+      codecName: 'opus',
+      sampleRate: 48000,
+      channels: 1,
+      sizeBytes: out.length,
+    }));
+    return { buffer: out, durationSec: Math.round(probe.durationSec) };
+  } finally {
+    for (const p of [inputPath, outputPath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
+export async function applyAudioEffectFilter(
+  inputBuffer: Buffer,
+  effect: AudioEffectType,
+  maxSizeMb = 30,
+): Promise<Buffer> {
+  const maxBytes = maxSizeMb * 1024 * 1024;
+  if (!inputBuffer || inputBuffer.length === 0) {
+    throw new Error('Buffer audio kosong');
+  }
+  if (inputBuffer.length > maxBytes) {
+    throw new Error(`Ukuran media melebihi batas ${maxSizeMb} MB`);
+  }
+
+  let filterChain = '';
+  switch (effect) {
+    case 'bass':
+      filterChain = 'bass=g=12:f=110:w=0.6,acompressor=threshold=-16dB:ratio=3:attack=10:release=120';
+      break;
+    case 'nightcore':
+      filterChain = 'asetrate=44100*1.25,aresample=44100';
+      break;
+    case 'slow':
+      filterChain = 'asetrate=44100*0.84,aresample=44100,aecho=0.8:0.85:55:0.35';
+      break;
+  }
+
+  const id = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  const inputPath = safeTmpPath(`fx_in_${id}.bin`);
+  const outputPath = safeTmpPath(`fx_out_${id}.mp3`);
+
+  try {
+    fs.writeFileSync(inputPath, inputBuffer);
+    await execFileAsync(
+      resolveFfmpegPath(),
+      [
+        '-y',
+        '-i',
+        inputPath,
+        '-vn',
+        '-filter:a',
+        filterChain,
+        '-acodec',
+        'libmp3lame',
+        '-b:a',
+        '160k',
+        '-ac',
+        '2',
+        '-ar',
+        '44100',
+        outputPath,
+      ],
+      { timeout: 90_000 },
+    );
+    if (!fs.existsSync(outputPath)) {
+      throw new Error('FFmpeg gagal memproses efek audio');
+    }
+    const out = fs.readFileSync(outputPath);
+    if (out.length < 512) {
+      throw new Error('Output efek audio terlalu kecil atau rusak');
+    }
+    return out;
+  } finally {
+    for (const p of [inputPath, outputPath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
 export async function verifyFfmpegAvailable(): Promise<{
   available: boolean;
   version: string;

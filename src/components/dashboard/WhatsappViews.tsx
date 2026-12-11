@@ -1,5 +1,5 @@
 import { Check, Copy, KeyRound, Power, RefreshCw, RotateCw, ShieldCheck, Smartphone, Unplug } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { apiRequest } from '../../lib/api';
 import type { WhatsappSessionInfo } from '../../types/dashboard';
 
@@ -7,6 +7,14 @@ interface WhatsappViewsProps {
   mode: 'connection' | 'pairing';
   session: WhatsappSessionInfo;
   onSessionUpdated: (session: WhatsappSessionInfo) => void;
+}
+
+function normalizePhoneInput(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('08')) {
+    return `62${digits.slice(1)}`;
+  }
+  return digits;
 }
 
 export const WhatsappViews: React.FC<WhatsappViewsProps> = ({
@@ -18,9 +26,37 @@ export const WhatsappViews: React.FC<WhatsappViewsProps> = ({
   const [loadingAction, setLoadingAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (session.phoneNumber && (phoneInput === '' || phoneInput === '628')) {
+      setPhoneInput(session.phoneNumber);
+    }
+  }, [session.phoneNumber, phoneInput]);
+
+  useEffect(() => {
+    if (!session.pairingExpiresAt || session.status !== 'PAIRING_PENDING') return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [session.pairingExpiresAt, session.status]);
+
+  const remainingSec =
+    session.pairingExpiresAt && session.status === 'PAIRING_PENDING'
+      ? Math.max(0, Math.floor((new Date(session.pairingExpiresAt).getTime() - nowMs) / 1000))
+      : null;
+
+  const normalizedPreview = normalizePhoneInput(phoneInput);
 
   const handleConnect = async (forceFreshPairing: boolean) => {
     setError(null);
+    const cleaned = normalizePhoneInput(phoneInput);
+    if (!cleaned || cleaned.length < 8 || cleaned.length > 15) {
+      setError('Nomor WhatsApp tidak valid. Contoh: 6281234567890 atau 081234567890');
+      return;
+    }
+    if (cleaned !== phoneInput) {
+      setPhoneInput(cleaned);
+    }
     setLoadingAction(forceFreshPairing ? 'pair' : 'connect');
     try {
       const resp = await apiRequest<{ ok: boolean; session: WhatsappSessionInfo }>(
@@ -28,7 +64,7 @@ export const WhatsappViews: React.FC<WhatsappViewsProps> = ({
         {
           method: 'POST',
           body: JSON.stringify({
-            phoneNumber: phoneInput.replace(/\D/g, ''),
+            phoneNumber: cleaned,
             forceFreshPairing,
           }),
         },
@@ -130,6 +166,11 @@ export const WhatsappViews: React.FC<WhatsappViewsProps> = ({
               placeholder="6281234567890"
               className="w-full rounded-xl bg-black/70 border border-white/15 px-4 py-3 text-sm font-mono tabular-nums text-white placeholder:text-zinc-600 focus:outline-none focus:border-[#8cfe00]"
             />
+            {phoneInput.startsWith('08') && normalizedPreview !== phoneInput && (
+              <p className="text-[11px] font-mono text-[#8cfe00]">
+                Format otomatis ke E.164: {normalizedPreview}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-3">
@@ -156,20 +197,27 @@ export const WhatsappViews: React.FC<WhatsappViewsProps> = ({
 
           {/* Real 8-digit Pairing Code Box */}
           <div className="rounded-xl bg-[#071503] border border-[#8cfe00]/25 p-5 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-zinc-300">
                 Official WhatsApp 8-Digit Pairing Code
               </span>
-              {session.pairingCode && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopyCode()}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#8cfe00] hover:underline"
-                >
-                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copied ? 'Copied' : 'Copy Pairing Code'}
-                </button>
-              )}
+              <div className="flex items-center gap-3">
+                {remainingSec !== null && (
+                  <span className="text-[11px] font-mono tabular-nums text-amber-300">
+                    {remainingSec > 0 ? `Exp ${remainingSec}s` : 'Expired'}
+                  </span>
+                )}
+                {session.pairingCode && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyCode()}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#8cfe00] hover:underline"
+                  >
+                    {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copied ? 'Copied' : 'Copy Pairing Code'}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="py-3 text-center rounded-lg bg-black/70 border border-white/10">
@@ -181,7 +229,9 @@ export const WhatsappViews: React.FC<WhatsappViewsProps> = ({
                 <span className="text-sm font-mono text-zinc-500">
                   {session.status === 'CONNECTED'
                     ? 'Session already linked & active'
-                    : 'Click Connect WhatsApp to request code from WhatsApp servers'}
+                    : loadingAction !== null || session.status === 'CONNECTING'
+                      ? 'Menghubungkan ke server WhatsApp & menyiapkan kode...'
+                      : 'Click Connect WhatsApp to request code from WhatsApp servers'}
                 </span>
               )}
             </div>

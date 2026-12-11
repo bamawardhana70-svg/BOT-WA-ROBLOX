@@ -1,21 +1,55 @@
-import { Save, Trash2 } from 'lucide-react';
-import React, { useState } from 'react';
+import { Download, HardDrive, RefreshCw, Save, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiRequest } from '../../lib/api';
-import type { AppSettings, BotLogEntry, DashboardStateResponse, PlaybackSpeed } from '../../types/dashboard';
+import type {
+  AppSettings,
+  BotLogEntry,
+  DashboardStateResponse,
+  PlaybackSpeed,
+  ServerStorageStatus,
+} from '../../types/dashboard';
 
 interface SettingsViewProps {
   settings: AppSettings;
   system?: DashboardStateResponse['system'];
   onUpdated: (settings: AppSettings) => void;
+  onRefresh: () => Promise<void>;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ settings, system, onUpdated }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  settings,
+  system,
+  onUpdated,
+  onRefresh,
+}) => {
   const [form, setForm] = useState<AppSettings>(settings);
   const [theresavApiKey, setTheresavApiKey] = useState('');
   const [ytBackendSecret, setYtBackendSecret] = useState('');
+  const [defaultRobloxApiKey, setDefaultRobloxApiKey] = useState('');
+  const [defaultRobloxUsername, setDefaultRobloxUsername] = useState(
+    settings.defaultRobloxUsername || '',
+  );
   const [saving, setSaving] = useState(false);
+  const [storageBusy, setStorageBusy] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [localStorageStatus, setLocalStorageStatus] = useState<ServerStorageStatus | undefined>(
+    system?.storage,
+  );
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setForm(settings);
+    setDefaultRobloxUsername(settings.defaultRobloxUsername || '');
+  }, [settings]);
+
+  useEffect(() => {
+    if (system?.storage) {
+      setLocalStorageStatus(system.storage);
+    }
+  }, [system?.storage]);
+
+  const storageStatus = localStorageStatus || system?.storage;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -23,18 +57,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, system, on
     setError(null);
     setSavedMsg(null);
     try {
-      const resp = await apiRequest<{ ok: boolean; settings: AppSettings }>('/api/settings', {
+      const resp = await apiRequest<{
+        ok: boolean;
+        settings: AppSettings;
+        storage?: ServerStorageStatus;
+      }>('/api/settings', {
         method: 'PATCH',
         body: JSON.stringify({
           ...form,
           ...(theresavApiKey.trim() ? { theresavApiKey: theresavApiKey.trim() } : {}),
           ...(ytBackendSecret.trim() ? { ytBackendSecret: ytBackendSecret.trim() } : {}),
+          ...(defaultRobloxApiKey.trim()
+            ? {
+                defaultRobloxApiKey: defaultRobloxApiKey.trim(),
+                defaultRobloxUsername: defaultRobloxUsername.trim(),
+              }
+            : {}),
         }),
       });
       onUpdated(resp.settings);
+      if (resp.storage) setLocalStorageStatus(resp.storage);
       setTheresavApiKey('');
       setYtBackendSecret('');
-      setSavedMsg('Operational settings updated.');
+      setDefaultRobloxApiKey('');
+      setSavedMsg('Semua pengaturan & API Key berhasil disimpan ke server hosting.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed');
     } finally {
@@ -42,11 +88,117 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, system, on
     }
   };
 
+  const handleClearSecret = async (
+    field: 'clearTheresavApiKey' | 'clearYtBackendSecret' | 'clearDefaultRobloxApiKey',
+    label: string,
+  ) => {
+    setSaving(true);
+    setError(null);
+    setSavedMsg(null);
+    try {
+      const resp = await apiRequest<{
+        ok: boolean;
+        settings: AppSettings;
+        storage?: ServerStorageStatus;
+      }>('/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ ...form, [field]: true }),
+      });
+      onUpdated(resp.settings);
+      if (resp.storage) setLocalStorageStatus(resp.storage);
+      setSavedMsg(`${label} dihapus dari vault server hosting.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear secret');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleFlushServerStorage = async () => {
+    setStorageBusy(true);
+    setError(null);
+    setSavedMsg(null);
+    try {
+      const resp = await apiRequest<{ ok: boolean; storage: ServerStorageStatus }>(
+        '/api/storage/flush',
+        { method: 'POST' },
+      );
+      setLocalStorageStatus(resp.storage);
+      await onRefresh();
+      setSavedMsg(
+        `Semua data & API Key berhasil disimpan ke disk server (${resp.storage.vaultSizeBytes} bytes + backup .bak).`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Flush gagal');
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
+  const handleDownloadEncryptedBackup = async () => {
+    setStorageBusy(true);
+    setError(null);
+    try {
+      const snap = await apiRequest<{
+        ok: boolean;
+        isEmpty: boolean;
+        encryptedSnapshot: string;
+        updatedAt: string;
+      }>('/api/state/snapshot-encrypted');
+      const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `baxdev-server-backup-${new Date().toISOString().slice(0, 10)}.baxdev.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setSavedMsg('File backup terenkripsi (termasuk semua API Key & sesi WA) berhasil diunduh.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Download backup gagal');
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
+  const handleRestoreBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setStorageBusy(true);
+    setError(null);
+    setSavedMsg(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as { encryptedSnapshot?: string };
+      if (!parsed.encryptedSnapshot) {
+        throw new Error('File backup tidak valid (encryptedSnapshot tidak ditemukan)');
+      }
+      const resp = await apiRequest<{ ok: boolean; restored: number }>(
+        '/api/state/restore-encrypted',
+        {
+          method: 'POST',
+          body: JSON.stringify({ encryptedSnapshot: parsed.encryptedSnapshot }),
+        },
+      );
+      await onRefresh();
+      setSavedMsg(`Restore selesai (${resp.restored} data/API Key dipulihkan ke server hosting).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Restore backup gagal');
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="space-y-1">
-        <p className="text-xs text-zinc-400">Concurrency Limits, Audio Guardrails &amp; Provider Configuration (Zero .env Required)</p>
-        <h2 className="text-2xl font-semibold text-white">Settings</h2>
+        <p className="text-xs text-zinc-400">
+          Penyimpanan Server Hosting (AES-256-GCM) · Semua Data, Sesi WA &amp; API Key Tersimpan Otomatis
+        </p>
+        <h2 className="text-2xl font-semibold text-white">Settings &amp; Server Storage</h2>
       </div>
 
       {error && (
@@ -62,7 +214,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, system, on
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <form onSubmit={(e) => void handleSave(e)} className="liquid-glass rounded-2xl p-6 space-y-4 lg:col-span-2">
-          <h3 className="text-base font-semibold text-white">Audio, Queue &amp; Provider Settings</h3>
+          <h3 className="text-base font-semibold text-white">Audio, Queue &amp; Saved API Keys</h3>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
               <label className="text-xs text-zinc-400">Max Links Per Batch (1-20)</label>
@@ -151,14 +303,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, system, on
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs text-zinc-400">
-                Theresav API Key (Optional · Fallback Active)
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-zinc-400">
+                  Theresav API Key ({settings.theresavKeyMasked || 'Default'})
+                </label>
+                {settings.hasTheresavApiKey && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearSecret('clearTheresavApiKey', 'Theresav API Key')}
+                    className="text-[11px] text-red-400 hover:underline"
+                  >
+                    Hapus Key
+                  </button>
+                )}
+              </div>
               <input
                 type="password"
                 value={theresavApiKey}
                 onChange={(e) => setTheresavApiKey(e.target.value)}
-                placeholder={settings.hasTheresavApiKey ? 'Saved (encrypted) — enter to replace' : 'Optional — keyless fallback active'}
+                placeholder={
+                  settings.hasTheresavApiKey
+                    ? `Tersimpan (${settings.theresavKeyMasked}) — isi untuk ganti`
+                    : 'Opsional — keyless fallback aktif'
+                }
                 className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
               />
             </div>
@@ -175,13 +342,71 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, system, on
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs text-zinc-400">Custom YT Backend Secret (Optional)</label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-zinc-400">
+                  Custom YT Backend Secret
+                </label>
+                {settings.hasYtBackendSecret && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearSecret('clearYtBackendSecret', 'YT Backend Secret')}
+                    className="text-[11px] text-red-400 hover:underline"
+                  >
+                    Hapus Key
+                  </button>
+                )}
+              </div>
               <input
                 type="password"
                 value={ytBackendSecret}
                 onChange={(e) => setYtBackendSecret(e.target.value)}
-                placeholder={settings.hasYtBackendSecret ? 'Saved (encrypted) — enter to replace' : 'Optional'}
+                placeholder={
+                  settings.hasYtBackendSecret
+                    ? `Tersimpan (${settings.ytBackendSecretMasked || 'encrypted'}) — isi untuk ganti`
+                    : 'Opsional'
+                }
                 className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-zinc-400">
+                  Default Roblox Open Cloud API Key
+                </label>
+                {settings.hasDefaultRobloxApiKey && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleClearSecret('clearDefaultRobloxApiKey', 'Default Roblox API Key')
+                    }
+                    className="text-[11px] text-red-400 hover:underline"
+                  >
+                    Hapus Key
+                  </button>
+                )}
+              </div>
+              <input
+                type="password"
+                value={defaultRobloxApiKey}
+                onChange={(e) => setDefaultRobloxApiKey(e.target.value)}
+                placeholder={
+                  settings.hasDefaultRobloxApiKey
+                    ? `Tersimpan (${settings.defaultRobloxKeyMasked || 'encrypted'}) — isi untuk ganti`
+                    : 'Tempel Roblox Open Cloud API Key untuk disimpan di server'
+                }
+                className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs text-zinc-400">Default Roblox Username / ID</label>
+              <input
+                type="text"
+                value={defaultRobloxUsername}
+                onChange={(e) => setDefaultRobloxUsername(e.target.value)}
+                placeholder="BamaWardhana"
+                className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm text-white focus:outline-none focus:border-[#8cfe00]"
               />
             </div>
           </div>
@@ -192,43 +417,155 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, system, on
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#8cfe00] text-black text-sm font-semibold hover:bg-[#a0ff33] disabled:opacity-50"
           >
             <Save className="w-4 h-4" />
-            {saving ? 'Saving...' : 'Save Settings'}
+            {saving ? 'Menyimpan...' : 'Simpan Pengaturan & API Key'}
           </button>
         </form>
 
-        <div className="liquid-glass rounded-2xl p-6 space-y-4">
-          <h3 className="text-base font-semibold text-white">Runtime Readiness</h3>
-          <div className="divide-y divide-white/10 text-xs">
-            <div className="py-3 flex justify-between">
-              <span className="text-zinc-400">FFmpeg Binary</span>
-              <span className={system?.ffmpeg.available ? 'text-[#8cfe00] font-mono' : 'text-red-400 font-mono'}>
-                {system?.ffmpeg.available ? 'INSTALLED' : 'MISSING'}
+        <div className="space-y-6">
+          {/* Hosting Server Storage Vault Status */}
+          <div className="liquid-glass rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <HardDrive className="w-4 h-4 text-[#8cfe00]" />
+                <h3 className="text-base font-semibold text-white">Hosting Server Storage</h3>
+              </div>
+              <span className="text-[11px] font-mono text-[#8cfe00]">
+                {storageStatus?.vaultFileExists ? 'ACTIVE DISK' : 'INITIALIZING'}
               </span>
             </div>
-            <div className="py-3 flex justify-between">
-              <span className="text-zinc-400">TikTok Downloader</span>
-              <span className="text-[#8cfe00] font-mono">
-                {system?.envConfigured.theresavApiKey || settings.hasTheresavApiKey ? 'THERESAV + FALLBACK' : 'KEYLESS FALLBACK'}
-              </span>
+
+            <div className="divide-y divide-white/10 text-xs">
+              <div className="py-2.5 flex justify-between gap-2">
+                <span className="text-zinc-400">Primary + Backup Vault</span>
+                <span className="text-[#8cfe00] font-mono">
+                  {storageStatus?.vaultFileExists
+                    ? `${storageStatus.vaultSizeBytes} B ${storageStatus.backupFileExists ? '(+BAK)' : ''}`
+                    : '—'}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-2">
+                <span className="text-zinc-400">User + Roblox API Keys</span>
+                <span className="text-white font-mono">
+                  {storageStatus?.counts.usersWithApiKey ?? 0} keys
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-2">
+                <span className="text-zinc-400">Server API Keys</span>
+                <span className="text-white font-mono">
+                  {storageStatus?.counts.providerKeysSaved.length ?? 0} saved
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-2">
+                <span className="text-zinc-400">Sesi WhatsApp (Baileys)</span>
+                <span
+                  className={
+                    storageStatus?.counts.baileysCredsSaved
+                      ? 'text-[#8cfe00] font-mono'
+                      : 'text-zinc-400 font-mono'
+                  }
+                >
+                  {storageStatus?.counts.baileysCredsSaved
+                    ? `SAVED (${storageStatus.counts.baileysAuthKeys} keys)`
+                    : 'NOT PAIRED'}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-2">
+                <span className="text-zinc-400">VIP / Banned / Quotas</span>
+                <span className="text-white font-mono">
+                  {storageStatus?.counts.vipUsers ?? 0} / {storageStatus?.counts.bannedPhones ?? 0} /{' '}
+                  {storageStatus?.counts.dailyUsageRecords ?? 0}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-2">
+                <span className="text-zinc-400">History / Library / Logs</span>
+                <span className="text-white font-mono">
+                  {storageStatus?.counts.history ?? 0} / {storageStatus?.counts.library ?? 0} /{' '}
+                  {storageStatus?.counts.logs ?? 0}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-2">
+                <span className="text-zinc-400">Terakhir Disimpan</span>
+                <span className="text-zinc-300 font-mono">
+                  {storageStatus?.lastSavedAt
+                    ? new Date(storageStatus.lastSavedAt).toLocaleTimeString()
+                    : '—'}
+                </span>
+              </div>
             </div>
-            <div className="py-3 flex justify-between">
-              <span className="text-zinc-400">Vault Encryption</span>
-              <span className="text-[#8cfe00] font-mono">
-                {system?.envConfigured.sessionEncryptionKey ? 'PERSISTENT AES-256' : 'AUTO-KEY'}
-              </span>
-            </div>
-            <div className="py-3 flex justify-between">
-              <span className="text-zinc-400">YouTube Providers</span>
-              <span className="text-[#8cfe00] font-mono">XYLO + NEXRAY</span>
-            </div>
-            <div className="py-3 flex justify-between">
-              <span className="text-zinc-400">Bot Command Prefix</span>
-              <span className="text-[#8cfe00] font-mono">.menu / .upload</span>
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                disabled={storageBusy}
+                onClick={() => void handleFlushServerStorage()}
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#8cfe00] text-black text-xs font-semibold hover:bg-[#a0ff33] disabled:opacity-50"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                {storageBusy ? 'Memproses...' : 'Simpan Semua ke Server Sekarang'}
+              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={storageBusy}
+                  onClick={() => void handleDownloadEncryptedBackup()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-white/5 text-xs font-medium text-white hover:bg-white/10 disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#8cfe00]" />
+                  Export Vault
+                </button>
+                <button
+                  type="button"
+                  disabled={storageBusy}
+                  onClick={() => restoreInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-white/15 bg-white/5 text-xs font-medium text-white hover:bg-white/10 disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#8cfe00]" />
+                  Import Vault
+                </button>
+              </div>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".json,.baxdev"
+                onChange={(e) => void handleRestoreBackupFile(e)}
+                className="hidden"
+              />
             </div>
           </div>
-          <p className="text-xs text-zinc-500 leading-relaxed">
-            No manual .env file is required. Optional provider keys entered here are encrypted with AES-256-GCM on the server and never returned to the browser.
-          </p>
+
+          <div className="liquid-glass rounded-2xl p-6 space-y-4">
+            <h3 className="text-base font-semibold text-white">Runtime Readiness</h3>
+            <div className="divide-y divide-white/10 text-xs">
+              <div className="py-2.5 flex justify-between">
+                <span className="text-zinc-400">FFmpeg Binary</span>
+                <span className={system?.ffmpeg.available ? 'text-[#8cfe00] font-mono' : 'text-red-400 font-mono'}>
+                  {system?.ffmpeg.available ? 'INSTALLED' : 'MISSING'}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <span className="text-zinc-400">TikTok Downloader</span>
+                <span className="text-[#8cfe00] font-mono">
+                  {system?.envConfigured.theresavApiKey || settings.hasTheresavApiKey
+                    ? 'THERESAV + FALLBACK'
+                    : 'KEYLESS FALLBACK'}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <span className="text-zinc-400">Vault Encryption</span>
+                <span className="text-[#8cfe00] font-mono">
+                  {system?.envConfigured.sessionEncryptionKey ? 'PERSISTENT AES-256' : 'AUTO-KEY'}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between">
+                <span className="text-zinc-400">YouTube Providers</span>
+                <span className="text-[#8cfe00] font-mono">XYLO + NEXRAY</span>
+              </div>
+            </div>
+            <p className="text-xs text-zinc-500 leading-relaxed">
+              Semua data (User, Roblox API Key, Theresav/YT Key, Sesi WhatsApp, VIP, Quota, History &amp; Logs) otomatis disimpan terenkripsi di disk server hosting dengan salinan cadangan (.bak).
+            </p>
+          </div>
         </div>
       </div>
     </div>

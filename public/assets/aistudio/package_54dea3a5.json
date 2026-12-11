@@ -1,0 +1,10 @@
+{
+  "name": "wa-bot-img2mesh",
+  "version": "1.0.0",
+  "description": "Fitur image-to-mesh untuk bot WA, port Node.js dari algoritma browser Canvas+Three.js",
+  "main": "handler.js",
+  "dependencies": {
+    "sharp": "^0.33.0",
+    "@whiskeysockets/baileys": "^6.7.0"
+  }
+}
