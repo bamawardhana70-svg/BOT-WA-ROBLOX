@@ -58,6 +58,11 @@ export const UsersView: React.FC<UsersViewProps> = ({ users, vipUsers, library, 
     }
   };
 
+  const parsedVipTokens = vipPhone
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   const handleAddVip = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -65,12 +70,23 @@ export const UsersView: React.FC<UsersViewProps> = ({ users, vipUsers, library, 
     setVipSubmitting(true);
     try {
       const daysNum = Number.parseInt(vipDays || '0', 10) || 0;
-      const resp = await apiRequest<{ ok: boolean; vip: VipUserRecord }>('/api/vip', {
+      const resp = await apiRequest<{
+        ok: boolean;
+        added: VipUserRecord[];
+        invalid: string[];
+        skippedOverflow: number;
+      }>('/api/vip/batch', {
         method: 'POST',
-        body: JSON.stringify({ waPhone: vipPhone, days: daysNum }),
+        body: JSON.stringify({ phones: parsedVipTokens, days: daysNum }),
       });
+      const extraNote = [
+        resp.skippedOverflow > 0 ? `${resp.skippedOverflow} skipped (max 100/batch)` : '',
+        resp.invalid.length > 0 ? `${resp.invalid.length} invalid skipped` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
       setMessage(
-        `VIP saved for +${resp.vip.waPhone} (${resp.vip.expiresAt ? `${daysNum} days` : 'Permanent'})`,
+        `Saved ${resp.added.length} VIP member(s) (${daysNum > 0 ? `${daysNum} days` : 'Permanent'})${extraNote ? ` · ${extraNote}` : ''}.`,
       );
       setVipPhone('');
       await onRefresh();
@@ -244,20 +260,27 @@ export const UsersView: React.FC<UsersViewProps> = ({ users, vipUsers, library, 
       {/* VIP Access Manager (Persisted to Vault & Firebase) */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <form onSubmit={(e) => void handleAddVip(e)} className="liquid-glass rounded-2xl p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <Crown className="w-4 h-4 text-[#8cfe00]" />
-            <h3 className="text-base font-semibold text-white">Add VIP Access</h3>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Crown className="w-4 h-4 text-[#8cfe00]" />
+              <h3 className="text-base font-semibold text-white">Add VIP Access (Batch s/d 100)</h3>
+            </div>
+            <span className="text-[11px] font-mono text-zinc-400">
+              {Math.min(100, parsedVipTokens.length)}/100
+            </span>
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs text-zinc-400">WhatsApp Number (Country Code)</label>
-            <input
-              type="text"
+            <label className="text-xs text-zinc-400">
+              WhatsApp Numbers (1 or up to 100 numbers, separated by newline, comma, or space)
+            </label>
+            <textarea
+              rows={3}
               required
               value={vipPhone}
-              onChange={(e) => setVipPhone(e.target.value.replace(/\D/g, ''))}
-              placeholder="6281234567890"
-              className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+              onChange={(e) => setVipPhone(e.target.value)}
+              placeholder={'6281234567890\n6289876543210\n...'}
+              className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white placeholder:text-zinc-600 focus:outline-none focus:border-[#8cfe00]"
             />
           </div>
 
@@ -275,10 +298,14 @@ export const UsersView: React.FC<UsersViewProps> = ({ users, vipUsers, library, 
 
           <button
             type="submit"
-            disabled={vipSubmitting}
+            disabled={vipSubmitting || parsedVipTokens.length === 0}
             className="w-full py-2.5 rounded-lg bg-[#8cfe00] text-black text-sm font-semibold hover:bg-[#a0ff33] disabled:opacity-50 transition-colors"
           >
-            {vipSubmitting ? 'Saving VIP...' : 'Save VIP to Firebase'}
+            {vipSubmitting
+              ? 'Saving VIPs...'
+              : parsedVipTokens.length > 1
+                ? `Save ${Math.min(100, parsedVipTokens.length)} VIPs to Firebase`
+                : 'Save VIP to Firebase'}
           </button>
         </form>
 

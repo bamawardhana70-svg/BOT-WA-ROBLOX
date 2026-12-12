@@ -11,6 +11,7 @@ import makeWASocket, {
   fetchLatestWaWebVersion,
   generateWAMessageFromContent,
   initAuthCreds,
+  jidNormalizedUser,
   makeCacheableSignalKeyStore,
   normalizeMessageContent,
   prepareWAMessageMedia,
@@ -22,19 +23,32 @@ import makeWASocket, {
   type SignalDataType,
   type SignalDataTypeMap,
   type SignalKeyStore,
+  type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { normalizeWaPhone, store } from '../database/store.js';
 import { ensureAudioStickerProtoPatched } from '../media/audioStickerNative.js';
 import { getStoreDirPath } from '../security/encryption.js';
-import type { WhatsappSessionInfo } from '../types.js';
+import type { BotSendOptions, WaMessageKeyLike, WhatsappSessionInfo } from '../types.js';
 import {
+  checkAndHandleAfkPassive,
   handleIncomingWhatsappCommand,
+  hasActiveAfkUsers,
   hasPendingAudioStickerSession,
   isBotCommandOrBatchReply,
   type SendButtonsOptions,
 } from './commands.js';
+import {
+  fetchPrayerScheduleForDate,
+  formatPrayerAnnouncementMessage,
+  getTimezoneShortLabel,
+  getZonedClockParts,
+  matchDuePrayer,
+  normalizePrayerTimezone,
+  type PrayerTimeKey,
+} from './prayer.js';
+import { telegramBot } from './telegram.js';
 
 const BOT_PHOTO_PATH = path.resolve(
   process.cwd(),
@@ -536,6 +550,7 @@ function extractTextFromBaileysMessage(rawMessage: proto.IMessage | null | undef
 }
 
 const RECENT_MEDIA_CACHE_FILE = path.join(getStoreDirPath(), 'recent-media.json');
+const PREVENTIVE_RECONNECT_INTERVAL_MS = 30 * 60_000;
 
 class WhatsappBotManager {
   private sock: WASocket | null = null;
@@ -543,10 +558,15 @@ class WhatsappBotManager {
   private manualStop = false;
   private stopReasonPermanent = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private preventiveReconnectTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private watchdogTimer: NodeJS.Timeout | null = null;
+  private prayerTimer: NodeJS.Timeout | null = null;
+  private prayerTickRunning = false;
   private lastSocketActivityAt = Date.now();
   private lastPresenceSentAt = 0;
+  private lastConnectedAt = 0;
+  private lastConnectStartedAt = 0;
   private recentCacheWriteTimer: NodeJS.Timeout | null = null;
   private logger = pino({ level: 'silent' });
   private recentMessages = new Map<string, proto.IMessage>();
@@ -556,26 +576,314 @@ class WhatsappBotManager {
   constructor() {
     this.loadRecentMediaCache();
     this.ensureWatchdogRunning();
+    this.ensurePrayerSchedulerRunning();
+    telegramBot.registerSharedPrayerHandler((opts) => this.sendPrayerAnnouncementNow(opts));
+  }
+
+  private ensurePrayerSchedulerRunning(): void {
+    if (this.prayerTimer) return;
+    this.prayerTimer = setInterval(() => {
+      void this.tickPrayerSchedule();
+    }, 20_000);
+  }
+
+  public async sendPrayerAnnouncementNow(opts?: {
+    prayerKey?: PrayerTimeKey;
+    test?: boolean;
+    targetJid?: string;
+  }): Promise<{
+    sent: number;
+    failed: number;
+    prayer: string;
+    time: string;
+    city: string;
+    skippedReason?: string;
+  }> {
+    const activeSock = this.sock;
+    const session = store.getSessionInfo();
+    const waConnected = Boolean(activeSock && session.status === 'CONNECTED');
+    const tgConnected = store.getTelegramSessionInfo().status === 'CONNECTED';
+
+    if (!waConnected && !tgConnected) {
+      throw new Error('WhatsApp dan Telegram bot sedang tidak terhubung.');
+    }
+
+    // If explicitly targeted at a Telegram numeric chat ID
+    if (opts?.targetJid && /^-?\d+$/.test(opts.targetJid)) {
+      if (!tgConnected) {
+        throw new Error('Telegram bot sedang tidak terhubung.');
+      }
+      return await telegramBot.sendPrayerAnnouncementNow(opts);
+    }
+
+    const settings = store.getSettings();
+    const tz = normalizePrayerTimezone(settings.prayerTimezone);
+    const tzLabel = getTimezoneShortLabel(tz);
+    const schedule = await fetchPrayerScheduleForDate({
+      cityId: settings.prayerCityId,
+      cityName: settings.prayerCityName,
+      timezone: tz,
+    });
+
+    const chosenKey: PrayerTimeKey = opts?.prayerKey || 'subuh';
+    const messageText = formatPrayerAnnouncementMessage(
+      schedule,
+      chosenKey,
+      tzLabel,
+      Boolean(opts?.test),
+    );
+    const photoBuf = this.getBotPhotoBuffer();
+
+    let sent = 0;
+    let failed = 0;
+
+    if (waConnected && activeSock) {
+      let waTargets: string[] = [];
+      if (opts?.targetJid) {
+        waTargets = [opts.targetJid];
+      } else {
+        const muted = new Set(Array.isArray(settings.prayerMutedJids) ? settings.prayerMutedJids : []);
+        try {
+          const groups = await activeSock.groupFetchAllParticipating();
+          for (const g of Object.values(groups)) {
+            if (g?.id && g.id.endsWith('@g.us') && !muted.has(g.id)) {
+              waTargets.push(g.id);
+            }
+          }
+        } catch (grpErr) {
+          store.addLog(
+            'WARN',
+            'PRAYER_AUTO',
+            `Failed listing groups for prayer announcement: ${grpErr instanceof Error ? grpErr.message : 'unknown'}`,
+          );
+        }
+
+        if (settings.prayerTarget === 'all') {
+          for (const u of store.listUsers()) {
+            if (u.status !== 'active' || u.platform === 'telegram') continue;
+            const jid = `${u.waPhone}@s.whatsapp.net`;
+            if (!muted.has(jid) && !waTargets.includes(jid)) {
+              waTargets.push(jid);
+            }
+          }
+        }
+      }
+
+      for (let i = 0; i < waTargets.length; i += 1) {
+        const targetJid = waTargets[i];
+        try {
+          let sentMsg;
+          if (photoBuf && photoBuf.length > 0) {
+            try {
+              sentMsg = await activeSock.sendMessage(targetJid, {
+                image: photoBuf,
+                caption: messageText,
+              });
+            } catch {
+              sentMsg = await activeSock.sendMessage(targetJid, { text: messageText });
+            }
+          } else {
+            sentMsg = await activeSock.sendMessage(targetJid, { text: messageText });
+          }
+          this.rememberBotMessageId(sentMsg?.key?.id);
+          sent += 1;
+        } catch {
+          failed += 1;
+        }
+        if (i < waTargets.length - 1) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+    }
+
+    if (!opts?.targetJid && tgConnected) {
+      try {
+        const tgRes = await telegramBot.sendPrayerAnnouncementNow({
+          prayerKey: chosenKey,
+          test: opts?.test,
+        });
+        sent += tgRes.sent;
+        failed += tgRes.failed;
+      } catch {
+        // non-fatal for Telegram broadcast leg
+      }
+    }
+
+    if (sent === 0 && failed === 0) {
+      return {
+        sent: 0,
+        failed: 0,
+        prayer: chosenKey.toUpperCase(),
+        time: `${schedule[chosenKey]} ${tzLabel}`,
+        city: schedule.cityName,
+        skippedReason: 'Tidak ada target grup/chat aktif',
+      };
+    }
+
+    store.addLog(
+      'INFO',
+      opts?.test ? 'PRAYER_TEST' : 'PRAYER_AUTO',
+      `Sent ${chosenKey.toUpperCase()} (${schedule[chosenKey]} ${tzLabel}) announcement for ${schedule.cityName} -> ${sent} sent, ${failed} failed`,
+    );
+
+    return {
+      sent,
+      failed,
+      prayer: chosenKey.toUpperCase(),
+      time: `${schedule[chosenKey]} ${tzLabel}`,
+      city: schedule.cityName,
+    };
+  }
+
+  private async tickPrayerSchedule(): Promise<void> {
+    if (this.prayerTickRunning) return;
+    this.prayerTickRunning = true;
+    try {
+      const settings = store.getSettings();
+      if (settings.prayerEnabled === false) return;
+      const waConnected = Boolean(this.sock && store.getSessionInfo().status === 'CONNECTED');
+      const tgConnected = store.getTelegramSessionInfo().status === 'CONNECTED';
+      if (!waConnected && !tgConnected) return;
+
+      const tz = normalizePrayerTimezone(settings.prayerTimezone);
+      const { dateKey, hhmm } = getZonedClockParts(tz);
+      const schedule = await fetchPrayerScheduleForDate({
+        cityId: settings.prayerCityId,
+        cityName: settings.prayerCityName,
+        timezone: tz,
+      });
+      if (schedule.dateKey !== dateKey) return;
+
+      const due = matchDuePrayer(schedule, hhmm);
+      if (!due) return;
+
+      const dedupKey = `${schedule.dateKey}:${due.key}`;
+      if (store.getLastPrayerSentKey() === dedupKey) {
+        return;
+      }
+      store.setLastPrayerSentKey(dedupKey);
+      await this.sendPrayerAnnouncementNow({ prayerKey: due.key });
+    } catch (err) {
+      store.addLog(
+        'WARN',
+        'PRAYER_AUTO',
+        `Prayer schedule tick error: ${err instanceof Error ? err.message : 'unknown'}`,
+      );
+    } finally {
+      this.prayerTickRunning = false;
+    }
+  }
+
+  private clearPreventiveReconnectTimer(): void {
+    if (this.preventiveReconnectTimer) {
+      clearTimeout(this.preventiveReconnectTimer);
+      this.preventiveReconnectTimer = null;
+    }
+  }
+
+  private schedulePreventiveReconnect(delayMs = PREVENTIVE_RECONNECT_INTERVAL_MS): void {
+    this.clearPreventiveReconnectTimer();
+    const safeDelay = Math.max(30_000, delayMs);
+    const nextIso = new Date(Date.now() + safeDelay).toISOString();
+    store.updateSessionInfo({ nextReconnectAt: nextIso });
+    this.preventiveReconnectTimer = setTimeout(() => {
+      this.preventiveReconnectTimer = null;
+      void this.performScheduledReconnect('interval_30m');
+    }, safeDelay);
+  }
+
+  private async performScheduledReconnect(reason = 'interval_30m'): Promise<void> {
+    if (this.manualStop || this.stopReasonPermanent || !store.hasBaileysCreds()) {
+      return;
+    }
+    const activeQueue = store
+      .getQueueItems()
+      .filter((item) => item.status !== 'SUCCESS' && item.status !== 'FAILED');
+    if (activeQueue.length > 0) {
+      store.addLog(
+        'INFO',
+        'WHATSAPP_AUTO_RECONNECT',
+        `Deferring 30-min auto-reconnect by 60s (${activeQueue.length} active upload tasks running).`,
+      );
+      this.schedulePreventiveReconnect(60_000);
+      return;
+    }
+    try {
+      await this.reconnectNow(reason);
+    } catch (err) {
+      store.addLog(
+        'WARN',
+        'WHATSAPP_AUTO_RECONNECT',
+        `Scheduled auto-reconnect failed: ${err instanceof Error ? err.message : 'unknown'}`,
+      );
+      store.updateSessionInfo({ status: 'RECONNECTING' });
+    }
+  }
+
+  public async reconnectNow(reason = 'manual'): Promise<WhatsappSessionInfo> {
+    if (!store.hasBaileysCreds()) {
+      throw new Error('Belum ada kredensial WhatsApp tersimpan untuk melakukan reconnect.');
+    }
+    store.addLog(
+      'INFO',
+      'WHATSAPP_AUTO_RECONNECT',
+      `Executing socket reconnect (reason=${reason})...`,
+    );
+    this.manualStop = false;
+    this.stopReasonPermanent = false;
+    this.isConnecting = false;
+    this.clearPreventiveReconnectTimer();
+    this.closeActiveSocket();
+    store.updateSessionInfo({
+      lastAutoReconnectAt: new Date().toISOString(),
+      nextReconnectAt: null,
+    });
+    return this.connect(undefined, false);
   }
 
   private ensureWatchdogRunning(): void {
     if (this.watchdogTimer) return;
     this.watchdogTimer = setInterval(() => {
+      if (
+        this.isConnecting &&
+        this.lastConnectStartedAt > 0 &&
+        Date.now() - this.lastConnectStartedAt > 75_000
+      ) {
+        store.addLog(
+          'WARN',
+          'WHATSAPP_WATCHDOG',
+          'Detected stuck connecting state (>75s); resetting lock to recover 24/7 session.',
+        );
+        this.isConnecting = false;
+      }
+
       if (this.manualStop || this.stopReasonPermanent || this.isConnecting || this.reconnectTimer) {
         return;
       }
       if (!store.hasBaileysCreds()) return;
+
       const session = store.getSessionInfo();
       if (session.status === 'DISCONNECTED' || session.status === 'RECONNECTING') {
-        store.addLog('WARN', 'WHATSAPP_WATCHDOG', 'Detected disconnected session with saved credentials; triggering auto-reconnect...');
+        store.addLog(
+          'WARN',
+          'WHATSAPP_WATCHDOG',
+          'Detected disconnected session with saved credentials; triggering auto-reconnect...',
+        );
         void this.connect(undefined, false).catch(() => {
           // reconnect handled internally
         });
+        return;
       }
-    }, 30_000);
-    if (typeof this.watchdogTimer.unref === 'function') {
-      this.watchdogTimer.unref();
-    }
+
+      if (
+        session.status === 'CONNECTED' &&
+        this.lastConnectedAt > 0 &&
+        Date.now() - this.lastConnectedAt >= PREVENTIVE_RECONNECT_INTERVAL_MS + 60_000 &&
+        !this.preventiveReconnectTimer
+      ) {
+        void this.performScheduledReconnect('watchdog_30m');
+      }
+    }, 20_000);
   }
 
   private startSocketHeartbeat(targetSock: WASocket): void {
@@ -620,9 +928,6 @@ class WhatsappBotManager {
         });
       }
     }, 45_000);
-    if (typeof this.heartbeatTimer.unref === 'function') {
-      this.heartbeatTimer.unref();
-    }
   }
 
   private loadRecentMediaCache(): void {
@@ -731,6 +1036,7 @@ class WhatsappBotManager {
   }
 
   private closeActiveSocket(): void {
+    this.clearPreventiveReconnectTimer();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -831,6 +1137,7 @@ class WhatsappBotManager {
     }
 
     this.isConnecting = true;
+    this.lastConnectStartedAt = Date.now();
     this.manualStop = false;
     this.stopReasonPermanent = false;
     this.ensureWatchdogRunning();
@@ -949,7 +1256,9 @@ class WhatsappBotManager {
         if (connection === 'open') {
           const jid = sock.user?.id || null;
           const name = sock.user?.name || null;
+          this.lastConnectedAt = Date.now();
           this.startSocketHeartbeat(sock);
+          this.schedulePreventiveReconnect(PREVENTIVE_RECONNECT_INTERVAL_MS);
           store.updateSessionInfo({
             status: 'CONNECTED',
             pairingCode: null,
@@ -960,7 +1269,7 @@ class WhatsappBotManager {
             uptimeStartedAt: new Date().toISOString(),
             lastDisconnectReason: null,
           });
-          store.addLog('INFO', 'WHATSAPP_BOT', `Connected to WhatsApp (${jid || 'linked device'})`);
+          store.addLog('INFO', 'WHATSAPP_BOT', `Connected to WhatsApp (${jid || 'linked device'}) · 30m auto-reconnect active`);
         }
 
         if (connection === 'close') {
@@ -977,12 +1286,14 @@ class WhatsappBotManager {
               : `code ${statusCode || 'unknown'}`;
 
           if (this.manualStop) {
+            this.clearPreventiveReconnectTimer();
             store.updateSessionInfo({
               status: 'DISCONNECTED',
               pairingCode: null,
               pairingExpiresAt: null,
               connectedJid: null,
               uptimeStartedAt: null,
+              nextReconnectAt: null,
               lastDisconnectReason: 'Disconnected by operator',
             });
             return;
@@ -990,6 +1301,7 @@ class WhatsappBotManager {
 
           if (statusCode === DisconnectReason.loggedOut) {
             this.stopReasonPermanent = true;
+            this.clearPreventiveReconnectTimer();
             store.clearBaileysAuth();
             store.updateSessionInfo({
               status: 'LOGGED_OUT',
@@ -997,6 +1309,7 @@ class WhatsappBotManager {
               pairingCode: null,
               pairingExpiresAt: null,
               uptimeStartedAt: null,
+              nextReconnectAt: null,
               lastDisconnectReason: 'Logged out from WhatsApp Linked Devices',
             });
             store.addLog('WARN', 'WHATSAPP_BOT', 'Session logged out by WhatsApp. Re-pair required.');
@@ -1005,12 +1318,14 @@ class WhatsappBotManager {
 
           if (statusCode === DisconnectReason.connectionReplaced) {
             this.stopReasonPermanent = true;
+            this.clearPreventiveReconnectTimer();
             store.updateSessionInfo({
               status: 'DISCONNECTED',
               connectedJid: null,
               pairingCode: null,
               pairingExpiresAt: null,
               uptimeStartedAt: null,
+              nextReconnectAt: null,
               lastDisconnectReason: 'Koneksi digantikan oleh sesi WhatsApp lain (connectionReplaced)',
             });
             store.addLog('WARN', 'WHATSAPP_BOT', 'Connection replaced by another session; paused auto-reconnect to avoid conflict.');
@@ -1023,6 +1338,7 @@ class WhatsappBotManager {
           // If pairing has NOT completed (`registered === false`) and socket closed, do NOT loop reconnect with dead creds
           if (!isRegisteredNow) {
             this.stopReasonPermanent = true;
+            this.clearPreventiveReconnectTimer();
             store.clearBaileysAuth();
             store.updateSessionInfo({
               status: 'DISCONNECTED',
@@ -1030,6 +1346,7 @@ class WhatsappBotManager {
               pairingExpiresAt: null,
               connectedJid: null,
               uptimeStartedAt: null,
+              nextReconnectAt: null,
               lastDisconnectReason: `Sesi pairing ditutup (${reasonMsg}). Klik Generate New Pairing Code untuk meminta kode baru.`,
             });
             store.addLog('WARN', 'WHATSAPP_PAIRING', `Pairing socket closed before completion (${reasonMsg}, code=${statusCode ?? 'n/a'}).`);
@@ -1073,22 +1390,22 @@ class WhatsappBotManager {
         }
       });
 
-      sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      sock.ev.on('messages.upsert', ({ messages, type }) => {
         for (const msg of messages) {
           this.rememberIncomingMessage(msg.key.id, msg.message);
+          void (async () => {
+            if (!msg.message) return;
+            if (msg.key.id && this.botSentMessageIds.has(msg.key.id)) return;
 
-          if (!msg.message) continue;
-          if (msg.key.id && this.botSentMessageIds.has(msg.key.id)) continue;
+            // Skip old history-sync backlog except very recent messages
+            if (type !== 'notify') {
+              const tsSec = Number(msg.messageTimestamp || 0);
+              const ageSec = Math.floor(Date.now() / 1000) - tsSec;
+              if (!tsSec || ageSec > 60) return;
+            }
 
-          // Skip old history-sync backlog except very recent messages
-          if (type !== 'notify') {
-            const tsSec = Number(msg.messageTimestamp || 0);
-            const ageSec = Math.floor(Date.now() / 1000) - tsSec;
-            if (!tsSec || ageSec > 60) continue;
-          }
-
-          const remoteJid = msg.key.remoteJid || '';
-          if (!remoteJid || remoteJid === 'status@broadcast') continue;
+            const remoteJid = msg.key.remoteJid || '';
+            if (!remoteJid || remoteJid === 'status@broadcast') return;
 
           const keyExt = msg.key as {
             remoteJidAlt?: string;
@@ -1115,11 +1432,51 @@ class WhatsappBotManager {
               hasDownloadableImage(unwrappedForCheck) ||
               hasDownloadableVideo(unwrappedForCheck));
           const text = hasPendingAudioMedia ? '.sa' : rawText;
-          if (!text) continue;
+
+          const toWaKeyLikeEarly = (key?: proto.IMessageKey | null): WaMessageKeyLike | null => {
+            if (!key?.id) return null;
+            return {
+              remoteJid: key.remoteJid ?? remoteJid,
+              fromMe: key.fromMe ?? true,
+              id: key.id,
+              participant: key.participant ?? undefined,
+            };
+          };
+
+          const unwrappedMsgEarly = unwrapBaileysMessage(msg.message);
+          const ctxInfoEarly = findContextInfo(unwrappedMsgEarly);
+          const mentionedJidsEarly = Array.isArray(ctxInfoEarly?.mentionedJid) ? ctxInfoEarly.mentionedJid : [];
+          const quotedParticipantEarly = ctxInfoEarly?.participant || undefined;
+
+          if (!msg.key.fromMe && hasActiveAfkUsers()) {
+            await checkAndHandleAfkPassive({
+              waJid: remoteJid,
+              waPhone,
+              senderName: msg.pushName || undefined,
+              isGroup,
+              text: rawText,
+              mentionedJids: mentionedJidsEarly,
+              quotedParticipant: quotedParticipantEarly,
+              sendPlainText: async (jid, bodyText, opts) => {
+                const activeQuoted = opts?.skipQuote ? undefined : (opts?.quotedOverride || (jid === remoteJid ? msg : undefined)) as WAMessage | undefined;
+                const sent = await sock.sendMessage(
+                  jid,
+                  { text: bodyText },
+                  activeQuoted?.key?.id && activeQuoted?.message ? { quoted: activeQuoted } : undefined,
+                );
+                this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLikeEarly(sent?.key);
+              },
+            }).catch(() => {
+              // ignore AFK notification error
+            });
+          }
+
+          if (!text) return;
 
           // Only react to valid dot commands, active batch replies, or active .sa pending media
           if (!isBotCommandOrBatchReply(waPhone, text)) {
-            continue;
+            return;
           }
 
           store.addLog(
@@ -1128,26 +1485,55 @@ class WhatsappBotManager {
             `Received "${text.split(/\s+/)[0]}" from +${waPhone} (${remoteJid}, fromMe=${Boolean(msg.key.fromMe)})`,
           );
 
+          const resolveQuotedArg = (
+            jid: string,
+            opts?: BotSendOptions,
+          ): WAMessage | undefined => {
+            if (opts?.skipQuote) return undefined;
+            const candidate = (opts?.quotedOverride || (jid === remoteJid ? msg : undefined)) as
+              | proto.IWebMessageInfo
+              | undefined;
+            if (!candidate || !candidate.key?.id || !candidate.message) return undefined;
+            return candidate as WAMessage;
+          };
+
+          const toWaKeyLike = (key?: proto.IMessageKey | null): WaMessageKeyLike | null => {
+            if (!key?.id) return null;
+            return {
+              remoteJid: key.remoteJid ?? remoteJid,
+              fromMe: key.fromMe ?? true,
+              id: key.id,
+              participant: key.participant ?? undefined,
+            };
+          };
+
           const sendWithPhoto = async (
             jid: string,
             body: string,
             customImageBuffer?: Buffer,
             mentions?: string[],
-          ): Promise<void> => {
+            opts?: BotSendOptions,
+          ): Promise<WaMessageKeyLike | null> => {
             const mentionExtra = mentions && mentions.length > 0 ? { mentions } : {};
+            const activeQuoted = resolveQuotedArg(jid, opts);
+            const miscOpts = activeQuoted ? { quoted: activeQuoted } : undefined;
             const photoBuf =
               customImageBuffer && customImageBuffer.length > 0
                 ? customImageBuffer
                 : this.getBotPhotoBuffer();
             if (photoBuf) {
               try {
-                const sent = await sock.sendMessage(jid, {
-                  image: photoBuf,
-                  caption: body,
-                  ...mentionExtra,
-                });
+                const sent = await sock.sendMessage(
+                  jid,
+                  {
+                    image: photoBuf,
+                    caption: body,
+                    ...mentionExtra,
+                  },
+                  miscOpts,
+                );
                 this.rememberBotMessageId(sent?.key?.id);
-                return;
+                return toWaKeyLike(sent?.key);
               } catch (imgErr) {
                 store.addLog(
                   'WARN',
@@ -1156,14 +1542,16 @@ class WhatsappBotManager {
                 );
               }
             }
-            const sent = await sock.sendMessage(jid, { text: body, ...mentionExtra });
+            const sent = await sock.sendMessage(jid, { text: body, ...mentionExtra }, miscOpts);
             this.rememberBotMessageId(sent?.key?.id);
+            return toWaKeyLike(sent?.key);
           };
 
           const sendButtonsMessage = async (
             jid: string,
             options: SendButtonsOptions,
-          ): Promise<void> => {
+            opts?: BotSendOptions,
+          ): Promise<WaMessageKeyLike | null> => {
             const nativeButtons: Array<{ name: string; buttonParamsJson: string }> = [];
             if (options.listButton && options.listButton.sections.length > 0) {
               nativeButtons.push({
@@ -1195,8 +1583,7 @@ class WhatsappBotManager {
             }
 
             if (nativeButtons.length === 0) {
-              await sendWithPhoto(jid, options.body, options.imageBuffer, options.mentions);
-              return;
+              return sendWithPhoto(jid, options.body, options.imageBuffer, options.mentions, opts);
             }
 
             try {
@@ -1244,6 +1631,7 @@ class WhatsappBotManager {
                   : {}),
               });
 
+              const activeQuoted = resolveQuotedArg(jid, opts);
               const waMsg = generateWAMessageFromContent(
                 jid,
                 {
@@ -1257,7 +1645,10 @@ class WhatsappBotManager {
                     },
                   },
                 },
-                { userJid: sock.user?.id || jid },
+                {
+                  userJid: sock.user?.id || jid,
+                  ...(activeQuoted ? { quoted: activeQuoted } : {}),
+                },
               );
 
               await sock.relayMessage(jid, waMsg.message!, {
@@ -1282,13 +1673,14 @@ class WhatsappBotManager {
                 ],
               });
               this.rememberBotMessageId(waMsg.key.id);
+              return toWaKeyLike(waMsg.key);
             } catch (btnErr) {
               store.addLog(
                 'WARN',
                 'WHATSAPP_BUTTONS',
                 `Interactive button fallback to photo+text: ${btnErr instanceof Error ? btnErr.message : 'unknown'}`,
               );
-              await sendWithPhoto(jid, options.body, options.imageBuffer, options.mentions);
+              return sendWithPhoto(jid, options.body, options.imageBuffer, options.mentions, opts);
             }
           };
 
@@ -1340,20 +1732,59 @@ class WhatsappBotManager {
                 : undefined,
               messageTimestampMs,
               text,
-              sendText: sendWithPhoto,
-              sendPlainText: async (jid, bodyText) => {
-                const sent = await sock.sendMessage(jid, { text: bodyText });
+              rawMessage: msg,
+              deleteMessage: async (key?: WaMessageKeyLike | null) => {
+                const targetKey = key || msg.key;
+                if (!targetKey?.id) return false;
+                const targetJid = targetKey.remoteJid || remoteJid;
+                try {
+                  await sock.sendMessage(targetJid, {
+                    delete: key
+                      ? {
+                          remoteJid: targetJid,
+                          fromMe: Boolean(targetKey.fromMe),
+                          id: targetKey.id,
+                          ...(targetKey.participant ? { participant: targetKey.participant } : {}),
+                        }
+                      : msg.key,
+                  });
+                  return true;
+                } catch (delErr) {
+                  store.addLog(
+                    'WARN',
+                    'WHATSAPP_DELETE',
+                    `Failed deleting message ${targetKey.id} in ${targetJid}: ${delErr instanceof Error ? delErr.message : 'unknown'}`,
+                  );
+                  return false;
+                }
+              },
+              sendText: (jid, body, customImageBuffer, opts) =>
+                sendWithPhoto(jid, body, customImageBuffer, undefined, opts),
+              sendPlainText: async (jid, bodyText, opts) => {
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const sent = await sock.sendMessage(
+                  jid,
+                  { text: bodyText },
+                  activeQuoted ? { quoted: activeQuoted } : undefined,
+                );
                 this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLike(sent?.key);
               },
               sendButtons: sendButtonsMessage,
-              sendSticker: async (jid, stickerBuffer, isAnimated = false) => {
-                const sent = await sock.sendMessage(jid, {
-                  sticker: stickerBuffer,
-                  ...(isAnimated ? { isAnimated: true } : {}),
-                });
+              sendSticker: async (jid, stickerBuffer, isAnimated = false, opts) => {
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const sent = await sock.sendMessage(
+                  jid,
+                  {
+                    sticker: stickerBuffer,
+                    ...(isAnimated ? { isAnimated: true } : {}),
+                  },
+                  activeQuoted ? { quoted: activeQuoted } : undefined,
+                );
                 this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLike(sent?.key);
               },
-              sendAudioSticker: async (jid, payload) => {
+              sendAudioSticker: async (jid, payload, opts) => {
                 const uploadOpts = {
                   upload: sock.waUploadToServer,
                   logger: this.logger,
@@ -1369,8 +1800,23 @@ class WhatsappBotManager {
                   throw new Error('Gagal menyiapkan media stiker');
                 }
                 ensureAudioStickerProtoPatched((stickerMedia as { constructor?: unknown }).constructor);
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const quotedContext = activeQuoted
+                  ? {
+                      contextInfo: {
+                        stanzaId: activeQuoted.key.id || undefined,
+                        participant: activeQuoted.key.fromMe
+                          ? sock.user?.id
+                            ? jidNormalizedUser(sock.user.id)
+                            : undefined
+                          : activeQuoted.key.participant || activeQuoted.key.remoteJid || undefined,
+                        quotedMessage: normalizeMessageContent(activeQuoted.message) || undefined,
+                      },
+                    }
+                  : {};
                 const innerStickerMsg = {
                   ...stickerMedia.stickerMessage,
+                  ...quotedContext,
                   isAnimated: payload.isAnimated,
                   audioMessage: {
                     ...audioMedia.audioMessage,
@@ -1395,21 +1841,34 @@ class WhatsappBotManager {
                   {},
                 );
                 this.rememberBotMessageId(relayedId);
+                return relayedId ? { remoteJid: jid, fromMe: true, id: relayedId } : null;
               },
-              sendImage: async (jid, imageBuffer, caption) => {
-                const sent = await sock.sendMessage(jid, {
-                  image: imageBuffer,
-                  caption,
-                });
+              sendImage: async (jid, imageBuffer, caption, opts) => {
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const sent = await sock.sendMessage(
+                  jid,
+                  {
+                    image: imageBuffer,
+                    caption,
+                  },
+                  activeQuoted ? { quoted: activeQuoted } : undefined,
+                );
                 this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLike(sent?.key);
               },
-              sendVideo: async (jid, videoBuffer, caption) => {
-                const sent = await sock.sendMessage(jid, {
-                  video: videoBuffer,
-                  mimetype: 'video/mp4',
-                  caption,
-                });
+              sendVideo: async (jid, videoBuffer, caption, opts) => {
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const sent = await sock.sendMessage(
+                  jid,
+                  {
+                    video: videoBuffer,
+                    mimetype: 'video/mp4',
+                    caption,
+                  },
+                  activeQuoted ? { quoted: activeQuoted } : undefined,
+                );
                 this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLike(sent?.key);
               },
               sendAudio: async (
                 jid,
@@ -1417,14 +1876,21 @@ class WhatsappBotManager {
                 mimetype = 'audio/mpeg',
                 fileName = 'tiktok-audio.mp3',
                 ptt = false,
+                opts,
               ) => {
-                const sent = await sock.sendMessage(jid, {
-                  audio: audioBuffer,
-                  mimetype,
-                  fileName,
-                  ptt: Boolean(ptt),
-                });
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const sent = await sock.sendMessage(
+                  jid,
+                  {
+                    audio: audioBuffer,
+                    mimetype,
+                    fileName,
+                    ptt: Boolean(ptt),
+                  },
+                  activeQuoted ? { quoted: activeQuoted } : undefined,
+                );
                 this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLike(sent?.key);
               },
               getImageBuffer: async () => {
                 const downloadImageCandidate = async (
@@ -1838,14 +2304,20 @@ class WhatsappBotManager {
 
                 return null;
               },
-              sendDocument: async (jid, buffer, fileName, mimetype, caption) => {
-                const sent = await sock.sendMessage(jid, {
-                  document: buffer,
-                  fileName,
-                  mimetype,
-                  caption,
-                });
+              sendDocument: async (jid, buffer, fileName, mimetype, caption, opts) => {
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const sent = await sock.sendMessage(
+                  jid,
+                  {
+                    document: buffer,
+                    fileName,
+                    mimetype,
+                    caption,
+                  },
+                  activeQuoted ? { quoted: activeQuoted } : undefined,
+                );
                 this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLike(sent?.key);
               },
               listJoinedGroups: async () => {
                 const participating = await sock.groupFetchAllParticipating();
@@ -1892,13 +2364,21 @@ class WhatsappBotManager {
                 if (!code) throw new Error('Gagal mereset kode undangan grup');
                 return code;
               },
-              sendHidetag: async (jid, bodyText, mentions) => {
-                const sent = await sock.sendMessage(jid, {
-                  text: bodyText,
-                  mentions,
-                });
+              sendHidetag: async (jid, bodyText, mentions, opts) => {
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const sent = await sock.sendMessage(
+                  jid,
+                  {
+                    text: bodyText,
+                    mentions,
+                  },
+                  activeQuoted ? { quoted: activeQuoted } : undefined,
+                );
                 this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLike(sent?.key);
               },
+              triggerPrayerAnnouncement: (opts) => this.sendPrayerAnnouncementNow(opts),
+              triggerReconnect: (reason) => this.reconnectNow(reason || 'owner_cmd'),
               onDeferredOutcome: async (succeeded) => {
                 await reactToMessage(succeeded ? '✅' : '❌');
               },
@@ -1914,6 +2394,10 @@ class WhatsappBotManager {
             store.addLog('ERROR', 'WHATSAPP_CMD', `Command failed for +${waPhone}: ${errMsg}`);
             await reactToMessage('❌');
           }
+          })().catch((outerErr) => {
+            const msgErr = outerErr instanceof Error ? outerErr.message : 'unknown error';
+            store.addLog('ERROR', 'WHATSAPP_UPSERT', `Concurrent dispatch error: ${msgErr}`);
+          });
         }
       });
 
@@ -1962,6 +2446,7 @@ class WhatsappBotManager {
 
   public async disconnect(logout = false): Promise<WhatsappSessionInfo> {
     this.manualStop = true;
+    this.clearPreventiveReconnectTimer();
     if (logout && this.sock) {
       try {
         await this.sock.logout();
@@ -1976,6 +2461,7 @@ class WhatsappBotManager {
       pairingCode: null,
       connectedJid: null,
       uptimeStartedAt: null,
+      nextReconnectAt: null,
       reconnectAttempts: 0,
       lastDisconnectReason: logout ? 'Logged out by operator' : 'Disconnected by operator',
     });
@@ -1986,15 +2472,19 @@ class WhatsappBotManager {
       store.addLog(
         'INFO',
         'WHATSAPP_BOOT',
-        'Found saved WhatsApp credentials; attempting automatic session restore',
+        'Found saved WhatsApp credentials; attempting automatic 24/7 session restore',
       );
       try {
         await this.connect(undefined, false);
       } catch (err) {
+        store.updateSessionInfo({
+          status: 'RECONNECTING',
+          lastDisconnectReason: err instanceof Error ? err.message : 'Boot auto-restore deferred',
+        });
         store.addLog(
           'WARN',
           'WHATSAPP_BOOT',
-          `Auto-restore deferred: ${err instanceof Error ? err.message : 'unknown'}`,
+          `Auto-restore deferred (watchdog will retry): ${err instanceof Error ? err.message : 'unknown'}`,
         );
       }
     }
@@ -2002,9 +2492,14 @@ class WhatsappBotManager {
 
   public async shutdownGracefully(): Promise<void> {
     this.manualStop = true;
+    this.clearPreventiveReconnectTimer();
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
+    }
+    if (this.prayerTimer) {
+      clearInterval(this.prayerTimer);
+      this.prayerTimer = null;
     }
     this.closeActiveSocket();
     this.flushRecentMediaCache();

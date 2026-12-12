@@ -160,6 +160,7 @@ export async function downloadAuthorizedText(url: string, filename: string): Pro
 export async function subscribeDashboardEvents(handlers: {
   onState: (data: unknown) => void;
   onSession: (data: unknown) => void;
+  onTelegram?: (data: unknown) => void;
   onQueue: (data: unknown) => void;
   onHistory: (data: unknown) => void;
   onLibrary: (data: unknown) => void;
@@ -174,6 +175,11 @@ export async function subscribeDashboardEvents(handlers: {
 
   es.addEventListener('state', (e) => handlers.onState(JSON.parse((e as MessageEvent).data)));
   es.addEventListener('session', (e) => handlers.onSession(JSON.parse((e as MessageEvent).data)));
+  es.addEventListener('telegram', (e) => {
+    if (handlers.onTelegram) {
+      handlers.onTelegram(JSON.parse((e as MessageEvent).data));
+    }
+  });
   es.addEventListener('queue', (e) => handlers.onQueue(JSON.parse((e as MessageEvent).data)));
   es.addEventListener('history', (e) => handlers.onHistory(JSON.parse((e as MessageEvent).data)));
   es.addEventListener('library', (e) => handlers.onLibrary(JSON.parse((e as MessageEvent).data)));

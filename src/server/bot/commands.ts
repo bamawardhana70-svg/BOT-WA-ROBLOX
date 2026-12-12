@@ -6,6 +6,7 @@ import {
   convertBufferToVoiceNoteOgg,
   downloadToTempFile,
   extractMp3FromBuffer,
+  trimAudioBuffer,
   type AudioEffectType,
 } from '../audio/ffmpeg.js';
 import { OWNER_PHONE, normalizeWaPhone, store } from '../database/store.js';
@@ -14,7 +15,14 @@ import {
   resolveTikTokAudio,
   resolveTikTokMedia,
 } from '../downloader/tiktok.js';
-import { resolveYoutubeAudio, searchYoutubeUnderMaxDuration } from '../downloader/youtube.js';
+import { downloadUcCloudMedia, parseUcShareUrl } from '../downloader/uccloud.js';
+import {
+  resolveYoutubeAudio,
+  searchYoutubeCandidatesUnderMaxDuration,
+  searchYoutubeMetadata,
+  searchYoutubeMetadataCandidates,
+  verifyYoutubeWorkingLinks,
+} from '../downloader/youtube.js';
 import { enhanceImageToHd } from '../media/hd.js';
 import {
   convertImageToMesh,
@@ -38,6 +46,14 @@ import {
 } from '../media/sticker.js';
 import { cancelUserQueue, enqueueUploadBatch } from '../queue/worker.js';
 import {
+  fetchPrayerScheduleForDate,
+  formatDailyScheduleMessage,
+  getTimezoneShortLabel,
+  normalizePrayerTimezone,
+  searchPrayerCities,
+  type PrayerTimeKey,
+} from './prayer.js';
+import {
   pollRobloxOperation,
   resolveRobloxUser,
   uploadImageToRoblox,
@@ -48,10 +64,15 @@ import { validateExternalDownloadUrl, validatePlatformMediaUrl } from '../securi
 import { decryptSecret, encryptSecret, maskApiKey } from '../security/encryption.js';
 import type {
   BotMode,
+  BotPlatform,
+  BotSendOptions,
   PendingBatchSession,
   PendingTrackDraft,
   PlaybackSpeed,
+  TelegramSessionInfo,
   UploadQueueItem,
+  WaMessageKeyLike,
+  WhatsappSessionInfo,
 } from '../types.js';
 
 export interface QuickReplyButton {
@@ -87,6 +108,8 @@ export interface GroupParticipantInfo {
   id: string;
   phoneNumber?: string;
   lid?: string;
+  username?: string;
+  displayName?: string;
   admin: string | null;
 }
 
@@ -98,20 +121,54 @@ export interface GroupMetadataInfo {
   participants: GroupParticipantInfo[];
 }
 
-export type SendWaText = (jid: string, text: string, customImageBuffer?: Buffer) => Promise<void>;
-export type SendWaPlainText = (jid: string, text: string) => Promise<void>;
-export type SendWaButtons = (jid: string, options: SendButtonsOptions) => Promise<void>;
-export type SendWaSticker = (jid: string, stickerBuffer: Buffer, isAnimated?: boolean) => Promise<void>;
-export type SendWaAudioSticker = (jid: string, payload: NativeAudioStickerPayload) => Promise<void>;
-export type SendWaImage = (jid: string, imageBuffer: Buffer, caption?: string) => Promise<void>;
-export type SendWaVideo = (jid: string, videoBuffer: Buffer, caption?: string) => Promise<void>;
+export type SendWaText = (
+  jid: string,
+  text: string,
+  customImageBuffer?: Buffer,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
+export type SendWaPlainText = (
+  jid: string,
+  text: string,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
+export type SendWaButtons = (
+  jid: string,
+  options: SendButtonsOptions,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
+export type SendWaSticker = (
+  jid: string,
+  stickerBuffer: Buffer,
+  isAnimated?: boolean,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
+export type SendWaAudioSticker = (
+  jid: string,
+  payload: NativeAudioStickerPayload,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
+export type SendWaImage = (
+  jid: string,
+  imageBuffer: Buffer,
+  caption?: string,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
+export type SendWaVideo = (
+  jid: string,
+  videoBuffer: Buffer,
+  caption?: string,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
 export type SendWaAudio = (
   jid: string,
   audioBuffer: Buffer,
   mimetype?: string,
   fileName?: string,
   ptt?: boolean,
-) => Promise<void>;
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
+export type DeleteWaMessage = (key?: WaMessageKeyLike | null) => Promise<boolean>;
 export type GetWaImageBuffer = () => Promise<Buffer | null>;
 export type GetWaVideoBuffer = () => Promise<Buffer | null>;
 export type GetWaAudioBuffer = () => Promise<Buffer | null>;
@@ -148,7 +205,8 @@ export type SendWaDocument = (
   filename: string,
   mimetype: string,
   caption?: string,
-) => Promise<void>;
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
 export type GetGroupMetadata = () => Promise<GroupMetadataInfo | null>;
 export type KickGroupParticipants = (jids: string[]) => Promise<void>;
 export type GroupParticipantsAction = (
@@ -158,7 +216,12 @@ export type GroupParticipantsAction = (
 export type GroupSettingUpdate = (setting: 'announcement' | 'not_announcement') => Promise<void>;
 export type GetGroupInviteCode = () => Promise<string>;
 export type RevokeGroupInviteCode = () => Promise<string>;
-export type SendHidetag = (jid: string, text: string, mentions: string[]) => Promise<void>;
+export type SendHidetag = (
+  jid: string,
+  text: string,
+  mentions: string[],
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
 export type CommandOutcome = 'success' | 'failed' | 'deferred';
 
 const VALID_SPEEDS: PlaybackSpeed[] = ['1x', '1.25x', '1.5x', '2x', '3x', '4x'];
@@ -181,6 +244,7 @@ export const OWNER_COMMANDS = new Set([
   '.jpm',
   '.setdesc',
   '.mode',
+  '.reconnect',
 ]);
 
 export const DOT_COMMANDS = new Set([
@@ -240,8 +304,28 @@ export const DOT_COMMANDS = new Set([
   '.yt',
   '.ytmp3',
   '.ytdl',
+  '.ytmeta',
+  '.meta',
+  '.ytinfo',
+  '.ytsearch',
+  '.yts',
+  '.ytterbaru',
+  '.uc',
+  '.ucdl',
+  '.uccloud',
   '.hd',
   '.hddoc',
+  '.lyrics',
+  '.lirik',
+  '.short',
+  '.tinyurl',
+  '.tr',
+  '.translate',
+  '.cut',
+  '.potong',
+  '.afk',
+  '.pushkontak',
+  '.push',
   '.kick',
   '.hidetag',
   '.tagall',
@@ -253,6 +337,12 @@ export const DOT_COMMANDS = new Set([
   '.add',
   '.linkgc',
   '.revoke',
+  '.sholat',
+  '.jadwalsholat',
+  '.autosholat',
+  '.id',
+  '.myid',
+  '.cekid',
   ...OWNER_COMMANDS,
 ]);
 
@@ -297,32 +387,54 @@ async function fetchSafeImageBuffer(rawUrl?: string): Promise<Buffer | undefined
 
 export function formatBatchResultMessage(results: UploadQueueItem[]): string {
   const successCount = results.filter((r) => r.status === 'SUCCESS').length;
+  const failedCount = results.length - successCount;
   const lines: string[] = [
     '╭━━━━━━━━━━━━━━━━━━━━━━━╮',
     '     BAXDEV UPLOAD RESULT',
     '╰━━━━━━━━━━━━━━━━━━━━━━━╯',
     '',
-    `┌─❖ RINGKASAN (${successCount}/${results.length})`,
+    `┌─❖ RINGKASAN (${successCount} Berhasil · ${failedCount} Gagal · Total ${results.length})`,
   ];
 
-  for (const r of results) {
-    lines.push(`│ ▸ ${r.title}`);
-    lines.push(`│    ↳ Speed: ${r.speed} | Status: ${r.status}`);
-    if (r.status === 'SUCCESS' && r.assetId) {
-      lines.push(`│    ↳ Asset ID: ${r.assetId}`);
-      lines.push(`│    ↳ Link: https://create.roblox.com/store/asset/${r.assetId}`);
-    } else if (r.error) {
-      lines.push(`│    ↳ Alasan: ${r.error}`);
+  const compact = results.length > 25;
+  for (let idx = 0; idx < results.length; idx += 1) {
+    const r = results[idx];
+    if (compact) {
+      if (r.status === 'SUCCESS' && r.assetId) {
+        lines.push(`│ ${idx + 1}. ${r.title.slice(0, 42)} (${r.speed}) ➔ ✅ ${r.assetId}`);
+      } else {
+        lines.push(
+          `│ ${idx + 1}. ${r.title.slice(0, 42)} (${r.speed}) ➔ ❌ ${(r.error || 'FAILED').slice(0, 48)}`,
+        );
+      }
+    } else {
+      lines.push(`│ ▸ ${r.title}`);
+      lines.push(`│    ↳ Speed: ${r.speed} | Status: ${r.status}`);
+      if (r.status === 'SUCCESS' && r.assetId) {
+        lines.push(`│    ↳ Asset ID: ${r.assetId}`);
+        lines.push(`│    ↳ Link: https://create.roblox.com/store/asset/${r.assetId}`);
+      } else if (r.error) {
+        lines.push(`│    ↳ Alasan: ${r.error}`);
+      }
     }
   }
   lines.push('└─────────────────────');
-  return lines.join('\n').trim();
+  const joined = lines.join('\n').trim();
+  if (joined.length > 18_000) {
+    return `${joined.slice(0, 17_900)}\n... (terpotong, cek .library / .history untuk lengkapnya)`;
+  }
+  return joined;
 }
 
 function buildSpeedMenuOptions(batch: PendingBatchSession, extraNotice?: string): SendButtonsOptions {
-  const trackLines = batch.tracks.map(
-    (t, i) => `│ ${i + 1}. ${t.title} [${t.platform.toUpperCase()}] · ${t.speed}`,
+  const maxPreviewRows = 30;
+  const visibleTracks = batch.tracks.slice(0, maxPreviewRows);
+  const trackLines = visibleTracks.map(
+    (t, i) => `│ ${i + 1}. ${t.title.slice(0, 56)} [${t.platform.toUpperCase()}] · ${t.speed}`,
   );
+  if (batch.tracks.length > maxPreviewRows) {
+    trackLines.push(`│ ... dan ${batch.tracks.length - maxPreviewRows} lagu lainnya`);
+  }
   const bodyLines = [
     '╭━━━━━━━━━━━━━━━━━━━━━━━╮',
     '     BAXDEV SPEED SELECTOR',
@@ -335,7 +447,7 @@ function buildSpeedMenuOptions(batch: PendingBatchSession, extraNotice?: string)
     'Pilih speed lewat tombol di bawah, lalu tekan Konfirmasi Upload.',
   ];
   if (extraNotice) {
-    bodyLines.push('', extraNotice);
+    bodyLines.push('', extraNotice.slice(0, 1800));
   }
 
   return {
@@ -401,7 +513,7 @@ function buildPerTrackSpeedOptions(
   };
 }
 
-function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
+function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp'): SendButtonsOptions {
   const isOwner = store.isOwner(waPhone);
   const quota = store.getQuotaStatus(waPhone);
   const user = store.getUserByPhone(waPhone);
@@ -417,14 +529,18 @@ function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
     ? `@${user.robloxUsername} (${user.robloxUserId})`
     : 'Belum tertaut';
 
+  const accountLabel = platform === 'telegram' ? 'User ID' : 'Nomor  ';
+  const accountValue = platform === 'telegram' ? waPhone : `+${waPhone}`;
+  const subtitleSuite = platform === 'telegram' ? '_Roblox Studio & Telegram Suite_' : '_Roblox Studio & WA Suite_';
+
   const bodyLines = [
     '╭━━━━━━━━━━━━━━━━━━━━╮',
     '    ✦ *BAXDEV BOT* ✦',
-    '  _Roblox Studio & WA Suite_',
+    `  ${subtitleSuite}`,
     '╰━━━━━━━━━━━━━━━━━━━━╯',
     '',
     '╭─「 *PROFIL PENGGUNA* 」',
-    `│ • Nomor  : +${waPhone}`,
+    `│ • ${accountLabel}: ${accountValue}`,
     `│ • Paket  : *${planLabel}*`,
     `│ • Kuota  : ${quotaText}`,
     `│ • Roblox : ${robloxText}`,
@@ -432,9 +548,9 @@ function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
     '╰────────────────────',
     '',
     '╭─「 *ROBLOX STUDIO* 」',
-    '│ ▸ *.roblox* `<user/id> <apikey>` — Tautkan akun',
+    '│ ▸ *.roblox* `<user/id> <apikey>` — Tautkan akun *(auto-hapus di grup)*',
     '│ ▸ *.robloxinfo* · *.robloxremove* — Profil & hapus key',
-    '│ ▸ *.upload* `<link / judul>` — Upload musik (judul < 7 mnt)',
+    '│ ▸ *.upload* `<link / multi judul>` — Upload musik *(VIP/Owner maks 100)*',
     '│ ▸ *.obj* `[nama]` — Upload mesh file/teks .OBJ ke Roblox',
     '│ ▸ *.img* `[decal] [nama]` — Upload foto ke Roblox',
     '│ ▸ *.mesh* `[tipis] [halus] [upload]` — Cutout 3D mesh',
@@ -457,19 +573,30 @@ function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
     '╰────────────────────',
     '',
     '╭─「 *DOWNLOADER & AUDIO FX* 」',
+    '│ ▸ *.uc* `<link uc>` — Download UC Cloud *(Khusus Private Chat)*',
     '│ ▸ *.tt* `<link>` · *.ttmp3* `<link>` — Video/MP3 TikTok',
-    '│ ▸ *.ytmp3* `<link>` — Download MP3 YouTube',
+    '│ ▸ *.ytmp3* `<link/judul>` — Download MP3 YouTube (bisa multi)',
+    '│ ▸ *.ytmeta* `<link/judul>` — Cek metadata terbaru & link aktif YT/TT',
+    '│ ▸ *.ytsearch* / *.ytterbaru* `<judul>` — Cari 5 video YouTube terbaru',
+    '│ ▸ *.cut* `<awal> [akhir]` — Potong audio/video jadi MP3',
     '│ ▸ *.tomp3* · *.vn* — Ekstrak MP3 / buat Voice Note',
     '│ ▸ *.bass* · *.nightcore* · *.slow* — Efek audio FFmpeg',
     '╰────────────────────',
     '',
     '╭─「 *GRUP & UTILITAS* 」',
+    '│ ▸ *.id* / *.myid* — Cek ID akun & ID chat/grup Anda',
+    '│ ▸ *.sholat* `[kota]` — Jadwal sholat hari ini & auto pengingat',
+    '│ ▸ *.lyrics* `<judul>` — Cari lirik lagu lengkap',
+    '│ ▸ *.short* `<url>` — Persingkat link menjadi TinyURL',
+    '│ ▸ *.tr* `[kode] <teks>` — Terjemahkan teks / pesan reply',
+    '│ ▸ *.afk* `[alasan]` — Mode AFK (auto balas saat di-tag)',
     '│ ▸ *.infogc* · *.linkgc* · *.revoke* — Info & link grup',
+    '│ ▸ *.pushkontak* `<pesan> delay <detik>` — Kirim PM ke semua member grup',
     '│ ▸ *.tagall* · *.hidetag* `<teks>` — Mention member',
     '│ ▸ *.group* `<open|close>` — Buka / kunci chat grup',
     '│ ▸ *.add* · *.kick* · *.promote* · *.demote* — Kelola member',
     '│ ▸ *.calc* `<rumus>` — Kalkulator cepat',
-    '│ ▸ *.ping* · *.server* · *.owner* — Status & kontak',
+    '│ ▸ *.ping* · *.server* · *.owner* — Status 24/7 & kontak',
     '╰────────────────────',
   ];
 
@@ -479,12 +606,13 @@ function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
       '╭─「 *OWNER PANEL* 」',
       '│ ▸ *.jpm* `[teks]` — Share pesan/foto reply ke *SEMUA GRUP*',
       '│ ▸ *.broadcast* `<pesan>` — Kirim ke semua user tertaut',
-      '│ ▸ *.addvip* `<no> [hari]` · *.delvip* · *.listvip* — Kelola VIP',
+      '│ ▸ *.autosholat* `<on|off|kota|tz|test>` — Pengumuman sholat otomatis',
+      '│ ▸ *.addvip* `<no1,no2,...> [hari]` · *.delvip* · *.listvip* — VIP s/d 100',
       '│ ▸ *.setlimit* `<angka>` · *.resetlimit* `<no>` — Atur kuota',
       '│ ▸ *.ban* · *.unban* · *.listban* — Moderasi akses user',
       '│ ▸ *.listuser* · *.deluser* · *.clearqueue* — Kelola data',
       '│ ▸ *.mode* `<public|vip|owner>` · *.setdesc* — Konfigurasi',
-      '│ ▸ *.stats* · *.logs* `[jml]` — Statistik & log server',
+      '│ ▸ *.reconnect* · *.stats* · *.logs* `[jml]` — Reconnect 24/7 & log',
       '╰────────────────────',
     );
   } else {
@@ -534,11 +662,15 @@ function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
       ],
     },
     {
-      title: 'DOWNLOADER & AUDIO FX',
+      title: 'DOWNLOADER, METADATA & AUDIO',
       rows: [
+        { id: '.ytmeta', title: 'Metadata & Link Aktif (.ytmeta)', description: 'Ambil metadata YT/TT lengkap + uji link aktif' },
+        { id: '.ytterbaru', title: 'Cari YouTube Terbaru (.ytterbaru)', description: 'Cari 5 video YouTube terbaru berdasarkan kata kunci' },
+        { id: '.uc', title: 'Download UC Cloud (.uc)', description: 'Unduh file/video/dokumen UC Drive (Khusus Private Chat)' },
         { id: '.tt', title: 'Download Video TikTok (.tt)', description: 'Unduh video TikTok tanpa watermark' },
         { id: '.ttmp3', title: 'Download Audio TikTok (.ttmp3)', description: 'Unduh audio/MP3 dari link TikTok' },
-        { id: '.ytmp3', title: 'Download YouTube MP3 (.ytmp3)', description: 'Unduh audio/MP3 dari link YouTube' },
+        { id: '.ytmp3', title: 'Download YouTube MP3 (.ytmp3)', description: 'Unduh 1 atau banyak audio/MP3 YouTube sekaligus' },
+        { id: '.cut', title: 'Potong Audio/Video (.cut)', description: 'Cut audio berdasarkan detik/menit ke MP3' },
         { id: '.tomp3', title: 'Video ke MP3 (.tomp3)', description: 'Ekstrak audio MP3 dari video atau VN' },
         { id: '.vn', title: 'Ubah ke Voice Note (.vn)', description: 'Konversi audio/video jadi Voice Note (PTT)' },
         { id: '.bass', title: 'Efek Bass Boost (.bass)', description: 'Tingkatkan bass pada audio/VN/video' },
@@ -549,15 +681,21 @@ function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
     {
       title: 'GRUP & UTILITAS',
       rows: [
+        { id: '.sholat', title: 'Jadwal Sholat (.sholat)', description: 'Cek jadwal sholat hari ini & status auto pengingat' },
+        { id: '.lyrics', title: 'Cari Lirik Lagu (.lyrics)', description: 'Ambil lirik lagu lengkap berdasarkan judul/artis' },
+        { id: '.short', title: 'Shortlink URL (.short)', description: 'Persingkat URL panjang via TinyURL' },
+        { id: '.tr', title: 'Terjemahkan Teks (.tr)', description: 'Terjemahkan kalimat ke berbagai bahasa' },
+        { id: '.afk', title: 'Status AFK (.afk)', description: 'Aktifkan status AFK dengan balasan otomatis' },
         { id: '.infogc', title: 'Info Grup (.infogc)', description: 'Lihat detail anggota, admin & deskripsi grup' },
+        { id: '.pushkontak', title: 'Push Kontak Grup (.pushkontak)', description: 'Kirim pesan ke semua member grup dengan delay (Group Only)' },
         { id: '.tagall', title: 'Tag Semua Member (.tagall)', description: 'Mention terlihat semua anggota grup (Admin)' },
         { id: '.hidetag', title: 'Hidetag Grup (.hidetag)', description: 'Tag semua member secara tersembunyi (Admin)' },
         { id: '.group', title: 'Buka/Tutup Grup (.group)', description: 'Atur izin chat grup open / close (Admin)' },
         { id: '.linkgc', title: 'Link Grup (.linkgc)', description: 'Ambil tautan undangan grup (Admin)' },
         { id: '.kick', title: 'Kick Member (.kick)', description: 'Keluarkan anggota dari grup (Admin)' },
         { id: '.calc', title: 'Kalkulator (.calc)', description: 'Hitung ekspresi matematika cepat' },
-        { id: '.ping', title: 'Cek Ping (.ping)', description: 'Uji kecepatan respons bot' },
-        { id: '.server', title: 'Status Server (.server)', description: 'Cek uptime bot & resource server' },
+        { id: '.ping', title: 'Cek Ping (.ping)', description: 'Uji kecepatan respons bot 24/7' },
+        { id: '.server', title: 'Status Server 24/7 (.server)', description: 'Cek uptime bot, jadwal auto-reconnect & RAM' },
       ],
     },
   ];
@@ -582,6 +720,7 @@ function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
       {
         title: 'OWNER · MODERASI & SISTEM',
         rows: [
+          { id: '.reconnect', title: 'Reconnect Bot (.reconnect)', description: 'Refresh socket WhatsApp bot sekarang juga' },
           { id: '.ban', title: 'Blokir User (.ban)', description: 'Blokir akses nomor tertentu' },
           { id: '.unban', title: 'Buka Blokir (.unban)', description: 'Pulihkan akses nomor' },
           { id: '.listban', title: 'Daftar Blokir (.listban)', description: 'Lihat user yang sedang diblokir' },
@@ -618,8 +757,70 @@ function buildMainMenuOptions(waPhone: string): SendButtonsOptions {
 }
 
 function extractUrls(text: string): string[] {
-  const matches = text.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/gi) || [];
+  const matches = text.match(/https?:\/\/[^\s<>"{}|\\^`[\],;]+/gi) || [];
   return Array.from(new Set(matches.map((u) => u.trim())));
+}
+
+export interface ParsedUploadInputItem {
+  kind: 'url' | 'title';
+  rawUrl?: string;
+  titleQuery?: string;
+}
+
+export function parseUploadInputs(rawArg: string, maxItems: number): ParsedUploadInputItem[] {
+  const cap = Math.max(1, maxItems);
+  const rawChunks = rawArg
+    .split(/[\r\n|;]+/)
+    .flatMap((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return [];
+      // Split by comma when user supplies comma-separated titles/links
+      return trimmed.includes(',') ? trimmed.split(',') : [trimmed];
+    })
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const items: ParsedUploadInputItem[] = [];
+  const seenUrls = new Set<string>();
+  const seenTitles = new Set<string>();
+
+  for (const chunk of rawChunks) {
+    if (items.length >= cap) break;
+    const chunkUrls = extractUrls(chunk);
+    if (chunkUrls.length > 0) {
+      for (const u of chunkUrls) {
+        if (items.length >= cap) break;
+        if (!seenUrls.has(u)) {
+          seenUrls.add(u);
+          items.push({ kind: 'url', rawUrl: u });
+        }
+      }
+      // Also capture leftover non-URL title text on same line if separated clearly
+      const leftover = chunk
+        .replace(/https?:\/\/[^\s<>"{}|\\^`[\],;]+/gi, ' ')
+        .replace(/^\s*(?:\d+[.)]\s+|[-•*]+\s+)/, '')
+        .trim();
+      if (leftover.length >= 2 && items.length < cap) {
+        const key = leftover.toLowerCase();
+        if (!seenTitles.has(key)) {
+          seenTitles.add(key);
+          items.push({ kind: 'title', titleQuery: leftover });
+        }
+      }
+    } else {
+      const cleanTitle = chunk
+        .replace(/^\s*(?:\d+[.)]\s+|[-•*]+\s+)/, '')
+        .trim();
+      if (!cleanTitle) continue;
+      const key = cleanTitle.toLowerCase();
+      if (!seenTitles.has(key)) {
+        seenTitles.add(key);
+        items.push({ kind: 'title', titleQuery: cleanTitle });
+      }
+    }
+  }
+
+  return items;
 }
 
 function parseSpeedToken(raw: string): PlaybackSpeed | null {
@@ -628,15 +829,40 @@ function parseSpeedToken(raw: string): PlaybackSpeed | null {
   return found || null;
 }
 
-export function isBotCommandOrBatchReply(waPhone: string, text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  const firstToken = trimmed.split(/\s+/)[0].toLowerCase();
+export function normalizeBotCommandText(rawText: string, botUsername?: string): string {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return '';
+  const match = trimmed.match(/^\/([A-Za-z][A-Za-z0-9_]{0,31})(?:@([A-Za-z0-9_]{3,64}))?(?=[\s\r\n]|$)/);
+  if (!match) return trimmed;
+
+  const cmdName = match[1].toLowerCase();
+  const mentionedBot = match[2]?.toLowerCase();
+  if (mentionedBot && botUsername && mentionedBot !== botUsername.toLowerCase()) {
+    return trimmed;
+  }
+
+  const dotCmd = `.${cmdName}`;
+  if (!DOT_COMMANDS.has(dotCmd)) {
+    return trimmed;
+  }
+
+  const rest = trimmed.slice(match[0].length);
+  return `${dotCmd}${rest}`;
+}
+
+export function isBotCommandOrBatchReply(
+  waPhone: string,
+  text: string,
+  botUsername?: string,
+): boolean {
+  const normalized = normalizeBotCommandText(text, botUsername);
+  if (!normalized) return false;
+  const firstToken = normalized.split(/\s+/)[0].toLowerCase();
   if (DOT_COMMANDS.has(firstToken)) {
     return true;
   }
   if (store.getPendingBatch(waPhone)) {
-    const lower = trimmed.toLowerCase();
+    const lower = normalized.toLowerCase();
     if (
       lower === 'batal' ||
       lower === 'cancel' ||
@@ -646,8 +872,8 @@ export function isBotCommandOrBatchReply(waPhone: string, text: string): boolean
       lower === 'konfirmasi upload' ||
       lower === 'atur' ||
       lower === 'atur per lagu' ||
-      parseSpeedToken(trimmed) !== null ||
-      /(\d+)\s*=\s*(1\.25x|1\.5x|1x|2x|3x|4x)/i.test(trimmed)
+      parseSpeedToken(normalized) !== null ||
+      /(\d+)\s*=\s*(1\.25x|1\.5x|1x|2x|3x|4x)/i.test(normalized)
     ) {
       return true;
     }
@@ -680,6 +906,12 @@ function isParticipantMatch(p: GroupParticipantInfo, targetJid?: string): boolea
   const targetNum = jidBareNumber(targetJid);
   if (p.id.replace(/:\d+/, '') === targetClean) return true;
   if (p.lid && p.lid.replace(/:\d+/, '') === targetClean) return true;
+  if (
+    p.username &&
+    targetClean.replace(/^@/, '').toLowerCase() === p.username.replace(/^@/, '').toLowerCase()
+  ) {
+    return true;
+  }
   if (targetNum && (jidBareNumber(p.id) === targetNum || jidBareNumber(p.phoneNumber) === targetNum)) {
     return true;
   }
@@ -728,6 +960,56 @@ export function hasPendingAudioStickerSession(waJid: string, waPhone: string): b
     return false;
   }
   return true;
+}
+
+const activeUploadMessageKeys = new Map<string, WaMessageKeyLike[]>();
+const activeUploadOriginMessages = new Map<string, unknown>();
+
+function pushUploadMessageKey(waPhone: string, key?: WaMessageKeyLike | null | void): void {
+  if (!key || !key.id) return;
+  const arr = activeUploadMessageKeys.get(waPhone) || [];
+  if (!arr.some((k) => k.id === key.id)) {
+    arr.push(key);
+  }
+  activeUploadMessageKeys.set(waPhone, arr);
+}
+
+async function cleanupUploadIntermediateMessages(
+  waPhone: string,
+  deleteMessage?: DeleteWaMessage,
+  extraKeys?: WaMessageKeyLike[],
+): Promise<void> {
+  const stored = activeUploadMessageKeys.get(waPhone) || [];
+  const merged = [...stored, ...(extraKeys || [])];
+  activeUploadMessageKeys.delete(waPhone);
+  if (!deleteMessage || merged.length === 0) return;
+
+  const seen = new Set<string>();
+  const targets: WaMessageKeyLike[] = [];
+  for (const k of merged) {
+    if (!k?.id || seen.has(k.id)) continue;
+    seen.add(k.id);
+    targets.push(k);
+  }
+  await Promise.allSettled(targets.map((k) => deleteMessage(k)));
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, idx: number) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  const count = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor;
+        cursor += 1;
+        await worker(items[idx], idx);
+      }
+    }),
+  );
 }
 
 async function uploadGeneratedMeshToRoblox(params: {
@@ -1031,7 +1313,164 @@ export function evaluateMathExpression(rawExpr: string): number {
   return result;
 }
 
+interface AfkEntry {
+  reason: string;
+  since: number;
+  name: string;
+}
+
+const afkUsers = new Map<string, AfkEntry>();
+
+export function hasActiveAfkUsers(): boolean {
+  return afkUsers.size > 0;
+}
+
+export function clearAfkForPhone(waPhone: string): AfkEntry | null {
+  const norm = normalizeWaPhone(waPhone) || waPhone;
+  const entry = afkUsers.get(norm) || null;
+  if (entry) afkUsers.delete(norm);
+  return entry;
+}
+
+function parseTimestampToSeconds(raw: string): number | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (/^\d+(?:\.\d+)?$/.test(cleaned)) {
+    const val = Number(cleaned);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  const parts = cleaned.split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return null;
+}
+
+function parsePushkontakArgs(
+  rawArg: string,
+  quotedText?: string,
+): { message: string; delaySec: number } {
+  const trimmed = rawArg.trim();
+  const clampDelay = (val: number): number => {
+    if (!Number.isFinite(val) || val < 1) return 1;
+    return Math.min(60, Math.round(val * 10) / 10);
+  };
+
+  let delaySec = 2;
+  let message = trimmed;
+
+  // Format: "<pesan> delay <angka>" or "<pesan> delay=<angka>" (supports trailing "detik"/"d"/"s")
+  const trailingDelayMatch = trimmed.match(
+    /^(?:([\s\S]*?)\s+)?delay(?:\s*[:=]\s*|\s+)(\d+(?:[.,]\d+)?)\s*(?:detik|dtk|sec|s|d)?$/i,
+  );
+  if (trailingDelayMatch) {
+    delaySec = clampDelay(Number(trailingDelayMatch[2].replace(',', '.')));
+    message = (trailingDelayMatch[1] || '').trim();
+  } else {
+    // Format: "delay <angka> <pesan>"
+    const leadingDelayKeyword = trimmed.match(
+      /^delay(?:\s*[:=]\s*|\s+)(\d+(?:[.,]\d+)?)\s*(?:detik|dtk|sec|s|d)?(?:\s+([\s\S]+))?$/i,
+    );
+    if (leadingDelayKeyword) {
+      delaySec = clampDelay(Number(leadingDelayKeyword[1].replace(',', '.')));
+      message = (leadingDelayKeyword[2] || '').trim();
+    } else if (trimmed.includes('|')) {
+      const pipeParts = trimmed.split('|').map((s) => s.trim());
+      const last = pipeParts[pipeParts.length - 1] || '';
+      const first = pipeParts[0] || '';
+      const lastNum = last.match(/^(?:delay\s*)?(\d+(?:[.,]\d+)?)\s*(?:detik|dtk|sec|s|d)?$/i);
+      const firstNum = first.match(/^(?:delay\s*)?(\d+(?:[.,]\d+)?)\s*(?:detik|dtk|sec|s|d)?$/i);
+      if (lastNum && pipeParts.length >= 2) {
+        delaySec = clampDelay(Number(lastNum[1].replace(',', '.')));
+        message = pipeParts.slice(0, -1).join(' | ').trim();
+      } else if (firstNum && pipeParts.length >= 2) {
+        delaySec = clampDelay(Number(firstNum[1].replace(',', '.')));
+        message = pipeParts.slice(1).join(' | ').trim();
+      }
+    } else {
+      // Format: "<angka> <pesan>" or "<angka>" (when replying)
+      const leadingNum = trimmed.match(/^(\d+(?:[.,]\d+)?)(?:\s+([\s\S]+))?$/);
+      if (leadingNum && (leadingNum[2] || quotedText)) {
+        delaySec = clampDelay(Number(leadingNum[1].replace(',', '.')));
+        message = (leadingNum[2] || '').trim();
+      }
+    }
+  }
+
+  if (!message && quotedText?.trim()) {
+    message = quotedText.trim();
+  }
+
+  return { message, delaySec };
+}
+
+function formatReconnectEta(iso?: string | null): string {
+  if (!iso) return 'Aktif setiap 30 menit';
+  const diffMs = new Date(iso).getTime() - Date.now();
+  if (!Number.isFinite(diffMs)) return 'Aktif setiap 30 menit';
+  if (diffMs <= 0) return 'Segera diproses';
+  const mins = Math.floor(diffMs / 60_000);
+  const secs = Math.floor((diffMs % 60_000) / 1000);
+  return mins > 0 ? `${mins}m ${secs}d lagi` : `${secs}d lagi`;
+}
+
+export async function checkAndHandleAfkPassive(params: {
+  waJid: string;
+  waPhone: string;
+  senderName?: string;
+  isGroup: boolean;
+  text: string;
+  mentionedJids?: string[];
+  quotedParticipant?: string;
+  sendPlainText?: SendWaPlainText;
+}): Promise<void> {
+  if (afkUsers.size === 0 || !params.sendPlainText) return;
+  const normSender = normalizeWaPhone(params.waPhone) || params.waPhone;
+  const firstToken = normalizeBotCommandText(params.text).split(/\s+/)[0]?.toLowerCase() || '';
+
+  let returnedPhone = '';
+  if (firstToken !== '.afk' && afkUsers.has(normSender)) {
+    const entry = afkUsers.get(normSender)!;
+    afkUsers.delete(normSender);
+    returnedPhone = normSender;
+    const durSec = Math.max(1, Math.floor((Date.now() - entry.since) / 1000));
+    await params.sendPlainText(
+      params.waJid,
+      `👋 *${params.senderName || entry.name || `+${normSender}`}* telah kembali dari AFK (selama ${formatDurationLong(durSec)}).`,
+    );
+  }
+
+  if (!params.isGroup || afkUsers.size === 0) return;
+
+  const targetPhones = new Set<string>();
+  for (const jid of params.mentionedJids || []) {
+    const bare = jidBareNumber(jid);
+    if (bare) targetPhones.add(normalizeWaPhone(bare) || bare);
+  }
+  if (params.quotedParticipant) {
+    const qBare = jidBareNumber(params.quotedParticipant);
+    if (qBare) targetPhones.add(normalizeWaPhone(qBare) || qBare);
+  }
+
+  for (const target of targetPhones) {
+    if (!target || target === returnedPhone) continue;
+    const afk = afkUsers.get(target);
+    if (!afk) continue;
+    const durSec = Math.max(1, Math.floor((Date.now() - afk.since) / 1000));
+    await params.sendPlainText(
+      params.waJid,
+      `💤 *${afk.name || `+${target}`}* sedang AFK (${formatDurationLong(durSec)} yang lalu).\n📝 Alasan: ${afk.reason}`,
+    );
+  }
+}
+
 export async function handleIncomingWhatsappCommand(params: {
+  platform?: BotPlatform;
+  botUsername?: string;
   waJid: string;
   waPhone: string;
   senderName?: string;
@@ -1045,6 +1484,8 @@ export async function handleIncomingWhatsappCommand(params: {
   quotedSenderName?: string;
   messageTimestampMs?: number;
   text: string;
+  rawMessage?: unknown;
+  deleteMessage?: DeleteWaMessage;
   sendText: SendWaText;
   sendPlainText?: SendWaPlainText;
   sendButtons?: SendWaButtons;
@@ -1068,10 +1509,27 @@ export async function handleIncomingWhatsappCommand(params: {
   getGroupInviteCode?: GetGroupInviteCode;
   revokeGroupInviteCode?: RevokeGroupInviteCode;
   sendHidetag?: SendHidetag;
+  triggerPrayerAnnouncement?: (opts?: {
+    prayerKey?: PrayerTimeKey;
+    test?: boolean;
+    targetJid?: string;
+  }) => Promise<{
+    sent: number;
+    failed: number;
+    prayer: string;
+    time: string;
+    city: string;
+    skippedReason?: string;
+  }>;
+  triggerReconnect?: (reason?: string) => Promise<WhatsappSessionInfo | TelegramSessionInfo>;
   onDeferredOutcome?: (succeeded: boolean) => Promise<void> | void;
 }): Promise<CommandOutcome> {
   const {
+    platform = 'whatsapp',
+    botUsername,
     waJid,
+    rawMessage,
+    deleteMessage,
     sendText,
     sendPlainText,
     sendSticker,
@@ -1104,20 +1562,24 @@ export async function handleIncomingWhatsappCommand(params: {
     getGroupInviteCode,
     revokeGroupInviteCode,
     sendHidetag,
+    triggerPrayerAnnouncement,
+    triggerReconnect,
     onDeferredOutcome,
   } = params;
   const sendButtons: SendWaButtons =
     params.sendButtons || (async (jid, opts) => sendText(jid, opts.body, opts.imageBuffer));
   const waPhone = normalizeWaPhone(params.waPhone) || params.waPhone;
-  const rawText = params.text.trim();
+  const rawText = normalizeBotCommandText(params.text, botUsername);
   if (!rawText) return 'failed';
 
+  const formatUserId = (id: string) => (platform === 'telegram' ? id : `+${id}`);
+  const platformLabel = platform === 'telegram' ? 'Telegram' : 'WhatsApp';
   const isOwner = store.isOwner(waPhone);
 
   if (store.isBanned(waPhone)) {
     await sendText(
       waJid,
-      `Akun Anda (+${waPhone}) sedang diblokir oleh Owner. Hubungi +${OWNER_PHONE} jika ini kekeliruan.`,
+      `Akun Anda (${formatUserId(waPhone)}) sedang diblokir oleh Owner. Hubungi +${OWNER_PHONE} jika ini kekeliruan.`,
     );
     return 'failed';
   }
@@ -1140,29 +1602,45 @@ export async function handleIncomingWhatsappCommand(params: {
   // Check if user is interacting with a pending multi-link speed menu
   const pending = store.getPendingBatch(waPhone);
   if (pending && !rawText.startsWith('.')) {
+    const originMsg = pending.originMessage || activeUploadOriginMessages.get(waPhone);
+
     if (lower === 'batal' || lower === 'cancel' || lower === 'batalkan') {
       store.clearPendingBatch(waPhone);
-      await sendButtons(waJid, {
-        title: 'UPLOAD DIBATALKAN',
-        body: [
-          '┌─❖ STATUS',
-          '│ ▸ Batch upload berhasil dibatalkan.',
-          '└─────────────────────',
-        ].join('\n'),
-        buttons: [{ id: '.menu', text: 'Menu Utama' }],
-      });
+      activeUploadOriginMessages.delete(waPhone);
+      await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
+      if (isGroup) void deleteMessage?.().catch(() => {});
+      await sendButtons(
+        waJid,
+        {
+          title: 'UPLOAD DIBATALKAN',
+          body: [
+            '┌─❖ STATUS',
+            '│ ▸ Batch upload berhasil dibatalkan.',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [{ id: '.menu', text: 'Menu Utama' }],
+        },
+        originMsg ? { quotedOverride: originMsg } : undefined,
+      );
       return 'success';
     }
 
     if (lower === 'konfirmasi' || lower === 'confirm' || lower === 'konfirmasi upload') {
       store.clearPendingBatch(waPhone);
+      await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
+      if (isGroup) void deleteMessage?.().catch(() => {});
+      const batchOriginMsg = originMsg;
+      let batchStartKey: WaMessageKeyLike | null | void = null;
+
       try {
         await enqueueUploadBatch({
           waPhone,
           waJid,
           ownerId: pending.ownerId,
+          allowMax100: isOwner || store.isVip(waPhone),
           tracks: pending.tracks.map((t) => ({
             sourceUrl: t.sourceUrl,
+            fallbackSourceUrls: t.fallbackSourceUrls,
             platform: t.platform,
             title: t.title,
             speed: t.speed,
@@ -1173,35 +1651,53 @@ export async function handleIncomingWhatsappCommand(params: {
             if (onDeferredOutcome) {
               await onDeferredOutcome(anySuccess);
             }
-            await sendButtons(waJid, {
-              title: 'UPLOAD SELESAI',
-              body: formatBatchResultMessage(results),
-              buttons: [
-                { id: '.library', text: 'Library' },
-                { id: '.history', text: 'Riwayat' },
-                { id: '.menu', text: 'Menu Utama' },
-              ],
-            });
+            if (batchStartKey?.id) {
+              await deleteMessage?.(batchStartKey).catch(() => false);
+            }
+            if (!store.getPendingBatch(waPhone)) {
+              activeUploadOriginMessages.delete(waPhone);
+            }
+            await sendButtons(
+              waJid,
+              {
+                title: 'UPLOAD SELESAI',
+                body: formatBatchResultMessage(results),
+                buttons: [
+                  { id: '.library', text: 'Library' },
+                  { id: '.history', text: 'Riwayat' },
+                  { id: '.menu', text: 'Menu Utama' },
+                ],
+              },
+              batchOriginMsg ? { quotedOverride: batchOriginMsg } : undefined,
+            );
           },
         });
-        await sendButtons(waJid, {
-          title: 'UPLOAD DIMULAI',
-          body: [
-            '┌─❖ PROSES UPLOAD',
-            `│ ▸ Memulai upload ${pending.tracks.length} lagu ke Roblox Open Cloud.`,
-            '│    ↳ Gunakan tombol di bawah untuk memantau progres.',
-            '└─────────────────────',
-          ].join('\n'),
-          buttons: [
-            { id: '.queue', text: 'Cek Antrean' },
-            { id: '.cancel', text: 'Batalkan' },
-          ],
-        });
+        batchStartKey = await sendButtons(
+          waJid,
+          {
+            title: 'UPLOAD DIMULAI',
+            body: [
+              '┌─❖ PROSES UPLOAD',
+              `│ ▸ Memulai upload ${pending.tracks.length} lagu ke Roblox Open Cloud.`,
+              '│    ↳ Gunakan tombol di bawah untuk memantau progres.',
+              '└─────────────────────',
+            ].join('\n'),
+            buttons: [
+              { id: '.queue', text: 'Cek Antrean' },
+              { id: '.cancel', text: 'Batalkan' },
+            ],
+          },
+          batchOriginMsg ? { quotedOverride: batchOriginMsg } : undefined,
+        );
         return 'deferred';
       } catch (err) {
+        activeUploadOriginMessages.delete(waPhone);
+        await cleanupUploadIntermediateMessages(waPhone, deleteMessage);
         await sendText(
           waJid,
           `Gagal memulai upload: ${err instanceof Error ? err.message : 'kuota atau antrean tidak valid'}`,
+          undefined,
+          originMsg ? { quotedOverride: originMsg } : undefined,
         );
         return 'failed';
       }
@@ -1218,32 +1714,46 @@ export async function handleIncomingWhatsappCommand(params: {
           pending.tracks[idx].speed = sp;
         }
       }
+      await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
+      if (isGroup) void deleteMessage?.().catch(() => {});
+      const sentKey = await sendButtons(
+        waJid,
+        buildSpeedMenuOptions(pending),
+        originMsg ? { quotedOverride: originMsg } : undefined,
+      );
       pending.mode = 'awaiting_confirm';
+      pending.botMessageKeys = sentKey ? [sentKey] : [];
+      if (sentKey) pushUploadMessageKey(waPhone, sentKey);
       store.setPendingBatch(waPhone, pending);
-      await sendButtons(waJid, buildSpeedMenuOptions(pending));
       return 'success';
     }
 
     if (lower === 'atur' || lower === 'atur per lagu') {
-      pending.mode = 'select_per_track_speed';
-      pending.currentTrackIdx = 0;
-      store.setPendingBatch(waPhone, pending);
-      await sendButtons(
+      await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
+      if (isGroup) void deleteMessage?.().catch(() => {});
+      const sentKey = await sendButtons(
         waJid,
         buildPerTrackSpeedOptions(0, pending.tracks.length, pending.tracks[0].title),
+        originMsg ? { quotedOverride: originMsg } : undefined,
       );
+      pending.mode = 'select_per_track_speed';
+      pending.currentTrackIdx = 0;
+      pending.botMessageKeys = sentKey ? [sentKey] : [];
+      if (sentKey) pushUploadMessageKey(waPhone, sentKey);
+      store.setPendingBatch(waPhone, pending);
       return 'success';
     }
 
     const globalSpeed = parseSpeedToken(rawText);
     if (globalSpeed) {
+      await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
+      if (isGroup) void deleteMessage?.().catch(() => {});
       if (pending.mode === 'select_per_track_speed') {
         const idx = pending.currentTrackIdx;
         pending.tracks[idx].speed = globalSpeed;
         if (idx + 1 < pending.tracks.length) {
           pending.currentTrackIdx = idx + 1;
-          store.setPendingBatch(waPhone, pending);
-          await sendButtons(
+          const sentKey = await sendButtons(
             waJid,
             buildPerTrackSpeedOptions(
               idx + 1,
@@ -1251,15 +1761,22 @@ export async function handleIncomingWhatsappCommand(params: {
               pending.tracks[idx + 1].title,
               `Lagu #${idx + 1} diset ke ${globalSpeed}`,
             ),
+            originMsg ? { quotedOverride: originMsg } : undefined,
           );
+          pending.botMessageKeys = sentKey ? [sentKey] : [];
+          if (sentKey) pushUploadMessageKey(waPhone, sentKey);
+          store.setPendingBatch(waPhone, pending);
           return 'success';
         }
         pending.mode = 'awaiting_confirm';
-        store.setPendingBatch(waPhone, pending);
-        await sendButtons(
+        const sentKey = await sendButtons(
           waJid,
           buildSpeedMenuOptions(pending, 'Semua lagu telah diatur.'),
+          originMsg ? { quotedOverride: originMsg } : undefined,
         );
+        pending.botMessageKeys = sentKey ? [sentKey] : [];
+        if (sentKey) pushUploadMessageKey(waPhone, sentKey);
+        store.setPendingBatch(waPhone, pending);
         return 'success';
       }
 
@@ -1267,11 +1784,14 @@ export async function handleIncomingWhatsappCommand(params: {
         t.speed = globalSpeed;
       }
       pending.mode = 'awaiting_confirm';
-      store.setPendingBatch(waPhone, pending);
-      await sendButtons(
+      const sentKey = await sendButtons(
         waJid,
         buildSpeedMenuOptions(pending, `Semua lagu diset ke ${globalSpeed}.`),
+        originMsg ? { quotedOverride: originMsg } : undefined,
       );
+      pending.botMessageKeys = sentKey ? [sentKey] : [];
+      if (sentKey) pushUploadMessageKey(waPhone, sentKey);
+      store.setPendingBatch(waPhone, pending);
       return 'success';
     }
   }
@@ -1280,7 +1800,31 @@ export async function handleIncomingWhatsappCommand(params: {
   const cmd = cmdRaw.toLowerCase();
 
   if (cmd === '.start' || cmd === '.menu' || cmd === '.help') {
-    await sendButtons(waJid, buildMainMenuOptions(waPhone));
+    await sendButtons(waJid, buildMainMenuOptions(waPhone, platform));
+    return 'success';
+  }
+
+  if (cmd === '.id' || cmd === '.myid' || cmd === '.cekid') {
+    const quota = store.getQuotaStatus(waPhone);
+    await sendButtons(waJid, {
+      title: `CEK ID AKUN & CHAT (${platformLabel.toUpperCase()})`,
+      body: [
+        `┌─❖ IDENTITAS ${platformLabel.toUpperCase()}`,
+        `│ Platform  : ${platformLabel}`,
+        `│ User ID   : ${waPhone}`,
+        `│ Chat ID   : ${waJid}`,
+        `│ Tipe Chat : ${isGroup ? 'Grup' : 'Private Chat (DM)'}`,
+        `│ Akses     : ${quota.isOwner ? 'OWNER BOT' : quota.isVip ? 'VIP UNLIMITED' : 'FREE PLAN'}`,
+        ...(platform === 'telegram' && !quota.isOwner
+          ? ['│ Tip Owner : Masukkan User ID di pengaturan Telegram Owner IDs dashboard.']
+          : []),
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [
+        { id: '.limit', text: 'Cek Kuota' },
+        { id: '.menu', text: 'Menu Utama' },
+      ],
+    });
     return 'success';
   }
 
@@ -1298,7 +1842,7 @@ export async function handleIncomingWhatsappCommand(params: {
       title: 'STATUS KUOTA & AKSES',
       body: [
         '┌─❖ STATUS KUOTA & AKSES',
-        `│ Nomor  : +${waPhone}`,
+        `│ ${platform === 'telegram' ? 'User ID' : 'Nomor  '}: ${formatUserId(waPhone)}`,
         `│ Paket  : ${quota.isOwner ? 'OWNER' : quota.isVip ? 'VIP UNLIMITED' : 'FREE PLAN'}`,
         `│ VIP    : ${quota.isVip ? expText : 'Belum VIP'}`,
         `│ Kuota  : ${quota.unlimited ? 'Unlimited' : `${quota.used}/${quota.limit} lagu (sisa ${quota.remaining})`}`,
@@ -1324,20 +1868,57 @@ export async function handleIncomingWhatsappCommand(params: {
     }
 
     if (cmd === '.addvip') {
-      const mentionedTarget = mentionedJids[0] ? jidBareNumber(mentionedJids[0]) : '';
-      const quotedTarget = quotedParticipant ? jidBareNumber(quotedParticipant) : '';
-      let targetPhone = '';
+      const rawAfterAddVip = rawText.replace(/^\.addvip\b/i, '').trim();
+      const tokens = rawAfterAddVip ? rawAfterAddVip.split(/[\s,;]+/).filter(Boolean) : [];
+      const phoneTokens: string[] = [];
       let daysToken = '';
 
-      if (restParts.length === 0 && !mentionedTarget && !quotedTarget) {
+      for (const jid of mentionedJids) {
+        const bare = jidBareNumber(jid);
+        if (bare && bare.length >= 7) {
+          phoneTokens.push(bare);
+        }
+      }
+
+      for (const tok of tokens) {
+        const stripped = tok.replace(/^@/, '').trim();
+        if (!stripped) continue;
+        const low = stripped.toLowerCase();
+        if (/^(perm|permanen|permanent)$/i.test(low)) {
+          daysToken = '0';
+          continue;
+        }
+        const daySuffixMatch = low.match(/^(\d{1,4})(d|h|hari|day|days)$/i);
+        if (daySuffixMatch) {
+          daysToken = daySuffixMatch[1];
+          continue;
+        }
+        const digits = stripped.replace(/\D/g, '');
+        if (digits.length >= 7 && digits.length <= 20) {
+          phoneTokens.push(digits);
+        } else if (/^\d{1,4}$/.test(stripped)) {
+          daysToken = stripped;
+        } else if (!tok.startsWith('@')) {
+          phoneTokens.push(tok);
+        }
+      }
+
+      const quotedTarget = quotedParticipant ? jidBareNumber(quotedParticipant) : '';
+      if (phoneTokens.length === 0 && quotedTarget && quotedTarget.length >= 7) {
+        phoneTokens.push(quotedTarget);
+      }
+
+      if (phoneTokens.length === 0) {
         await sendButtons(waJid, {
-          title: 'TAMBAH USER VIP',
+          title: 'TAMBAH USER VIP (BATCH S/D 100)',
           body: [
             '┌─❖ TAMBAH USER VIP',
             '│ ▸ .addvip <nomor> [hari]',
-            '│    ↳ Contoh: .addvip 6281234567890 30',
-            '│    ↳ Gunakan 0 untuk VIP permanen',
-            '│    ↳ Bisa juga @mention atau reply pesan user',
+            '│ ▸ Batch (maks 100 orang):',
+            '│   .addvip 6281111,6282222,6283333 30',
+            '│   atau pisahkan dengan spasi / baris baru',
+            '│ ▸ Gunakan 0 / perm untuk VIP permanen',
+            '│ ▸ Bisa juga @mention banyak user atau reply pesan user',
             '└─────────────────────',
           ].join('\n'),
           buttons: [
@@ -1348,46 +1929,78 @@ export async function handleIncomingWhatsappCommand(params: {
         return 'success';
       }
 
-      if (mentionedTarget && restParts[0]?.startsWith('@')) {
-        targetPhone = normalizeWaPhone(mentionedTarget);
-        daysToken = restParts[1] || '';
-      } else if (restParts.length === 0 && quotedTarget) {
-        targetPhone = normalizeWaPhone(quotedTarget);
-      } else if (restParts.length === 1 && quotedTarget && /^\d{1,4}$/.test(restParts[0])) {
-        targetPhone = normalizeWaPhone(quotedTarget);
-        daysToken = restParts[0];
-      } else {
-        targetPhone = normalizeWaPhone(restParts[0] || mentionedTarget || quotedTarget);
-        daysToken = restParts[1] || '';
-      }
-
-      if (!targetPhone || targetPhone.length < 7) {
-        await sendText(waJid, 'Nomor WhatsApp target tidak valid. Gunakan kode negara, misal: .addvip 6281234567890 30');
-        return 'failed';
-      }
       const daysRaw = daysToken.toLowerCase();
       const days =
         !daysRaw || daysRaw === 'perm' || daysRaw === 'permanen' || daysRaw === '0'
           ? 0
           : Math.max(1, Number.parseInt(daysRaw, 10) || 30);
-      const rec = store.addVip(targetPhone, days, waPhone);
-      store.addLog('INFO', 'OWNER_VIP', `Added VIP +${rec.waPhone} (${days === 0 ? 'permanent' : `${days}d`})`);
-      await sendButtons(waJid, {
-        title: 'VIP DITAMBAHKAN',
-        body: [
-          '┌─❖ VIP BERHASIL DITAMBAHKAN',
-          `│ Nomor   : +${rec.waPhone}`,
-          `│ Durasi  : ${rec.expiresAt ? `${days} hari` : 'Permanen'}`,
-          `│ Expired : ${rec.expiresAt ? new Date(rec.expiresAt).toLocaleString('id-ID') : 'Tidak ada'}`,
-          '│ Kuota   : Unlimited',
-          '└─────────────────────',
-        ].join('\n'),
-        buttons: [
-          { id: '.listvip', text: 'Daftar VIP' },
-          { id: '.menu', text: 'Menu Utama' },
-        ],
-      });
-      return 'success';
+
+      try {
+        const result = store.addVipBatch(phoneTokens, days, waPhone, 100);
+        if (result.added.length === 1) {
+          const rec = result.added[0];
+          store.addLog('INFO', 'OWNER_VIP', `Added VIP +${rec.waPhone} (${days === 0 ? 'permanent' : `${days}d`})`);
+          await sendButtons(waJid, {
+            title: 'VIP DITAMBAHKAN',
+            body: [
+              '┌─❖ VIP BERHASIL DITAMBAHKAN',
+              `│ Nomor   : +${rec.waPhone}`,
+              `│ Durasi  : ${rec.expiresAt ? `${days} hari` : 'Permanen'}`,
+              `│ Expired : ${rec.expiresAt ? new Date(rec.expiresAt).toLocaleString('id-ID') : 'Tidak ada'}`,
+              '│ Kuota   : Unlimited · Batch 100 Lagu',
+              '└─────────────────────',
+            ].join('\n'),
+            buttons: [
+              { id: '.listvip', text: 'Daftar VIP' },
+              { id: '.menu', text: 'Menu Utama' },
+            ],
+          });
+          return 'success';
+        }
+
+        store.addLog(
+          'INFO',
+          'OWNER_VIP_BATCH',
+          `Batch added ${result.added.length} VIPs (${days === 0 ? 'permanent' : `${days}d`}) by owner +${waPhone}`,
+        );
+        const previewList = result.added.slice(0, 20).map((r, i) => `│ ${i + 1}. +${r.waPhone}`);
+        if (result.added.length > 20) {
+          previewList.push(`│ ... dan ${result.added.length - 20} nomor lainnya`);
+        }
+        const extraWarnings: string[] = [];
+        if (result.skippedOverflow > 0) {
+          extraWarnings.push(`│ ⚠️ ${result.skippedOverflow} nomor dilewati (batas batch maks 100)`);
+        }
+        if (result.invalid.length > 0) {
+          extraWarnings.push(`│ ⚠️ ${result.invalid.length} format tidak valid dilewati`);
+        }
+
+        await sendButtons(waJid, {
+          title: `VIP BATCH DITAMBAHKAN (${result.added.length})`,
+          body: [
+            '┌─❖ VIP BATCH BERHASIL DITAMBAHKAN',
+            `│ Total   : ${result.added.length} user (maks 100/batch)`,
+            `│ Durasi  : ${days === 0 ? 'Permanen' : `${days} hari`}`,
+            '│ Kuota   : Unlimited · Batch Upload 100 Lagu',
+            ...previewList,
+            ...extraWarnings,
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.listvip', text: 'Daftar VIP' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          err instanceof Error
+            ? err.message
+            : 'Nomor WhatsApp target tidak valid. Gunakan kode negara, misal: .addvip 6281234567890 30',
+        );
+        return 'failed';
+      }
     }
 
     if (cmd === '.delvip') {
@@ -1602,7 +2215,8 @@ export async function handleIncomingWhatsappCommand(params: {
           ...users.slice(0, 25).map((u, i) => {
             const q = store.getQuotaStatus(u.waPhone);
             const tag = q.isOwner ? 'OWNER' : q.isVip ? 'VIP' : `${q.used}/${q.limit}`;
-            return `│ ${i + 1}. +${u.waPhone} (@${u.robloxUsername}) [${tag}]`;
+            const idBadge = u.platform === 'telegram' ? `TG:${u.waPhone}` : `+${u.waPhone}`;
+            return `│ ${i + 1}. ${idBadge} (@${u.robloxUsername}) [${tag}]`;
           }),
           '└─────────────────────',
         ].join('\n'),
@@ -1682,24 +2296,64 @@ export async function handleIncomingWhatsappCommand(params: {
         title: 'BAXDEV OWNER STATS',
         body: [
           '┌─❖ STATISTIK SERVER',
-          `│ Status WA   : ${snap.session.status}`,
-          `│ Mode Bot    : ${(settings.botMode || 'public').toUpperCase()}`,
-          `│ Limit Free  : ${settings.freeDailyLimit ?? 10} musik/hari`,
-          `│ Total User  : ${snap.stats.totalUsers}`,
-          `│ User VIP    : ${vips}`,
-          `│ Diblokir    : ${banned}`,
-          `│ Antrean     : ${snap.stats.activeQueueCount} aktif`,
-          `│ Upload OK   : ${snap.stats.successUploads} / ${snap.stats.totalUploads}`,
-          `│ Library     : ${snap.stats.libraryCount} musik`,
+          `│ Status WA      : ${snap.session.status}`,
+          `│ Status TG      : ${snap.telegram.status}${snap.telegram.botUsername ? ` (@${snap.telegram.botUsername})` : ''}`,
+          `│ Mode 24/7      : Aktif (Auto-Reconnect 30 menit)`,
+          `│ Next Reconnect : ${formatReconnectEta(platform === 'telegram' ? snap.telegram.nextReconnectAt : snap.session.nextReconnectAt)}`,
+          `│ Mode Bot       : ${(settings.botMode || 'public').toUpperCase()}`,
+          `│ Limit Free     : ${settings.freeDailyLimit ?? 10} musik/hari`,
+          `│ Total User     : ${snap.stats.totalUsers}`,
+          `│ Grup Telegram  : ${snap.telegram.knownGroupsCount} grup · ${snap.telegram.knownUsersCount} user`,
+          `│ User VIP       : ${vips}`,
+          `│ Diblokir       : ${banned}`,
+          `│ Antrean        : ${snap.stats.activeQueueCount} aktif`,
+          `│ Upload OK      : ${snap.stats.successUploads} / ${snap.stats.totalUploads}`,
+          `│ Library        : ${snap.stats.libraryCount} musik`,
           '└─────────────────────',
         ].join('\n'),
         buttons: [
-          { id: '.stats', text: 'Refresh Stats' },
+          { id: '.reconnect', text: 'Reconnect Now' },
           { id: '.mode', text: 'Ubah Mode' },
           { id: '.menu', text: 'Menu Utama' },
         ],
       });
       return 'success';
+    }
+
+    if (cmd === '.reconnect') {
+      if (!triggerReconnect) {
+        await sendText(waJid, 'Fitur reconnect internal belum tersedia di sesi ini.');
+        return 'failed';
+      }
+      await sendText(waJid, `🔄 Memulai ulang koneksi ${platformLabel} bot (refresh sesi 24/7)...`);
+      try {
+        const nextSession = await triggerReconnect('owner_cmd');
+        const accountLine =
+          'botUsername' in nextSession
+            ? `│ Bot Telegram   : ${nextSession.botUsername ? `@${nextSession.botUsername}` : nextSession.botId || '-'}`
+            : `│ Nomor Bot      : +${nextSession.phoneNumber || waPhone}`;
+        await sendButtons(waJid, {
+          title: `RECONNECT ${platformLabel.toUpperCase()} DIPROSES`,
+          body: [
+            '┌─❖ STATUS RECONNECT BOT',
+            `│ Status         : ${nextSession.status}`,
+            '│ Auto-Reconnect : Aktif setiap 30 menit',
+            accountLine,
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.server', text: 'Info Server' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          `Gagal melakukan reconnect ${platformLabel}: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+        );
+        return 'failed';
+      }
     }
 
     if (cmd === '.logs') {
@@ -1788,19 +2442,33 @@ export async function handleIncomingWhatsappCommand(params: {
         });
         return 'success';
       }
-      const recipients = Array.from(
-        new Set([
-          ...store.listUsers().map((u) => u.waPhone),
-          ...store.listVips().map((v) => v.waPhone),
-        ]),
-      ).filter((p) => p && p !== OWNER_PHONE);
+      const recipients =
+        platform === 'telegram'
+          ? Array.from(
+              new Set([
+                ...store.listTelegramUsers().map((u) => u.userId),
+                ...store
+                  .listUsers()
+                  .filter((u) => u.platform === 'telegram')
+                  .map((u) => u.waPhone),
+              ]),
+            ).filter((id) => id && id !== waPhone)
+          : Array.from(
+              new Set([
+                ...store
+                  .listUsers()
+                  .filter((u) => u.platform !== 'telegram')
+                  .map((u) => u.waPhone),
+                ...store.listVips().map((v) => v.waPhone),
+              ]),
+            ).filter((p) => p && p !== OWNER_PHONE && !store.getTelegramOwnerIds().includes(p));
 
       if (recipients.length === 0) {
         await sendText(waJid, 'Belum ada user tujuan untuk broadcast.');
         return 'failed';
       }
 
-      await sendText(waJid, `Mengirim broadcast ke ${recipients.length} user...`);
+      await sendText(waJid, `Mengirim broadcast (${platformLabel}) ke ${recipients.length} user...`);
       let sentOk = 0;
       const formattedBroadcast = [
         '┌─❖ PENGUMUMAN BAXDEV BOT',
@@ -1808,16 +2476,18 @@ export async function handleIncomingWhatsappCommand(params: {
         '└─────────────────────',
       ].join('\n');
 
-      for (const phone of recipients) {
+      for (const recipientId of recipients) {
         try {
-          await sendText(`${phone}@s.whatsapp.net`, formattedBroadcast);
+          const targetChatId =
+            platform === 'telegram' ? recipientId : `${recipientId}@s.whatsapp.net`;
+          await sendText(targetChatId, formattedBroadcast);
           sentOk += 1;
           await new Promise((r) => setTimeout(r, 250));
         } catch {
           // skip failed recipient
         }
       }
-      store.addLog('INFO', 'OWNER_BROADCAST', `Broadcast delivered to ${sentOk}/${recipients.length} users`);
+      store.addLog('INFO', 'OWNER_BROADCAST', `Broadcast (${platformLabel}) delivered to ${sentOk}/${recipients.length} users`);
       await sendButtons(waJid, {
         title: 'BROADCAST SELESAI',
         body: `Terkirim ke ${sentOk}/${recipients.length} user.`,
@@ -1866,7 +2536,7 @@ export async function handleIncomingWhatsappCommand(params: {
       }
 
       if (groups.length === 0) {
-        await sendText(waJid, 'Bot belum bergabung di grup WhatsApp mana pun.');
+        await sendText(waJid, `Bot belum bergabung di grup ${platformLabel} mana pun.`);
         return 'failed';
       }
 
@@ -1973,34 +2643,72 @@ export async function handleIncomingWhatsappCommand(params: {
   }
 
   if (cmd === '.roblox') {
-    if (restParts.length < 2) {
-      await sendButtons(waJid, {
-        title: 'TAUTKAN AKUN ROBLOX',
-        body: [
-          '┌─❖ TAUTKAN AKUN ROBLOX',
-          '│ ▸ .roblox <username/id> <API_KEY>',
-          '│    ↳ Contoh: .roblox BamaWardhana rbx_...',
-          '└─────────────────────',
-        ].join('\n'),
-        buttons: [
-          { id: '.robloxinfo', text: 'Cek Profil' },
-          { id: '.menu', text: 'Menu Utama' },
-        ],
-      });
+    const hasCredentialsArg = restParts.length >= 2;
+    let deletedInGroup = false;
+    if (isGroup && deleteMessage) {
+      deletedInGroup = await deleteMessage();
+    }
+    const groupDeleteNotice = isGroup
+      ? deletedInGroup
+        ? '🔒 Pesan .roblox Anda di grup telah dihapus otomatis demi keamanan API Key.'
+        : '⚠️ Gagal menghapus pesan Anda otomatis (jadikan bot Admin Grup!). Segera hapus pesan .roblox Anda secara manual agar API Key aman.'
+      : '';
+    const replyOpts: BotSendOptions | undefined =
+      isGroup && (deletedInGroup || hasCredentialsArg) ? { skipQuote: true } : undefined;
+
+    if (!hasCredentialsArg) {
+      await sendButtons(
+        waJid,
+        {
+          title: 'TAUTKAN AKUN ROBLOX',
+          body: [
+            '┌─❖ TAUTKAN AKUN ROBLOX',
+            '│ ▸ .roblox <username/id> <API_KEY>',
+            '│    ↳ Contoh: .roblox BamaWardhana rbx_...',
+            ...(isGroup
+              ? ['│ ▸ 🔒 Pesan .roblox di grup akan dihapus otomatis oleh bot.']
+              : []),
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.robloxinfo', text: 'Cek Profil' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        },
+        replyOpts,
+      );
       return 'success';
     }
 
     const usernameOrId = restParts[0];
     const apiKey = restParts.slice(1).join(' ').trim();
 
-    await sendText(waJid, 'Memverifikasi akun Roblox dan izin API Key...');
+    const verifyingKey = await sendText(
+      waJid,
+      [
+        'Memverifikasi akun Roblox dan izin API Key...',
+        ...(groupDeleteNotice ? [groupDeleteNotice] : []),
+      ].join('\n'),
+      undefined,
+      replyOpts,
+    );
     try {
       const profile = await resolveRobloxUser(usernameOrId);
       const validation = await validateRobloxApiKey(apiKey);
+      if (verifyingKey && deleteMessage) {
+        void deleteMessage(verifyingKey).catch(() => {});
+      }
       if (!validation.valid) {
         await sendText(
           waJid,
-          `Validasi Roblox API Key gagal.\nDetail: ${validation.detail}\nPastikan API Key aktif dan memiliki izin Assets Read & Write.`,
+          [
+            'Validasi Roblox API Key gagal.',
+            `Detail: ${validation.detail}`,
+            'Pastikan API Key aktif dan memiliki izin Assets Read & Write.',
+            ...(groupDeleteNotice ? ['', groupDeleteNotice] : []),
+          ].join('\n'),
+          undefined,
+          replyOpts,
         );
         return 'failed';
       }
@@ -2008,9 +2716,10 @@ export async function handleIncomingWhatsappCommand(params: {
       const now = new Date().toISOString();
       const masked = maskApiKey(apiKey);
       store.upsertUser({
-        id: `wa_${waPhone}`,
+        id: `${platform === 'telegram' ? 'tg' : 'wa'}_${waPhone}`,
         ownerId: store.getSettings().ownerId,
         waPhone,
+        platform,
         robloxUserId: profile.id,
         robloxUsername: profile.name,
         robloxDisplayName: profile.displayName,
@@ -2025,30 +2734,43 @@ export async function handleIncomingWhatsappCommand(params: {
       });
 
       const avatarBuf = await fetchSafeImageBuffer(profile.avatarUrl);
-      store.addLog('INFO', 'WHATSAPP_ROBLOX', `Linked WA ${waPhone} to Roblox ${profile.name} (${profile.id})`);
-      await sendButtons(waJid, {
-        title: 'AKUN ROBLOX TERTAUT',
-        subtitle: `${profile.displayName} (@${profile.name})`,
-        imageBuffer: avatarBuf,
-        body: [
-          '┌─❖ AKUN ROBLOX TERTAUT',
-          `│ Username     : @${profile.name}`,
-          `│ Display Name : ${profile.displayName}`,
-          `│ User ID      : ${profile.id}`,
-          `│ API Key      : ${masked} (terenkripsi)`,
-          `│ Validasi     : ${validation.detail}`,
-          '└─────────────────────',
-        ].join('\n'),
-        buttons: [
-          { id: '.upload', text: 'Upload Musik' },
-          { id: '.menu', text: 'Menu Utama' },
-        ],
-      });
+      store.addLog('INFO', `${platform === 'telegram' ? 'TELEGRAM' : 'WHATSAPP'}_ROBLOX`, `Linked ${platformLabel} ${waPhone} to Roblox ${profile.name} (${profile.id})`);
+      await sendButtons(
+        waJid,
+        {
+          title: 'AKUN ROBLOX TERTAUT',
+          subtitle: `${profile.displayName} (@${profile.name})`,
+          imageBuffer: avatarBuf,
+          body: [
+            '┌─❖ AKUN ROBLOX TERTAUT',
+            `│ Username     : @${profile.name}`,
+            `│ Display Name : ${profile.displayName}`,
+            `│ User ID      : ${profile.id}`,
+            `│ API Key      : ${masked} (terenkripsi)`,
+            `│ Validasi     : ${validation.detail}`,
+            ...(groupDeleteNotice ? [`│ Keamanan     : ${groupDeleteNotice}`] : []),
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.upload', text: 'Upload Musik' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        },
+        replyOpts,
+      );
       return 'success';
     } catch (err) {
+      if (verifyingKey && deleteMessage) {
+        void deleteMessage(verifyingKey).catch(() => {});
+      }
       await sendText(
         waJid,
-        `Gagal menghubungkan akun Roblox: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+        [
+          `Gagal menghubungkan akun Roblox: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+          ...(groupDeleteNotice ? ['', groupDeleteNotice] : []),
+        ].join('\n'),
+        undefined,
+        replyOpts,
       );
       return 'failed';
     }
@@ -2117,18 +2839,6 @@ export async function handleIncomingWhatsappCommand(params: {
       return 'failed';
     }
 
-    if (store.getActiveBatchForUser(waPhone).length > 0) {
-      await sendButtons(waJid, {
-        title: 'ANTREAN MASIH BERJALAN',
-        body: 'Anda masih memiliki batch upload yang sedang berjalan.',
-        buttons: [
-          { id: '.queue', text: 'Cek Antrean' },
-          { id: '.cancel', text: 'Batalkan' },
-        ],
-      });
-      return 'failed';
-    }
-
     const quota = store.getQuotaStatus(waPhone);
     if (!quota.unlimited && quota.remaining <= 0) {
       await sendButtons(waJid, {
@@ -2149,17 +2859,24 @@ export async function handleIncomingWhatsappCommand(params: {
     }
 
     const rawUploadArg = rawText.replace(/^\.upload\b/i, '').trim() || quotedText?.trim() || '';
-    const urls = extractUrls(rawUploadArg);
-    const maxLinks = store.getSettings().maxLinksPerBatch || 20;
+    const isPrivilegedBatch = isOwner || quota.isVip;
+    const maxLinks = isPrivilegedBatch
+      ? 100
+      : Math.min(100, Math.max(1, store.getSettings().maxLinksPerBatch || 20));
     if (!rawUploadArg) {
       await sendButtons(waJid, {
         title: 'UPLOAD MUSIK KE ROBLOX',
         body: [
-          '┌─❖ CARA UPLOAD MUSIK',
-          '│ ▸ .upload <link1> <link2> ... (maks 20 link)',
-          '│    ↳ Contoh: .upload https://youtu.be/... https://www.tiktok.com/...',
-          '│ ▸ .upload <judul lagu> (cari video YouTube durasi < 7 menit)',
-          '│    ↳ Contoh: .upload Alan Walker Faded',
+          '┌─❖ CARA UPLOAD MUSIK (LINK & MULTI JUDUL)',
+          `│ ▸ .upload <link1> <link2> ... (maks ${maxLinks} lagu · VIP/Owner 100)`,
+          '│ ▸ .upload <judul1> | <judul2> | <judul3> (bisa baris baru, "|", ";", ",")',
+          '│    ↳ Contoh Multi Judul:',
+          '│       .upload Alan Walker Faded | Marshmello Alone | Tulus Monokrom',
+          '│    ↳ Atau per baris (Enter):',
+          '│       .upload',
+          '│       Alan Walker Faded',
+          '│       DJ Slow Bass',
+          '│ ▸ Bisa juga campur link & judul sekaligus dalam 1 perintah.',
           '└─────────────────────',
         ].join('\n'),
         buttons: [
@@ -2170,130 +2887,131 @@ export async function handleIncomingWhatsappCommand(params: {
       return 'success';
     }
 
+    const parsedInputs = parseUploadInputs(rawUploadArg, maxLinks);
+    if (parsedInputs.length === 0) {
+      await sendText(waJid, 'Masukkan minimal 1 link YouTube/TikTok atau 1 judul lagu.');
+      return 'failed';
+    }
+
+    if (!quota.unlimited && parsedInputs.length > quota.remaining) {
+      await sendButtons(waJid, {
+        title: 'KUOTA TIDAK MENCUKUPI',
+        body: [
+          '┌─❖ KUOTA TIDAK MENCUKUPI',
+          `│ Jumlah diminta : ${parsedInputs.length} lagu`,
+          `│ Sisa kuota     : ${quota.remaining}/${quota.limit} lagu hari ini`,
+          '│ Kurangi jumlah lagu/link atau hubungi Owner untuk VIP Unlimited.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.limit', text: 'Cek Kuota' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const prevPending = store.getPendingBatch(waPhone);
+    if (prevPending) {
+      store.clearPendingBatch(waPhone);
+      await cleanupUploadIntermediateMessages(waPhone, deleteMessage, prevPending.botMessageKeys);
+    }
+
     const validTracks: PendingTrackDraft[] = [];
     const rejected: string[] = [];
     const foundNotes: string[] = [];
+    const intermediateKeys: WaMessageKeyLike[] = [];
 
-    if (urls.length > 0) {
-      for (const u of urls.slice(0, maxLinks)) {
-        const check = validatePlatformMediaUrl(u);
+    const urlEntriesCount = parsedInputs.filter((i) => i.kind === 'url').length;
+    const titleEntriesCount = parsedInputs.filter((i) => i.kind === 'title').length;
+    const progressLabel =
+      urlEntriesCount > 0 && titleEntriesCount > 0
+        ? `Mengambil ${urlEntriesCount} link & mencari ${titleEntriesCount} judul lagu di YouTube...`
+        : titleEntriesCount > 0
+          ? `Mencari ${titleEntriesCount} lagu di YouTube (durasi di bawah 7 menit)...`
+          : `Mengambil judul untuk ${urlEntriesCount} link...`;
+
+    const progressMsgKey = await sendText(waJid, progressLabel);
+    if (progressMsgKey) intermediateKeys.push(progressMsgKey);
+
+    const orderedResults: Array<{ draft?: PendingTrackDraft; note?: string; error?: string }> =
+      new Array(parsedInputs.length);
+
+    await runWithConcurrency(parsedInputs, 16, async (entry, idx) => {
+      if (entry.kind === 'url' && entry.rawUrl) {
+        const check = validatePlatformMediaUrl(entry.rawUrl);
         if (!check.valid) {
-          rejected.push(`${u} (${check.reason})`);
-          continue;
+          orderedResults[idx] = { error: `${entry.rawUrl} (${check.reason})` };
+          return;
         }
-        validTracks.push({
-          index: validTracks.length + 1,
+        const draftTrack: PendingTrackDraft = {
+          index: idx + 1,
           sourceUrl: check.url,
           platform: check.platform,
-          title: `${check.platform === 'youtube' ? 'YouTube' : 'TikTok'} Track ${validTracks.length + 1}`,
+          title: `${check.platform === 'youtube' ? 'YouTube' : 'TikTok'} Track ${idx + 1}`,
           speed: store.getSettings().defaultSpeed,
-        });
-      }
-
-      if (validTracks.length === 0) {
-        await sendText(waJid, `Tidak ada URL valid:\n${rejected.join('\n')}`);
-        return 'failed';
-      }
-
-      if (!quota.unlimited && validTracks.length > quota.remaining) {
-        await sendButtons(waJid, {
-          title: 'KUOTA TIDAK MENCUKUPI',
-          body: [
-            '┌─❖ KUOTA TIDAK MENCUKUPI',
-            `│ Link dikirim : ${validTracks.length} lagu`,
-            `│ Sisa kuota   : ${quota.remaining}/${quota.limit} lagu hari ini`,
-            '│ Kurangi jumlah link atau hubungi Owner untuk VIP Unlimited.',
-            '└─────────────────────',
-          ].join('\n'),
-          buttons: [
-            { id: '.limit', text: 'Cek Kuota' },
-            { id: '.menu', text: 'Menu Utama' },
-          ],
-        });
-        return 'failed';
-      }
-
-      await sendText(waJid, `Mengambil judul untuk ${validTracks.length} link...`);
-
-      await Promise.all(
-        validTracks.map(async (track) => {
-          try {
-            if (track.platform === 'youtube') {
-              const info = await resolveYoutubeAudio(track.sourceUrl);
-              track.title = info.title;
-              track.resolvedAudioUrl = info.audioUrl;
-            } else {
-              const info = await resolveTikTokAudio(track.sourceUrl);
-              track.title = info.title;
-              track.resolvedAudioUrl = info.audioUrl;
-            }
-          } catch (err) {
-            track.metadataError = err instanceof Error ? err.message : 'metadata unavailable';
+        };
+        try {
+          if (check.platform === 'youtube') {
+            const meta = await searchYoutubeMetadata(check.url, { fastDirectOnly: true });
+            draftTrack.title = meta.title;
+            draftTrack.sourceUrl = meta.youtubeUrl;
+          } else {
+            const info = await resolveTikTokAudio(check.url);
+            draftTrack.title = info.title;
+            draftTrack.resolvedAudioUrl = info.audioUrl;
           }
-        }),
-      );
-    } else {
-      const titleQueries = rawUploadArg
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .slice(0, maxLinks);
-
-      if (!quota.unlimited && titleQueries.length > quota.remaining) {
-        await sendButtons(waJid, {
-          title: 'KUOTA TIDAK MENCUKUPI',
-          body: [
-            '┌─❖ KUOTA TIDAK MENCUKUPI',
-            `│ Judul dicari : ${titleQueries.length} lagu`,
-            `│ Sisa kuota   : ${quota.remaining}/${quota.limit} lagu hari ini`,
-            '│ Kurangi jumlah lagu atau hubungi Owner untuk VIP Unlimited.',
-            '└─────────────────────',
-          ].join('\n'),
-          buttons: [
-            { id: '.limit', text: 'Cek Kuota' },
-            { id: '.menu', text: 'Menu Utama' },
-          ],
-        });
-        return 'failed';
+        } catch (err) {
+          draftTrack.metadataError = err instanceof Error ? err.message : 'metadata unavailable';
+        }
+        orderedResults[idx] = { draft: draftTrack };
+        return;
       }
 
+      const titleQuery = entry.titleQuery || '';
+      try {
+        const candidates = await searchYoutubeCandidatesUnderMaxDuration(titleQuery, 420, 5);
+        const chosen = candidates[0];
+        const fallbackSourceUrls = candidates.slice(1).map((c) => c.youtubeUrl);
+
+        const draftTrack: PendingTrackDraft = {
+          index: idx + 1,
+          sourceUrl: chosen.youtubeUrl,
+          ...(fallbackSourceUrls.length > 0 ? { fallbackSourceUrls } : {}),
+          platform: 'youtube',
+          title: chosen.title,
+          speed: store.getSettings().defaultSpeed,
+        };
+        orderedResults[idx] = {
+          draft: draftTrack,
+          note: `• ${chosen.title} (${chosen.durationText})`,
+        };
+      } catch (err) {
+        orderedResults[idx] = {
+          error: `${titleQuery} (${err instanceof Error ? err.message : 'tidak ditemukan < 7 menit'})`,
+        };
+      }
+    });
+
+    for (const res of orderedResults) {
+      if (res?.draft) {
+        res.draft.index = validTracks.length + 1;
+        validTracks.push(res.draft);
+        if (res.note) foundNotes.push(res.note);
+      } else if (res?.error) {
+        rejected.push(res.error);
+      }
+    }
+
+    // Delete "Mengambil judul..." / "Mencari lagu..." prompt before showing Speed Selector or error
+    await cleanupUploadIntermediateMessages(waPhone, deleteMessage, intermediateKeys);
+
+    if (validTracks.length === 0) {
       await sendText(
         waJid,
-        `Mencari ${titleQueries.length} lagu di YouTube (durasi di bawah 7 menit)...`,
+        `Gagal memproses lagu yang diminta:\n${rejected.join('\n')}`,
       );
-
-      for (const titleQuery of titleQueries) {
-        try {
-          const found = await searchYoutubeUnderMaxDuration(titleQuery, 420);
-          const draftTrack: PendingTrackDraft = {
-            index: validTracks.length + 1,
-            sourceUrl: found.youtubeUrl,
-            platform: 'youtube',
-            title: found.title,
-            speed: store.getSettings().defaultSpeed,
-          };
-          try {
-            const audioInfo = await resolveYoutubeAudio(found.youtubeUrl);
-            draftTrack.resolvedAudioUrl = audioInfo.audioUrl;
-          } catch (err) {
-            draftTrack.metadataError = err instanceof Error ? err.message : 'metadata unavailable';
-          }
-          validTracks.push(draftTrack);
-          foundNotes.push(`• ${found.title} (${found.durationText})`);
-        } catch (err) {
-          rejected.push(
-            `${titleQuery} (${err instanceof Error ? err.message : 'tidak ditemukan < 7 menit'})`,
-          );
-        }
-      }
-
-      if (validTracks.length === 0) {
-        await sendText(
-          waJid,
-          `Gagal mencari lagu YouTube durasi di bawah 7 menit:\n${rejected.join('\n')}`,
-        );
-        return 'failed';
-      }
+      return 'failed';
     }
 
     const draft: PendingBatchSession = {
@@ -2304,19 +3022,32 @@ export async function handleIncomingWhatsappCommand(params: {
       tracks: validTracks,
       mode: 'select_mode',
       currentTrackIdx: 0,
+      originMessage: rawMessage,
+      botMessageKeys: [],
       createdAt: new Date().toISOString(),
     };
 
-    store.setPendingBatch(waPhone, draft);
     const noticeParts: string[] = [];
     if (foundNotes.length > 0) {
-      noticeParts.push(`Ditemukan (< 7 menit):\n${foundNotes.join('\n')}`);
+      const shownNotes = foundNotes.slice(0, 15);
+      if (foundNotes.length > 15) {
+        shownNotes.push(`• ... dan ${foundNotes.length - 15} lagu lainnya`);
+      }
+      noticeParts.push(`Ditemukan (< 7 menit):\n${shownNotes.join('\n')}`);
     }
     if (rejected.length > 0) {
-      noticeParts.push(`Dilewati:\n${rejected.join('\n')}`);
+      noticeParts.push(`Dilewati:\n${rejected.slice(0, 15).join('\n')}`);
     }
     const notice = noticeParts.length > 0 ? noticeParts.join('\n\n') : undefined;
-    await sendButtons(waJid, buildSpeedMenuOptions(draft, notice));
+    const selectorKey = await sendButtons(waJid, buildSpeedMenuOptions(draft, notice));
+    if (selectorKey) {
+      draft.botMessageKeys = [selectorKey];
+      pushUploadMessageKey(waPhone, selectorKey);
+    }
+    if (rawMessage) {
+      activeUploadOriginMessages.set(waPhone, rawMessage);
+    }
+    store.setPendingBatch(waPhone, draft);
     return 'success';
   }
 
@@ -2333,11 +3064,13 @@ export async function handleIncomingWhatsappCommand(params: {
       });
       return 'success';
     }
+    const visibleActive = active.slice(0, 30);
     await sendButtons(waJid, {
       title: `ANTREAN UPLOAD AKTIF (${active.length})`,
       body: [
         `┌─❖ ANTREAN AKTIF (${active.length})`,
-        ...active.map((q, i) => `│ ${i + 1}. ${q.title} (${q.speed}) · ${q.status}`),
+        ...visibleActive.map((q, i) => `│ ${i + 1}. ${q.title.slice(0, 50)} (${q.speed}) · ${q.status}`),
+        ...(active.length > 30 ? [`│ ... dan ${active.length - 30} lagu lainnya`] : []),
         '└─────────────────────',
       ].join('\n'),
       buttons: [
@@ -2351,10 +3084,13 @@ export async function handleIncomingWhatsappCommand(params: {
 
   if (cmd === '.cancel') {
     let clearedDraft = false;
-    if (store.getPendingBatch(waPhone)) {
+    const pendingDraft = store.getPendingBatch(waPhone);
+    if (pendingDraft) {
       store.clearPendingBatch(waPhone);
       clearedDraft = true;
     }
+    activeUploadOriginMessages.delete(waPhone);
+    await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pendingDraft?.botMessageKeys);
     const cancelledCount = cancelUserQueue(waPhone);
     await sendButtons(waJid, {
       title: 'PEMBATALAN ANTREAN',
@@ -2913,16 +3649,20 @@ export async function handleIncomingWhatsappCommand(params: {
     const msgLagMs = messageTimestampMs ? Math.max(1, started - messageTimestampMs) : 1;
     const memMb = (process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
     const session = store.getSessionInfo();
+    const tgSession = store.getTelegramSessionInfo();
+    const activeNextReconnect = platform === 'telegram' ? tgSession.nextReconnectAt : session.nextReconnectAt;
     const procMs = Math.max(1, Date.now() - started);
 
     await sendButtons(waJid, {
-      title: 'PONG! · BAXDEV BOT',
+      title: 'PONG! · BAXDEV BOT 24/7',
       body: [
         '┌─❖ STATUS LATENSI BOT',
-        `│ Speed   : ${procMs} ms (server) · ${msgLagMs} ms (pesan)`,
-        `│ Status  : ${session.status}`,
-        `│ Memori  : ${memMb} MB RSS`,
-        `│ Uptime  : ${formatDurationLong(process.uptime())}`,
+        `│ Speed          : ${procMs} ms (server) · ${msgLagMs} ms (pesan)`,
+        `│ WhatsApp       : ${session.status}`,
+        `│ Telegram       : ${tgSession.status}${tgSession.botUsername ? ` (@${tgSession.botUsername})` : ''}`,
+        `│ Auto-Reconnect : Tiap 30 menit (${formatReconnectEta(activeNextReconnect)})`,
+        `│ Memori         : ${memMb} MB RSS`,
+        `│ Uptime         : ${formatDurationLong(process.uptime())}`,
         '└─────────────────────',
       ].join('\n'),
       buttons: [
@@ -2935,9 +3675,13 @@ export async function handleIncomingWhatsappCommand(params: {
 
   if (cmd === '.server') {
     const session = store.getSessionInfo();
+    const tgSession = store.getTelegramSessionInfo();
     const serverUptime = formatDurationLong(process.uptime());
     const botSessionUptime = session.uptimeStartedAt
       ? formatDurationLong((Date.now() - new Date(session.uptimeStartedAt).getTime()) / 1000)
+      : 'Belum terhubung';
+    const tgSessionUptime = tgSession.uptimeStartedAt
+      ? formatDurationLong((Date.now() - new Date(tgSession.uptimeStartedAt).getTime()) / 1000)
       : 'Belum terhubung';
     const mem = process.memoryUsage();
     const rssMb = (mem.rss / (1024 * 1024)).toFixed(1);
@@ -2945,19 +3689,22 @@ export async function handleIncomingWhatsappCommand(params: {
     const totalRamGb = (os.totalmem() / (1024 * 1024 * 1024)).toFixed(2);
     const freeRamGb = (os.freemem() / (1024 * 1024 * 1024)).toFixed(2);
     const snap = store.getDashboardSnapshot();
+    const activeNextReconnect = platform === 'telegram' ? tgSession.nextReconnectAt : session.nextReconnectAt;
 
     await sendButtons(waJid, {
-      title: 'STATUS SERVER & BOT',
+      title: 'STATUS SERVER & BOT 24/7',
       body: [
         '┌─❖ INFORMASI SERVER BAXDEV',
-        `│ Server Aktif : ${serverUptime}`,
-        `│ Bot WA Aktif : ${botSessionUptime}`,
-        `│ Status WA    : ${session.status}`,
-        `│ Mode Bot     : ${(snap.settings.botMode || 'public').toUpperCase()}`,
-        `│ Node.js      : ${process.version} (${os.platform()}/${os.arch()})`,
-        `│ Memori App   : ${rssMb} MB RSS · ${heapMb} MB Heap`,
-        `│ RAM Sistem   : ${freeRamGb} GB bebas / ${totalRamGb} GB`,
-        `│ Total User   : ${snap.stats.totalUsers} user · ${snap.vipUsers.length} VIP`,
+        `│ Server Aktif   : ${serverUptime}`,
+        `│ Bot WA Aktif   : ${botSessionUptime} (${session.status})`,
+        `│ Bot TG Aktif   : ${tgSessionUptime} (${tgSession.status}${tgSession.botUsername ? ` · @${tgSession.botUsername}` : ''})`,
+        `│ Mode 24/7      : Aktif (Tanpa perlu buka web)`,
+        `│ Auto-Reconnect : Tiap 30 menit (${formatReconnectEta(activeNextReconnect)})`,
+        `│ Mode Bot       : ${(snap.settings.botMode || 'public').toUpperCase()}`,
+        `│ Node.js        : ${process.version} (${os.platform()}/${os.arch()})`,
+        `│ Memori App     : ${rssMb} MB RSS · ${heapMb} MB Heap`,
+        `│ RAM Sistem     : ${freeRamGb} GB bebas / ${totalRamGb} GB`,
+        `│ Total User     : ${snap.stats.totalUsers} user · ${snap.vipUsers.length} VIP`,
         '└─────────────────────',
       ].join('\n'),
       buttons: [
@@ -3028,6 +3775,9 @@ export async function handleIncomingWhatsappCommand(params: {
     let nameTokens = inlineHeaderTokens;
 
     if (inlineHeaderTokens.length >= 2 && inlineHeaderTokens[1].length >= 16) {
+      if (isGroup && deleteMessage) {
+        void deleteMessage().catch(() => {});
+      }
       try {
         const resolved = await resolveRobloxUser(inlineHeaderTokens[0]);
         apiKey = inlineHeaderTokens[1].trim();
@@ -3038,6 +3788,8 @@ export async function handleIncomingWhatsappCommand(params: {
         await sendText(
           waJid,
           `Gagal memverifikasi akun Roblox "${inlineHeaderTokens[0]}": ${err instanceof Error ? err.message : 'user tidak ditemukan'}`,
+          undefined,
+          isGroup ? { skipQuote: true } : undefined,
         );
         return 'failed';
       }
@@ -3413,6 +4165,9 @@ export async function handleIncomingWhatsappCommand(params: {
     }
 
     const hasInlineCreds = restParts.length >= 2 && restParts[1].length >= 16;
+    if (hasInlineCreds && isGroup && deleteMessage) {
+      void deleteMessage().catch(() => {});
+    }
     const inlineUsernameOrId = hasInlineCreds ? restParts[0] : undefined;
     const inlineApiKey = hasInlineCreds ? restParts[1] : undefined;
     const customName = hasInlineCreds ? restParts.slice(2).join(' ').trim() : restParts.join(' ').trim();
@@ -3430,8 +4185,8 @@ export async function handleIncomingWhatsappCommand(params: {
       mesh: targetMesh,
       inlineUsernameOrId,
       inlineApiKey,
-      sendText,
-      sendButtons,
+      sendText: (j, t, img) => sendText(j, t, img, hasInlineCreds && isGroup ? { skipQuote: true } : undefined),
+      sendButtons: (j, o) => sendButtons(j, o, hasInlineCreds && isGroup ? { skipQuote: true } : undefined),
     });
     return uploaded ? 'success' : 'failed';
   }
@@ -3486,6 +4241,10 @@ export async function handleIncomingWhatsappCommand(params: {
       inlineUsernameOrId = filteredArgs[0];
       inlineApiKey = filteredArgs[1];
       nameParts = filteredArgs.slice(2);
+    }
+
+    if (inlineApiKey && isGroup && deleteMessage) {
+      void deleteMessage().catch(() => {});
     }
 
     const meshName = (nameParts.join(' ').trim() || `baxdev_mesh_${Date.now().toString().slice(-4)}`).slice(0, 50);
@@ -3556,8 +4315,10 @@ export async function handleIncomingWhatsappCommand(params: {
           mesh: cachedMesh,
           inlineUsernameOrId,
           inlineApiKey,
-          sendText,
-          sendButtons,
+          sendText: (j, t, img) =>
+            sendText(j, t, img, inlineApiKey && isGroup ? { skipQuote: true } : undefined),
+          sendButtons: (j, o) =>
+            sendButtons(j, o, inlineApiKey && isGroup ? { skipQuote: true } : undefined),
         });
         return uploaded ? 'success' : 'failed';
       }
@@ -3573,7 +4334,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
   if (cmd === '.kick') {
     if (!isGroup || !getGroupMetadata || !kickGroupParticipants) {
-      await sendText(waJid, 'Perintah .kick hanya dapat digunakan di dalam grup WhatsApp.');
+      await sendText(waJid, `Perintah .kick hanya dapat digunakan di dalam grup ${platformLabel}.`);
       return 'failed';
     }
 
@@ -3610,15 +4371,21 @@ export async function handleIncomingWhatsappCommand(params: {
       if (matched) targetJids.add(matched.id);
     }
     for (const part of restParts) {
+      if (part.startsWith('@')) {
+        const matched = meta.participants.find((p) => isParticipantMatch(p, part));
+        if (matched) targetJids.add(matched.id);
+      }
       const cleanNum = normalizeWaPhone(part);
-      if (cleanNum.length >= 7) {
-        const matched = meta.participants.find((p) => isParticipantMatch(p, `${cleanNum}@s.whatsapp.net`));
+      if (cleanNum.length >= 5) {
+        const matched = meta.participants.find(
+          (p) => isParticipantMatch(p, cleanNum) || isParticipantMatch(p, `${cleanNum}@s.whatsapp.net`),
+        );
         if (matched) targetJids.add(matched.id);
       }
     }
 
     if (targetJids.size === 0) {
-      await sendText(waJid, 'Tag (@user), balas pesan target, atau ketik nomor target.\nContoh: .kick @member');
+      await sendText(waJid, 'Tag (@user), balas pesan target, atau ketik nomor/ID target.\nContoh: .kick @member');
       return 'failed';
     }
 
@@ -3638,7 +4405,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
     try {
       await kickGroupParticipants(removable);
-      store.addLog('WARN', 'WA_GROUP_KICK', `Kicked ${removable.length} participant(s) in ${meta.subject} by +${waPhone}`);
+      store.addLog('WARN', `${platform === 'telegram' ? 'TG' : 'WA'}_GROUP_KICK`, `Kicked ${removable.length} participant(s) in ${meta.subject} by ${formatUserId(waPhone)}`);
       await sendText(waJid, `Berhasil mengeluarkan ${removable.length} anggota dari grup ${meta.subject}.`);
       return 'success';
     } catch (err) {
@@ -3652,7 +4419,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
   if (cmd === '.hidetag') {
     if (!isGroup || !getGroupMetadata || !sendHidetag) {
-      await sendText(waJid, 'Perintah .hidetag hanya dapat digunakan di dalam grup WhatsApp.');
+      await sendText(waJid, `Perintah .hidetag hanya dapat digunakan di dalam grup ${platformLabel}.`);
       return 'failed';
     }
 
@@ -3872,18 +4639,22 @@ export async function handleIncomingWhatsappCommand(params: {
   }
 
   if (cmd === '.yt' || cmd === '.ytmp3' || cmd === '.ytdl') {
-    const rawCandidate = restParts.join(' ').trim() || quotedText || '';
-    const extracted = extractUrls(rawCandidate);
-    const targetUrl = extracted[0] || '';
+    const rawCandidate = rawText.replace(/^\.(ytmp3|ytdl|yt)\b/i, '').trim() || quotedText?.trim() || '';
+    const maxYtItems =
+      isOwner || store.isVip(waPhone)
+        ? 100
+        : Math.min(100, Math.max(1, store.getSettings().maxLinksPerBatch || 20));
 
-    if (!targetUrl) {
+    if (!rawCandidate) {
       await sendButtons(waJid, {
         title: 'DOWNLOAD AUDIO YOUTUBE (.ytmp3)',
         body: [
-          '┌─❖ YOUTUBE MP3 DOWNLOADER',
-          `│ ▸ ${cmd} <link youtube>`,
-          '│    ↳ Contoh: .ytmp3 https://youtu.be/...',
-          '│    ↳ Bisa juga reply pesan berisi link YouTube',
+          '┌─❖ YOUTUBE MP3 DOWNLOADER (MULTI REQUEST)',
+          `│ ▸ ${cmd} <link/judul> (maks ${maxYtItems} lagu sekaligus)`,
+          '│    ↳ Satu lagu: .ytmp3 https://youtu.be/...',
+          '│    ↳ Multi link/judul: pisahkan spasi, baris baru, "|", ";", atau ","',
+          '│    ↳ Contoh: .ytmp3 Alan Walker Faded | Tulus Monokrom',
+          '│    ↳ Bisa juga reply pesan berisi link/judul YouTube',
           '└─────────────────────',
         ].join('\n'),
         buttons: [{ id: '.menu', text: 'Menu Utama' }],
@@ -3891,61 +4662,452 @@ export async function handleIncomingWhatsappCommand(params: {
       return 'success';
     }
 
-    const validated = validatePlatformMediaUrl(targetUrl);
-    if (!validated.valid || validated.platform !== 'youtube') {
+    const parsedYtInputs = parseUploadInputs(rawCandidate, maxYtItems);
+    if (parsedYtInputs.length === 0) {
       await sendText(
         waJid,
-        'Link tidak valid. Masukkan tautan YouTube yang valid (youtube.com, youtu.be, atau music.youtube.com).',
+        'Masukkan minimal 1 link YouTube atau judul lagu. Contoh: .ytmp3 https://youtu.be/...',
       );
       return 'failed';
     }
 
-    try {
-      const resolved = await resolveYoutubeAudio(validated.url);
-      const safeFileBase =
-        resolved.title.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 42) || 'youtube_audio';
-      const maxSizeMb = Math.max(25, store.getSettings().maxFileSizeMb || 35);
-      const tempPath = await downloadToTempFile({
-        url: resolved.audioUrl,
-        maxSizeMb,
-      });
+    const isMultiYt = parsedYtInputs.length > 1;
+    let progressKey: WaMessageKeyLike | null | void = null;
+    if (isMultiYt) {
+      progressKey = await sendText(
+        waJid,
+        `⏳ Memproses ${parsedYtInputs.length} permintaan YouTube MP3 secara bersamaan...`,
+      );
+    }
 
-      const fsMod = await import('node:fs');
-      let audioBuffer: Buffer;
+    const fsMod = await import('node:fs');
+    const maxSizeMb = Math.max(25, store.getSettings().maxFileSizeMb || 35);
+    const maxInputDownloadMb = Math.max(45, maxSizeMb);
+    const errors: string[] = [];
+    let sentCount = 0;
+
+    await runWithConcurrency(parsedYtInputs, 8, async (entry, idx) => {
+      const label = entry.rawUrl || entry.titleQuery || `Track #${idx + 1}`;
+      let tempPath = '';
       try {
+        let resolved: Awaited<ReturnType<typeof resolveYoutubeAudio>> | null = null;
+        if (entry.kind === 'url' && entry.rawUrl) {
+          const validated = validatePlatformMediaUrl(entry.rawUrl);
+          if (!validated.valid || validated.platform !== 'youtube') {
+            throw new Error('Link bukan YouTube yang valid');
+          }
+          resolved = await resolveYoutubeAudio(validated.url);
+        } else {
+          const candidates = await searchYoutubeMetadataCandidates(entry.titleQuery || '', 5);
+          let lastErr: unknown = null;
+          for (const cand of candidates) {
+            try {
+              resolved = await resolveYoutubeAudio(cand.youtubeUrl);
+              if (!resolved.title || resolved.title === 'YouTube Audio') {
+                resolved = { ...resolved, title: cand.title };
+              }
+              break;
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          if (!resolved) {
+            throw lastErr instanceof Error ? lastErr : new Error('Gagal mengunduh kandidat YouTube');
+          }
+        }
+
+        const safeFileBase =
+          resolved.title.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 42) ||
+          `youtube_audio_${idx + 1}`;
+
+        tempPath = await downloadToTempFile({
+          url: resolved.audioUrl,
+          maxSizeMb: maxInputDownloadMb,
+        });
+
         const rawBuf = fsMod.readFileSync(tempPath);
         const isAlreadyMp3 =
-          rawBuf.subarray(0, 3).toString('ascii') === 'ID3' ||
-          (rawBuf[0] === 0xff && (rawBuf[1] & 0xe0) === 0xe0);
-        audioBuffer = isAlreadyMp3 ? rawBuf : await extractMp3FromBuffer(rawBuf, maxSizeMb);
+          !resolved.provider.includes('YTMP4') &&
+          (rawBuf.subarray(0, 3).toString('ascii') === 'ID3' ||
+            (rawBuf[0] === 0xff && (rawBuf[1] & 0xe0) === 0xe0));
+        const audioBuffer = isAlreadyMp3 ? rawBuf : await extractMp3FromBuffer(rawBuf, maxSizeMb);
+
+        if (sendAudio) {
+          await sendAudio(waJid, audioBuffer, 'audio/mpeg', `${safeFileBase}.mp3`, false);
+        } else {
+          await sendDocument(
+            waJid,
+            audioBuffer,
+            `${safeFileBase}.mp3`,
+            'audio/mpeg',
+            `${resolved.title} · ${resolved.provider}`,
+          );
+        }
+        sentCount += 1;
+        store.addLog('INFO', 'WA_YOUTUBE_MP3', `Sent YouTube MP3 "${resolved.title.slice(0, 50)}" to +${waPhone}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'kesalahan jaringan';
+        errors.push(`• ${label.slice(0, 48)}: ${msg}`);
       } finally {
-        try {
-          if (fsMod.existsSync(tempPath)) fsMod.unlinkSync(tempPath);
-        } catch {
-          // ignore temp delete failure
+        if (tempPath) {
+          try {
+            if (fsMod.existsSync(tempPath)) fsMod.unlinkSync(tempPath);
+          } catch {
+            // ignore temp delete failure
+          }
         }
       }
+    });
 
-      if (sendAudio) {
-        await sendAudio(waJid, audioBuffer, 'audio/mpeg', `${safeFileBase}.mp3`, false);
+    if (progressKey?.id) {
+      await deleteMessage?.(progressKey).catch(() => false);
+    }
+
+    if (sentCount === 0) {
+      await sendText(
+        waJid,
+        isMultiYt
+          ? `Gagal mengunduh semua permintaan YouTube MP3:\n${errors.slice(0, 10).join('\n')}`
+          : `Gagal mengunduh audio YouTube: ${errors[0]?.replace(/^• [^:]+:\s*/, '') || 'kesalahan jaringan'}`,
+      );
+      return 'failed';
+    }
+
+    if (errors.length > 0) {
+      await sendText(
+        waJid,
+        `✅ Terkirim *${sentCount}/${parsedYtInputs.length}* MP3 YouTube.\n\n⚠️ Gagal (${errors.length}):\n${errors.slice(0, 10).join('\n')}`,
+      );
+    }
+    return 'success';
+  }
+
+  if (cmd === '.uc' || cmd === '.ucdl' || cmd === '.uccloud') {
+    if (isGroup) {
+      await sendButtons(waJid, {
+        title: 'FITUR KHUSUS PRIVATE CHAT',
+        body: [
+          '┌─❖ UC CLOUD DOWNLOADER (.uc)',
+          '│ ▸ Perintah *.uc* / *.ucdl* hanya bisa digunakan di *Private Chat (DM Bot)*.',
+          `│ ▸ Tidak diperbolehkan di dalam grup ${platformLabel}.`,
+          '│ ▸ Silakan chat bot secara pribadi lalu kirim link UC Cloud Anda.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'failed';
+    }
+
+    const rawCandidate = restParts.join(' ').trim() || quotedText || '';
+    const extracted = extractUrls(rawCandidate);
+    const targetUrl = extracted[0] || '';
+
+    if (!targetUrl || !parseUcShareUrl(targetUrl)) {
+      await sendButtons(waJid, {
+        title: 'UC CLOUD DOWNLOADER (.uc) · PRIVATE',
+        body: [
+          '┌─❖ DOWNLOAD FILE UC CLOUD (PRIVATE ONLY)',
+          '│ ▸ *.uc* `<link uc cloud>`',
+          '│ ▸ Domain didukung: drive.uc.cn/s/..., fast.uc.cn/s/..., uc-share.com/s/...',
+          '│ ▸ Opsi sandi: *.uc* `<link> --pwd <kode>`',
+          '│ ▸ Pilih file folder: *.uc* `<link> --file <nomor>`',
+          '│ ▸ Bisa juga reply pesan yang berisi link UC Cloud.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    let passcode = '';
+    let fileIndex = 1;
+    const argsTokens = rawCandidate.split(/\s+/).filter(Boolean);
+    for (let i = 0; i < argsTokens.length; i += 1) {
+      const tok = argsTokens[i];
+      if (/^(--pwd|-p|--pass|--passcode)$/i.test(tok) && argsTokens[i + 1]) {
+        passcode = argsTokens[i + 1];
+        i += 1;
+      } else if (/^(--file|--idx|-f)$/i.test(tok) && argsTokens[i + 1]) {
+        const parsedIdx = Number.parseInt(argsTokens[i + 1], 10);
+        if (Number.isFinite(parsedIdx) && parsedIdx >= 1) fileIndex = parsedIdx;
+        i += 1;
+      }
+    }
+
+    const loadingKey = await sendText(waJid, 'Mengambil info file dari UC Cloud dan mengunduh...');
+    try {
+      const downloaded = await downloadUcCloudMedia({
+        url: targetUrl,
+        passcode: passcode || undefined,
+        fileIndex,
+        maxSizeMb: 60,
+      });
+
+      if (loadingKey && deleteMessage) {
+        void deleteMessage(loadingKey).catch(() => {});
+      }
+
+      const sizeMb = (downloaded.sizeBytes / (1024 * 1024)).toFixed(2);
+      const captionLines = [
+        '┌─❖ UC CLOUD DOWNLOAD SELESAI',
+        `│ File   : ${downloaded.fileName}`,
+        `│ Ukuran : ${sizeMb} MB`,
+      ];
+      if (downloaded.allFiles.length > 1) {
+        captionLines.push(
+          `│ Daftar : File ${downloaded.selectedIndex}/${downloaded.allFiles.length} (pakai --file <no> untuk file lain)`,
+        );
+        downloaded.allFiles.slice(0, 6).forEach((f, idx) => {
+          const fMb = (f.size / (1024 * 1024)).toFixed(1);
+          captionLines.push(`│   ${idx + 1}. ${f.fileName.slice(0, 42)} (${fMb} MB)`);
+        });
+      }
+      captionLines.push('└─────────────────────');
+      const caption = captionLines.join('\n');
+
+      if (downloaded.mediaKind === 'video' && sendVideo && downloaded.sizeBytes <= 45 * 1024 * 1024) {
+        await sendVideo(waJid, downloaded.buffer, caption);
+      } else if (
+        downloaded.mediaKind === 'audio' &&
+        sendAudio &&
+        downloaded.sizeBytes <= 45 * 1024 * 1024
+      ) {
+        await sendAudio(waJid, downloaded.buffer, downloaded.mimetype, downloaded.fileName, false);
+        await sendText(waJid, caption);
+      } else if (
+        downloaded.mediaKind === 'image' &&
+        sendImage &&
+        downloaded.sizeBytes <= 15 * 1024 * 1024
+      ) {
+        await sendImage(waJid, downloaded.buffer, caption);
       } else {
         await sendDocument(
           waJid,
-          audioBuffer,
-          `${safeFileBase}.mp3`,
-          'audio/mpeg',
-          `${resolved.title} · ${resolved.provider}`,
+          downloaded.buffer,
+          downloaded.fileName,
+          downloaded.mimetype,
+          caption,
         );
       }
-      store.addLog('INFO', 'WA_YOUTUBE_MP3', `Sent YouTube MP3 "${resolved.title.slice(0, 50)}" to +${waPhone}`);
+
+      store.addLog(
+        'INFO',
+        'WA_UC_CLOUD',
+        `Sent UC Cloud file "${downloaded.fileName.slice(0, 50)}" (${sizeMb} MB, ${downloaded.provider}) to +${waPhone}`,
+      );
+      return 'success';
+    } catch (err) {
+      if (loadingKey && deleteMessage) {
+        void deleteMessage(loadingKey).catch(() => {});
+      }
+      await sendText(
+        waJid,
+        `Gagal mengunduh dari UC Cloud: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+      );
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.sholat' || cmd === '.jadwalsholat') {
+    const cityArg = rawText.replace(/^\.(sholat|jadwalsholat)\b/i, '').trim();
+    const settings = store.getSettings();
+    const tz = normalizePrayerTimezone(settings.prayerTimezone);
+    const tzLabel = getTimezoneShortLabel(tz);
+
+    try {
+      let targetCityId = settings.prayerCityId || '1301';
+      let targetCityName = settings.prayerCityName || 'KOTA JAKARTA';
+
+      if (cityArg) {
+        const matches = await searchPrayerCities(cityArg);
+        if (matches.length === 0) {
+          await sendText(
+            waJid,
+            `Kota "${cityArg}" tidak ditemukan di database jadwal sholat Kemenag RI.\nContoh: .sholat Jakarta, .sholat Bandung, .sholat Surabaya`,
+          );
+          return 'failed';
+        }
+        targetCityId = matches[0].id;
+        targetCityName = matches[0].lokasi;
+      }
+
+      const schedule = await fetchPrayerScheduleForDate({
+        cityId: targetCityId,
+        cityName: targetCityName,
+        timezone: tz,
+      });
+      const mutedList = Array.isArray(settings.prayerMutedJids) ? settings.prayerMutedJids : [];
+      const mutedHere = isGroup && mutedList.includes(waJid);
+
+      await sendButtons(waJid, {
+        title: `JADWAL SHOLAT · ${schedule.cityName}`,
+        body: formatDailyScheduleMessage(
+          schedule,
+          tzLabel,
+          settings.prayerEnabled !== false,
+          mutedHere,
+        ),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
       return 'success';
     } catch (err) {
       await sendText(
         waJid,
-        `Gagal mengunduh audio YouTube: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+        `Gagal mengambil jadwal sholat: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
       );
       return 'failed';
     }
+  }
+
+  if (cmd === '.autosholat') {
+    const argStr = rawText.replace(/^\.autosholat\b/i, '').trim();
+    const argParts = argStr.split(/\s+/).filter(Boolean);
+    const sub = (argParts[0] || '').toLowerCase();
+    const rest = argParts.slice(1).join(' ').trim();
+    const settings = store.getSettings();
+
+    // In-group mute toggle for Group Admins (or Owner)
+    if (isGroup && !isOwner && (sub === 'off' || sub === 'on' || sub === 'mute' || sub === 'unmute')) {
+      const meta = getGroupMetadata ? await getGroupMetadata().catch(() => null) : null;
+      const participant = meta?.participants.find((p) => isParticipantMatch(p, senderJid));
+      const senderIsGroupAdmin = Boolean(participant?.admin);
+      if (!senderIsGroupAdmin) {
+        await sendText(waJid, 'Hanya Admin Grup atau Owner yang bisa mematikan/mengaktifkan pengingat sholat di grup ini.');
+        return 'failed';
+      }
+      const muted = new Set(Array.isArray(settings.prayerMutedJids) ? settings.prayerMutedJids : []);
+      if (sub === 'off' || sub === 'mute') {
+        muted.add(waJid);
+        store.updateSettings({ prayerMutedJids: Array.from(muted) });
+        await sendText(waJid, '🔕 Pengingat waktu sholat otomatis untuk grup ini *DIMATIKAN*. Ketik *.autosholat on* untuk mengaktifkan kembali.');
+      } else {
+        muted.delete(waJid);
+        store.updateSettings({ prayerMutedJids: Array.from(muted) });
+        await sendText(waJid, '🔔 Pengingat waktu sholat otomatis untuk grup ini *DIAKTIFKAN*.');
+      }
+      return 'success';
+    }
+
+    if (!isOwner) {
+      await sendText(
+        waJid,
+        'Pengaturan global *.autosholat* hanya bisa diubah oleh Owner.\nAdmin Grup dapat mengetik *.autosholat off* / *.autosholat on* di grup, atau cek jadwal dengan *.sholat*.',
+      );
+      return 'failed';
+    }
+
+    if (!sub) {
+      const tzLabel = getTimezoneShortLabel(settings.prayerTimezone);
+      await sendButtons(waJid, {
+        title: 'AUTO PENGUMUMAN SHOLAT (.autosholat)',
+        body: [
+          '┌─❖ STATUS SAAT INI',
+          `│ ▸ Status   : ${settings.prayerEnabled !== false ? 'AKTIF (otomatis tiap waktu)' : 'NONAKTIF'}`,
+          `│ ▸ Kota     : ${settings.prayerCityName || 'KOTA JAKARTA'} (ID ${settings.prayerCityId || '1301'})`,
+          `│ ▸ Zona     : ${tzLabel} (${normalizePrayerTimezone(settings.prayerTimezone)})`,
+          `│ ▸ Target   : ${settings.prayerTarget === 'all' ? 'Semua Grup + User Tertaut' : 'Semua Grup'}`,
+          '├─────────────────────',
+          '│ ▸ *.autosholat on* / *off* — Aktifkan / matikan global',
+          '│ ▸ *.autosholat kota <nama>* — Ubah kota jadwal sholat',
+          '│ ▸ *.autosholat tz <wib|wita|wit>* — Ubah zona waktu',
+          '│ ▸ *.autosholat target <groups|all>* — Pilih target kirim',
+          '│ ▸ *.autosholat test* — Kirim test pengumuman sekarang',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.sholat', text: 'Cek Jadwal' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    }
+
+    if (sub === 'on' || sub === 'enable' || sub === 'aktif') {
+      store.updateSettings({ prayerEnabled: true });
+      await sendText(
+        waJid,
+        `🕌 Pengumuman sholat otomatis tiap waktu *DIAKTIFKAN* untuk *${settings.prayerCityName || 'KOTA JAKARTA'}* (${getTimezoneShortLabel(settings.prayerTimezone)}).`,
+      );
+      return 'success';
+    }
+
+    if (sub === 'off' || sub === 'disable' || sub === 'nonaktif') {
+      store.updateSettings({ prayerEnabled: false });
+      await sendText(waJid, '🔕 Pengumuman sholat otomatis global *DIMATIKAN*.');
+      return 'success';
+    }
+
+    if (sub === 'kota' || sub === 'city') {
+      if (!rest) {
+        await sendText(waJid, 'Format: *.autosholat kota <nama kota>*\nContoh: .autosholat kota Bandung');
+        return 'failed';
+      }
+      const matches = await searchPrayerCities(rest);
+      if (matches.length === 0) {
+        await sendText(waJid, `Kota "${rest}" tidak ditemukan di database Kemenag RI.`);
+        return 'failed';
+      }
+      const chosen = matches[0];
+      store.updateSettings({
+        prayerCityId: chosen.id,
+        prayerCityName: chosen.lokasi,
+      });
+      await sendText(
+        waJid,
+        `✅ Kota jadwal sholat diubah ke *${chosen.lokasi}* (ID ${chosen.id}).${matches.length > 1 ? `\n\nHasil lain:\n${matches.slice(1, 6).map((m) => `• ${m.lokasi} (${m.id})`).join('\n')}` : ''}`,
+      );
+      return 'success';
+    }
+
+    if (sub === 'tz' || sub === 'timezone' || sub === 'zona') {
+      const tzNorm = normalizePrayerTimezone(rest);
+      const label = getTimezoneShortLabel(tzNorm);
+      store.updateSettings({ prayerTimezone: tzNorm });
+      await sendText(waJid, `✅ Zona waktu jadwal sholat diubah ke *${label}* (${tzNorm}).`);
+      return 'success';
+    }
+
+    if (sub === 'target') {
+      const tgt = rest.toLowerCase();
+      if (tgt !== 'groups' && tgt !== 'all' && tgt !== 'grup') {
+        await sendText(waJid, 'Format: *.autosholat target groups* atau *.autosholat target all*');
+        return 'failed';
+      }
+      const mapped = tgt === 'all' ? 'all' : 'groups';
+      store.updateSettings({ prayerTarget: mapped });
+      await sendText(
+        waJid,
+        `✅ Target pengumuman sholat: *${mapped === 'all' ? 'Semua Grup + User Tertaut' : 'Semua Grup'}*.`,
+      );
+      return 'success';
+    }
+
+    if (sub === 'test') {
+      if (!triggerPrayerAnnouncement) {
+        await sendText(waJid, 'Scheduler pengumuman sholat belum tersedia di sesi ini.');
+        return 'failed';
+      }
+      try {
+        const res = await triggerPrayerAnnouncement({ test: true, targetJid: waJid });
+        await sendText(
+          waJid,
+          `🕌 Test pengumuman sholat (${res.prayer} · ${res.time}) selesai.\nTerkirim: *${res.sent}* chat · Gagal: *${res.failed}* · Wilayah: *${res.city}*`,
+        );
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          `Gagal menjalankan test pengumuman sholat: ${err instanceof Error ? err.message : 'unknown'}`,
+        );
+        return 'failed';
+      }
+    }
+
+    await sendText(
+      waJid,
+      'Sub-perintah *.autosholat* tidak dikenali. Gunakan: on, off, kota <nama>, tz <wib|wita|wit>, target <groups|all>, atau test.',
+    );
+    return 'failed';
   }
 
   if (cmd === '.hd' || cmd === '.hddoc') {
@@ -4148,9 +5310,9 @@ export async function handleIncomingWhatsappCommand(params: {
     try {
       const displayAuthor =
         rawText.replace(/^\.qc\b/i, '').trim()
-          ? senderName || `+${waPhone}`
+          ? senderName || formatUserId(waPhone)
           : quotedSenderName ||
-            (quotedParticipant ? `+${jidBareNumber(quotedParticipant)}` : senderName || `+${waPhone}`);
+            (quotedParticipant ? formatUserId(jidBareNumber(quotedParticipant) || quotedParticipant) : senderName || formatUserId(waPhone));
       const stickerWebp = await createQuoteChatSticker(
         {
           text: inputQuote,
@@ -4159,7 +5321,7 @@ export async function handleIncomingWhatsappCommand(params: {
         'baxdev bot',
       );
       await sendSticker(waJid, stickerWebp);
-      store.addLog('INFO', 'WA_QC', `Created .qc quote sticker for +${waPhone}`);
+      store.addLog('INFO', `${platform === 'telegram' ? 'TG' : 'WA'}_QC`, `Created .qc quote sticker for ${formatUserId(waPhone)}`);
       return 'success';
     } catch (err) {
       await sendText(
@@ -4271,7 +5433,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
   if (cmd === '.infogc') {
     if (!isGroup || !getGroupMetadata) {
-      await sendText(waJid, 'Perintah .infogc hanya dapat digunakan di dalam grup WhatsApp.');
+      await sendText(waJid, `Perintah .infogc hanya dapat digunakan di dalam grup ${platformLabel}.`);
       return 'failed';
     }
     const meta = await getGroupMetadata();
@@ -4284,14 +5446,14 @@ export async function handleIncomingWhatsappCommand(params: {
     ).length;
     const ownerPart = meta.participants.find((p) => p.admin === 'superadmin');
     const ownerDisplay = ownerPart
-      ? `+${jidBareNumber(ownerPart.phoneNumber || ownerPart.id)}`
+      ? ownerPart.displayName || formatUserId(jidBareNumber(ownerPart.phoneNumber || ownerPart.id) || ownerPart.id)
       : meta.owner
-        ? `+${jidBareNumber(meta.owner)}`
+        ? formatUserId(jidBareNumber(meta.owner) || meta.owner)
         : 'Tidak diketahui';
     const descPreview = meta.desc?.trim() ? meta.desc.trim().slice(0, 220) : 'Tidak ada deskripsi';
 
     await sendButtons(waJid, {
-      title: 'INFORMASI GRUP WHATSAPP',
+      title: `INFORMASI GRUP ${platformLabel.toUpperCase()}`,
       body: [
         '┌─❖ DETAIL GRUP',
         `│ Nama Grup  : ${meta.subject}`,
@@ -4309,7 +5471,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
   if (cmd === '.tagall') {
     if (!isGroup || !getGroupMetadata || !sendHidetag) {
-      await sendText(waJid, 'Perintah .tagall hanya dapat digunakan di dalam grup WhatsApp.');
+      await sendText(waJid, `Perintah .tagall hanya dapat digunakan di dalam grup ${platformLabel}.`);
       return 'failed';
     }
     const meta = await getGroupMetadata();
@@ -4328,6 +5490,10 @@ export async function handleIncomingWhatsappCommand(params: {
     const note = rawText.replace(/^\.tagall\b/i, '').trim() || quotedText || 'Perhatian untuk semua anggota!';
     const mentions = meta.participants.map((p) => p.id).filter(Boolean);
     const mentionLines = meta.participants.map((p) => {
+      if (platform === 'telegram') {
+        const label = p.username ? `@${p.username}` : p.displayName || p.id;
+        return `│ ▸ ${label}`;
+      }
       const num = jidBareNumber(p.phoneNumber || p.id) || p.id.replace(/@.*/, '');
       return `│ ▸ @${num}`;
     });
@@ -4341,7 +5507,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
     try {
       await sendHidetag(waJid, textBody, mentions);
-      store.addLog('INFO', 'WA_TAGALL', `Tagged ${mentions.length} members in ${meta.subject}`);
+      store.addLog('INFO', `${platform === 'telegram' ? 'TG' : 'WA'}_TAGALL`, `Tagged ${mentions.length} members in ${meta.subject}`);
       return 'success';
     } catch (err) {
       await sendText(
@@ -4352,9 +5518,188 @@ export async function handleIncomingWhatsappCommand(params: {
     }
   }
 
+  if (cmd === '.pushkontak' || cmd === '.push') {
+    if (!isGroup || !getGroupMetadata) {
+      await sendText(
+        waJid,
+        `Perintah *.pushkontak* hanya dapat digunakan di dalam grup ${platformLabel} (Group Only).`,
+      );
+      return 'failed';
+    }
+
+    const meta = await getGroupMetadata();
+    if (!meta) {
+      await sendText(waJid, 'Gagal mengambil daftar anggota grup.');
+      return 'failed';
+    }
+
+    const senderParticipant = meta.participants.find((p) => isParticipantMatch(p, senderJid));
+    const senderIsGroupAdmin =
+      senderParticipant?.admin === 'admin' || senderParticipant?.admin === 'superadmin';
+    if (!isOwner && !senderIsGroupAdmin) {
+      await sendText(
+        waJid,
+        'Akses ditolak. Hanya Admin Grup atau Owner Bot yang dapat menggunakan .pushkontak.',
+      );
+      return 'failed';
+    }
+
+    const rawArg = rawText.replace(/^\.(pushkontak|push)\b/i, '').trim();
+    const media = getShareMedia ? await getShareMedia() : null;
+    const { message: pushMessage, delaySec } = parsePushkontakArgs(
+      rawArg,
+      media ? media.caption || quotedText : quotedText,
+    );
+
+    if (!pushMessage && !media) {
+      await sendButtons(waJid, {
+        title: 'PUSH KONTAK GRUP (.pushkontak)',
+        body: [
+          '┌─❖ PUSH KONTAK ANGGOTA GRUP (GROUP ONLY)',
+          '│ ▸ Format utama:',
+          '│   .pushkontak <pesan> delay <detik>',
+          '│ ▸ Keterangan delay: 1 = 1 detik, 2 = 2 detik, dst (1-60s)',
+          '│ ▸ Contoh:',
+          '│   • .pushkontak Halo kak save nomor ya delay 1',
+          '│   • .pushkontak Promo spesial hari ini | 3',
+          '│   • .pushkontak 2 Halo kak salam kenal',
+          '│ ▸ Bisa juga kirim/reply foto+caption dengan .pushkontak delay 2',
+          ...(platform === 'telegram'
+            ? ['│ ▸ Catatan TG: Bot hanya bisa DM member yang pernah chat /start ke bot.']
+            : []),
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    const targetJids: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const p of meta.participants) {
+      if (isParticipantMatch(p, botJid) || isParticipantMatch(p, botLid)) continue;
+      if (isParticipantMatch(p, senderJid)) continue;
+
+      let targetJid = '';
+      if (platform === 'telegram') {
+        targetJid = p.id;
+      } else {
+        const phoneDigits = p.phoneNumber ? jidBareNumber(p.phoneNumber) : '';
+        if (phoneDigits.length >= 7) {
+          targetJid = `${normalizeWaPhone(phoneDigits) || phoneDigits}@s.whatsapp.net`;
+        } else if (p.id && p.id.endsWith('@s.whatsapp.net')) {
+          targetJid = p.id;
+        } else if (p.id) {
+          targetJid = p.id;
+        }
+      }
+      if (!targetJid) continue;
+
+      const dedupKey = jidBareNumber(targetJid) || targetJid;
+      if (seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+      targetJids.push(targetJid);
+    }
+
+    if (targetJids.length === 0) {
+      await sendText(
+        waJid,
+        platform === 'telegram'
+          ? 'Belum ada data anggota grup lain di cache Telegram (member perlu pernah kirim pesan di grup ini).'
+          : 'Tidak ada anggota grup lain yang dapat dikirimi pesan.',
+      );
+      return 'failed';
+    }
+
+    const estSec = Math.round((targetJids.length - 1) * delaySec);
+    await sendText(
+      waJid,
+      [
+        `🚀 Memulai *Push Kontak* dari grup *${meta.subject}*`,
+        `👥 Target : ${targetJids.length} anggota`,
+        `⏱️ Delay  : ${delaySec} detik per pesan (estimasi ±${formatDurationLong(estSec)})`,
+      ].join('\n'),
+    );
+
+    let sentOk = 0;
+    let failedCount = 0;
+    const delayMs = Math.round(delaySec * 1000);
+
+    for (let i = 0; i < targetJids.length; i += 1) {
+      const targetJid = targetJids[i];
+      try {
+        if (media) {
+          if (media.kind === 'image' && sendImage) {
+            await sendImage(targetJid, media.buffer, pushMessage || undefined, { skipQuote: true });
+          } else if (media.kind === 'video' && sendVideo) {
+            await sendVideo(targetJid, media.buffer, pushMessage || undefined, { skipQuote: true });
+          } else if (media.kind === 'audio' && sendAudio) {
+            await sendAudio(
+              targetJid,
+              media.buffer,
+              media.mimetype || 'audio/mpeg',
+              media.fileName || 'push-audio.mp3',
+              Boolean(media.ptt),
+              { skipQuote: true },
+            );
+            if (pushMessage && sendPlainText) {
+              await new Promise((r) => setTimeout(r, 300));
+              await sendPlainText(targetJid, pushMessage, { skipQuote: true });
+            }
+          } else if (media.kind === 'sticker' && sendSticker) {
+            await sendSticker(targetJid, media.buffer, Boolean(media.isAnimated), { skipQuote: true });
+            if (pushMessage && sendPlainText) {
+              await new Promise((r) => setTimeout(r, 300));
+              await sendPlainText(targetJid, pushMessage, { skipQuote: true });
+            }
+          } else {
+            await sendDocument(
+              targetJid,
+              media.buffer,
+              media.fileName || `file-${Date.now()}`,
+              media.mimetype || 'application/octet-stream',
+              pushMessage || undefined,
+              { skipQuote: true },
+            );
+          }
+        } else if (sendPlainText) {
+          await sendPlainText(targetJid, pushMessage, { skipQuote: true });
+        } else {
+          await sendText(targetJid, pushMessage, undefined, { skipQuote: true });
+        }
+        sentOk += 1;
+      } catch {
+        failedCount += 1;
+      }
+
+      if (i < targetJids.length - 1) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+
+    store.addLog(
+      'INFO',
+      'WA_PUSHKONTAK',
+      `Pushkontak from ${meta.subject} (+${waPhone}): ${sentOk} sent, ${failedCount} failed (delay ${delaySec}s)`,
+    );
+
+    await sendButtons(waJid, {
+      title: 'PUSH KONTAK SELESAI',
+      body: [
+        `┌─❖ RINGKASAN PUSH KONTAK · ${meta.subject}`,
+        `│ ✅ Berhasil : ${sentOk} member`,
+        `│ ❌ Gagal    : ${failedCount} member`,
+        `│ ⏱️ Delay    : ${delaySec} detik/pesan`,
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [{ id: '.menu', text: 'Menu Utama' }],
+    });
+    return sentOk > 0 ? 'success' : 'failed';
+  }
+
   if (cmd === '.group' || cmd === '.gc') {
     if (!isGroup || !getGroupMetadata || !groupSettingUpdate) {
-      await sendText(waJid, 'Perintah .group hanya dapat digunakan di dalam grup WhatsApp.');
+      await sendText(waJid, `Perintah .group hanya dapat digunakan di dalam grup ${platformLabel}.`);
       return 'failed';
     }
     const meta = await getGroupMetadata();
@@ -4405,7 +5750,7 @@ export async function handleIncomingWhatsappCommand(params: {
           ? `Grup "${meta.subject}" berhasil DITUTUP (hanya Admin yang dapat mengirim pesan).`
           : `Grup "${meta.subject}" berhasil DIBUKA (semua anggota dapat mengirim pesan).`,
       );
-      store.addLog('INFO', 'WA_GROUP_SETTING', `Group ${meta.subject} set to ${closeMode ? 'closed' : 'open'} by +${waPhone}`);
+      store.addLog('INFO', `${platform === 'telegram' ? 'TG' : 'WA'}_GROUP_SETTING`, `Group ${meta.subject} set to ${closeMode ? 'closed' : 'open'} by ${formatUserId(waPhone)}`);
       return 'success';
     } catch (err) {
       await sendText(
@@ -4419,7 +5764,7 @@ export async function handleIncomingWhatsappCommand(params: {
   if (cmd === '.promote' || cmd === '.demote' || cmd === '.add') {
     const groupActionFn = groupParticipantsAction;
     if (!isGroup || !getGroupMetadata || !groupActionFn) {
-      await sendText(waJid, `Perintah ${cmd} hanya dapat digunakan di dalam grup WhatsApp.`);
+      await sendText(waJid, `Perintah ${cmd} hanya dapat digunakan di dalam grup ${platformLabel}.`);
       return 'failed';
     }
 
@@ -4447,6 +5792,13 @@ export async function handleIncomingWhatsappCommand(params: {
     }
 
     if (cmd === '.add') {
+      if (platform === 'telegram') {
+        await sendText(
+          waJid,
+          'Bot Telegram tidak diizinkan menambahkan user secara paksa oleh API Telegram. Gunakan *.linkgc* untuk membagikan link undangan grup.',
+        );
+        return 'failed';
+      }
       const nums = restParts
         .map((p) => normalizeWaPhone(p))
         .filter((n) => n.length >= 7);
@@ -4479,15 +5831,21 @@ export async function handleIncomingWhatsappCommand(params: {
       if (matched) targetJids.add(matched.id);
     }
     for (const part of restParts) {
+      if (part.startsWith('@')) {
+        const matched = meta.participants.find((p) => isParticipantMatch(p, part));
+        if (matched) targetJids.add(matched.id);
+      }
       const cleanNum = normalizeWaPhone(part);
-      if (cleanNum.length >= 7) {
-        const matched = meta.participants.find((p) => isParticipantMatch(p, `${cleanNum}@s.whatsapp.net`));
+      if (cleanNum.length >= 5) {
+        const matched = meta.participants.find(
+          (p) => isParticipantMatch(p, cleanNum) || isParticipantMatch(p, `${cleanNum}@s.whatsapp.net`),
+        );
         if (matched) targetJids.add(matched.id);
       }
     }
 
     if (targetJids.size === 0) {
-      await sendText(waJid, `Tag (@user), balas pesan target, atau ketik nomor target.\nContoh: ${cmd} @member`);
+      await sendText(waJid, `Tag (@user), balas pesan target, atau ketik nomor/ID target.\nContoh: ${cmd} @member`);
       return 'failed';
     }
 
@@ -4506,7 +5864,7 @@ export async function handleIncomingWhatsappCommand(params: {
           ? `Berhasil menaikkan ${targets.length} anggota menjadi Admin di ${meta.subject}.`
           : `Berhasil menurunkan status Admin dari ${targets.length} anggota di ${meta.subject}.`,
       );
-      store.addLog('INFO', `WA_GROUP_${action.toUpperCase()}`, `${action} ${targets.length} in ${meta.subject} by +${waPhone}`);
+      store.addLog('INFO', `${platform === 'telegram' ? 'TG' : 'WA'}_GROUP_${action.toUpperCase()}`, `${action} ${targets.length} in ${meta.subject} by ${formatUserId(waPhone)}`);
       return 'success';
     } catch (err) {
       await sendText(
@@ -4519,7 +5877,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
   if (cmd === '.linkgc' || cmd === '.revoke') {
     if (!isGroup || !getGroupMetadata || !getGroupInviteCode || !revokeGroupInviteCode) {
-      await sendText(waJid, `Perintah ${cmd} hanya dapat digunakan di dalam grup WhatsApp.`);
+      await sendText(waJid, `Perintah ${cmd} hanya dapat digunakan di dalam grup ${platformLabel}.`);
       return 'failed';
     }
     const meta = await getGroupMetadata();
@@ -4545,11 +5903,12 @@ export async function handleIncomingWhatsappCommand(params: {
 
     try {
       const code = cmd === '.revoke' ? await revokeGroupInviteCode() : await getGroupInviteCode();
+      const inviteUrl = /^https?:\/\//i.test(code) ? code : `https://chat.whatsapp.com/${code}`;
       await sendButtons(waJid, {
         title: cmd === '.revoke' ? 'LINK GRUP DIRESET' : 'LINK UNDANGAN GRUP',
         body: [
           `┌─❖ ${meta.subject}`,
-          `│ Link : https://chat.whatsapp.com/${code}`,
+          `│ Link : ${inviteUrl}`,
           ...(cmd === '.revoke' ? ['│ Status: Link lama sudah dinonaktifkan.'] : []),
           '└─────────────────────',
         ].join('\n'),
@@ -4605,6 +5964,458 @@ export async function handleIncomingWhatsappCommand(params: {
       );
       return 'failed';
     }
+  }
+
+  if (cmd === '.ytmeta' || cmd === '.meta' || cmd === '.ytinfo') {
+    const rawCandidate =
+      rawText.replace(/^\.(ytmeta|meta|ytinfo)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!rawCandidate) {
+      await sendButtons(waJid, {
+        title: 'CEK METADATA & LINK AKTIF (.ytmeta)',
+        body: [
+          '┌─❖ METADATA YOUTUBE & TIKTOK TERBARU',
+          '│ ▸ .ytmeta <link youtube/tiktok atau judul lagu>',
+          '│ ▸ Mengambil judul, channel, durasi, views, tanggal upload,',
+          '│   link watch + youtu.be, serta mengecek link stream aktif.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.ytterbaru', text: 'Cari YT Terbaru' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    }
+
+    const firstUrl = extractUrls(rawCandidate)[0] || '';
+    if (firstUrl) {
+      const check = validatePlatformMediaUrl(firstUrl);
+      if (check.valid && check.platform === 'tiktok') {
+        try {
+          const tt = await resolveTikTokMedia(check.url);
+          const thumbBuf = await fetchSafeImageBuffer(tt.thumbnailUrl);
+          await sendButtons(waJid, {
+            title: 'METADATA TIKTOK AKTIF',
+            body: [
+              '┌─❖ TIKTOK METADATA & LINK WORK',
+              `│ Judul   : ${tt.title}`,
+              `│ Pembuat : ${tt.author}`,
+              `│ Provider: ${tt.provider}`,
+              `│ Video   : ${tt.videoUrl ? '✅ Aktif' : '❌ Tidak ada'}`,
+              `│ Audio   : ${tt.audioUrl ? '✅ Aktif' : '❌ Tidak ada'}`,
+              `│ Link    : ${check.url}`,
+              '└─────────────────────',
+            ].join('\n'),
+            imageBuffer: thumbBuf,
+            buttons: [
+              { id: `.tt ${check.url}`, text: 'Download Video' },
+              { id: `.ttmp3 ${check.url}`, text: 'Download MP3' },
+              { id: `.upload ${check.url}`, text: 'Upload Roblox' },
+            ],
+          });
+          return 'success';
+        } catch (err) {
+          await sendText(
+            waJid,
+            `Gagal mengambil metadata TikTok: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+          );
+          return 'failed';
+        }
+      }
+    }
+
+    try {
+      const verified = await verifyYoutubeWorkingLinks(firstUrl || rawCandidate);
+      const { meta } = verified;
+      const thumbBuf = await fetchSafeImageBuffer(meta.thumbnailUrl);
+      const lines = [
+        '┌─❖ METADATA YOUTUBE TERBARU & VERIFIKASI LINK',
+        `│ Judul     : ${meta.title}`,
+        `│ Channel   : ${meta.channel}`,
+        `│ Durasi    : ${meta.durationText}`,
+        `│ Views     : ${meta.viewsText}`,
+        ...(meta.publishedText ? [`│ Diupload  : ${meta.publishedText}`] : []),
+        `│ Sumber    : ${meta.metadataSource}`,
+        `│ Link Full : ${verified.watchOk ? '✅' : '⚠️'} ${meta.youtubeUrl}`,
+        `│ Shortlink : ${verified.watchOk ? '✅' : '⚠️'} ${meta.shortUrl}`,
+        `│ Thumbnail : ${verified.thumbnailOk ? '✅' : '⚠️'} ${meta.thumbnailUrl}`,
+        `│ Audio API : ${verified.streamOk ? `✅ WORK (${verified.provider || 'MP3'})` : `⚠️ ${verified.streamError || 'Tidak tersedia'}`}`,
+        ...(verified.streamOk && verified.streamUrl
+          ? [`│ Link MP3  : ${verified.streamUrl}`]
+          : []),
+        '└─────────────────────',
+      ];
+
+      await sendButtons(waJid, {
+        title: 'METADATA YOUTUBE TERBARU',
+        subtitle: `${meta.channel} · ${meta.durationText}`,
+        body: lines.join('\n'),
+        imageBuffer: thumbBuf,
+        buttons: [
+          { id: `.ytmp3 ${meta.youtubeUrl}`, text: 'Download MP3' },
+          { id: `.upload ${meta.youtubeUrl}`, text: 'Upload Roblox' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `Gagal mengambil metadata YouTube: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+      );
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.ytsearch' || cmd === '.yts' || cmd === '.ytterbaru') {
+    const rawQuery =
+      rawText.replace(/^\.(ytsearch|yts|ytterbaru)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!rawQuery) {
+      await sendButtons(waJid, {
+        title: 'PENCARIAN YOUTUBE TERBARU (.ytsearch)',
+        body: [
+          '┌─❖ CARI VIDEO / LAGU YOUTUBE',
+          '│ ▸ .ytsearch <kata kunci>  — Relevansi terbaik',
+          '│ ▸ .ytterbaru <kata kunci> — Diurutkan paling baru rilis',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    const sortByLatest = cmd === '.ytterbaru' || /^terbaru\s+/i.test(rawQuery);
+    const cleanQuery = sortByLatest && /^terbaru\s+/i.test(rawQuery)
+      ? rawQuery.replace(/^terbaru\s+/i, '').trim()
+      : rawQuery;
+
+    try {
+      const results = await searchYoutubeMetadataCandidates(cleanQuery, 5, {
+        sortByLatest,
+      });
+      const lines = [
+        `┌─❖ HASIL PENCARIAN YOUTUBE${sortByLatest ? ' TERBARU' : ''} (${results.length})`,
+        `│ Kata Kunci: ${cleanQuery}`,
+        '│',
+        ...results.flatMap((r, i) => [
+          `│ ${i + 1}. *${r.title}*`,
+          `│    ↳ ${r.channel} · ${r.durationText} · ${r.viewsText}${r.publishedText ? ` · ${r.publishedText}` : ''}`,
+          `│    ↳ ${r.shortUrl}`,
+        ]),
+        '└─────────────────────',
+        '💡 Gunakan *.ytmp3 <link>* atau *.ytmeta <link>* untuk unduh & cek stream.',
+      ];
+
+      await sendButtons(waJid, {
+        title: sortByLatest ? 'YOUTUBE TERBARU' : 'HASIL PENCARIAN YOUTUBE',
+        body: lines.join('\n'),
+        buttons: results[0]
+          ? [
+              { id: `.ytmp3 ${results[0].youtubeUrl}`, text: 'Download #1 MP3' },
+              { id: `.ytmeta ${results[0].youtubeUrl}`, text: 'Cek Meta #1' },
+              { id: `.upload ${results[0].youtubeUrl}`, text: 'Upload #1' },
+            ]
+          : [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `Pencarian YouTube gagal: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+      );
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.lyrics' || cmd === '.lirik') {
+    const query = rawText.replace(/^\.(lyrics|lirik)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!query) {
+      await sendButtons(waJid, {
+        title: 'CARI LIRIK LAGU (.lyrics)',
+        body: [
+          '┌─❖ PENCARI LIRIK LAGU',
+          '│ ▸ .lyrics <judul lagu atau penyanyi>',
+          '│ ▸ Contoh: .lyrics Denny Caknan Kartonyono Medot Janji',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const endpoint = `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`;
+      const resp = await fetch(endpoint, {
+        headers: { accept: 'application/json', 'user-agent': 'BAXDEV-Bot/1.0' },
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        throw new Error(`Server lirik mengembalikan HTTP ${resp.status}`);
+      }
+      const items = (await resp.json()) as Array<{
+        trackName?: string;
+        artistName?: string;
+        albumName?: string;
+        plainLyrics?: string;
+        syncedLyrics?: string;
+      }>;
+      const pick = (Array.isArray(items) ? items : []).find(
+        (item) => (item.plainLyrics && item.plainLyrics.trim()) || (item.syncedLyrics && item.syncedLyrics.trim()),
+      );
+      if (!pick) {
+        await sendText(waJid, `Lirik lagu tidak ditemukan untuk "${query}".`);
+        return 'failed';
+      }
+
+      const rawLyrics = (
+        pick.plainLyrics?.trim() ||
+        pick.syncedLyrics?.replace(/\[\d{2}:\d{2}(?:\.\d+)?\]\s*/g, '').trim() ||
+        ''
+      ).slice(0, 3500);
+
+      await sendButtons(waJid, {
+        title: `${pick.trackName || query} · LIRIK`,
+        subtitle: pick.artistName || 'Artis tidak diketahui',
+        body: [
+          `🎵 *${pick.trackName || query}*`,
+          `🎤 ${pick.artistName || '-'}${pick.albumName ? ` · 💿 ${pick.albumName}` : ''}`,
+          '',
+          rawLyrics,
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `Gagal mencari lirik: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+      );
+      return 'failed';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (cmd === '.short' || cmd === '.tinyurl') {
+    const candidate = rawText.replace(/^\.(short|tinyurl)\b/i, '').trim() || quotedText?.trim() || '';
+    const extracted = extractUrls(candidate)[0] || candidate;
+    if (!extracted || !/^https?:\/\//i.test(extracted)) {
+      await sendButtons(waJid, {
+        title: 'SHORTLINK URL (.short)',
+        body: [
+          '┌─❖ PERSINGKAT TAUTAN VIA TINYURL',
+          '│ ▸ .short <https://link-panjang-anda.com/...>',
+          '│ ▸ Bisa juga reply pesan berisi link dengan .short',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    let safeTarget = '';
+    try {
+      safeTarget = validateExternalDownloadUrl(extracted);
+    } catch (err) {
+      await sendText(
+        waJid,
+        `URL tidak valid atau tidak diizinkan: ${err instanceof Error ? err.message : 'URL ditolak'}`,
+      );
+      return 'failed';
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const resp = await fetch(
+        `https://tinyurl.com/api-create.php?url=${encodeURIComponent(safeTarget)}`,
+        { signal: controller.signal },
+      );
+      const shortUrl = (await resp.text()).trim();
+      if (!resp.ok || !/^https?:\/\/tinyurl\.com\//i.test(shortUrl)) {
+        throw new Error(`TinyURL error (HTTP ${resp.status})`);
+      }
+
+      await sendButtons(waJid, {
+        title: 'SHORTLINK BERHASIL DIBUAT',
+        body: [
+          '┌─❖ TINYURL SHORTENER',
+          `│ Link Asli : ${safeTarget}`,
+          `│ Shortlink : ${shortUrl}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `Gagal membuat shortlink: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+      );
+      return 'failed';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (cmd === '.tr' || cmd === '.translate') {
+    const rawBody = rawText.replace(/^\.(tr|translate)\b/i, '').trim();
+    const tokens = rawBody ? rawBody.split(/\s+/) : [];
+    let targetLang = 'id';
+    let sourceText = rawBody;
+
+    if (tokens.length >= 1 && /^[a-z]{2}(?:-[a-z]{2})?$/i.test(tokens[0])) {
+      targetLang = tokens[0].toLowerCase();
+      sourceText = rawBody.slice(tokens[0].length).trim();
+    }
+    if (!sourceText && quotedText?.trim()) {
+      sourceText = quotedText.trim();
+    }
+
+    if (!sourceText) {
+      await sendButtons(waJid, {
+        title: 'TERJEMAHKAN TEKS (.tr)',
+        body: [
+          '┌─❖ GOOGLE TRANSLATE CEPAT',
+          '│ ▸ .tr <kode_bahasa> <teks>',
+          '│ ▸ Contoh: .tr en Selamat pagi semua!',
+          '│ ▸ Contoh default (ke Indonesia): .tr Hello world',
+          '│ ▸ Atau reply pesan teks dengan: .tr id / .tr en / .tr ja',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const endpoint = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(sourceText.slice(0, 2500))}`;
+      const resp = await fetch(endpoint, { signal: controller.signal });
+      if (!resp.ok) {
+        throw new Error(`Translate API HTTP ${resp.status}`);
+      }
+      const data = (await resp.json()) as [Array<[string, string]>, unknown, string];
+      const translated = Array.isArray(data?.[0])
+        ? data[0].map((part) => part?.[0] || '').join('')
+        : '';
+      const detectedLang = typeof data?.[2] === 'string' ? data[2] : 'auto';
+      if (!translated.trim()) {
+        throw new Error('Hasil terjemahan kosong');
+      }
+
+      await sendButtons(waJid, {
+        title: `TRANSLATE (${detectedLang.toUpperCase()} → ${targetLang.toUpperCase()})`,
+        body: [
+          '┌─❖ HASIL TERJEMAHAN',
+          `│ Dari : ${detectedLang.toUpperCase()}`,
+          `│ Ke   : ${targetLang.toUpperCase()}`,
+          '└─────────────────────',
+          '',
+          translated.trim(),
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `Gagal menerjemahkan teks: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+      );
+      return 'failed';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (cmd === '.cut' || cmd === '.potong') {
+    const startSec = restParts[0] ? parseTimestampToSeconds(restParts[0]) : null;
+    const rawEndSec = restParts[1] ? parseTimestampToSeconds(restParts[1]) : undefined;
+
+    if (startSec === null || (restParts[1] && rawEndSec === null)) {
+      await sendButtons(waJid, {
+        title: 'POTONG AUDIO / VIDEO (.cut)',
+        body: [
+          '┌─❖ AUDIO CUTTER FFmpeg (.cut)',
+          '│ ▸ Reply audio/VN/video lalu ketik:',
+          '│   • .cut 00:15 00:45  (dari detik 15 sampai 45)',
+          '│   • .cut 10 35       (dari detik 10 sampai 35)',
+          '│   • .cut 01:00       (dari menit 1 sampai selesai)',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    const endSec = rawEndSec ?? undefined;
+    if (endSec !== undefined && endSec <= startSec) {
+      await sendText(waJid, 'Waktu akhir harus lebih besar dari waktu mulai (contoh: .cut 00:10 00:40).');
+      return 'failed';
+    }
+
+    let mediaBuf: Buffer | null = null;
+    if (getAudioBuffer) mediaBuf = await getAudioBuffer();
+    if (!mediaBuf && getVideoBuffer) mediaBuf = await getVideoBuffer();
+    if (!mediaBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared && (shared.kind === 'audio' || shared.kind === 'video' || shared.kind === 'document')) {
+        mediaBuf = shared.buffer;
+      }
+    }
+
+    if (!mediaBuf) {
+      await sendText(waJid, 'Reply atau kirim audio/VN/video yang ingin dipotong dengan perintah *.cut <awal> [akhir]*.');
+      return 'failed';
+    }
+
+    try {
+      const trimmed = await trimAudioBuffer(mediaBuf, startSec, endSec ?? undefined, 35);
+      const outName = `cut_${Math.floor(startSec)}s.mp3`;
+      if (sendAudio) {
+        await sendAudio(waJid, trimmed.buffer, 'audio/mpeg', outName, false);
+      } else {
+        await sendDocument(
+          waJid,
+          trimmed.buffer,
+          outName,
+          'audio/mpeg',
+          `Audio dipotong (${restParts[0]}${restParts[1] ? ` → ${restParts[1]}` : ''}, durasi ${trimmed.durationSec}s)`,
+        );
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `Gagal memotong audio: ${err instanceof Error ? err.message : 'kesalahan FFmpeg'}`,
+      );
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.afk') {
+    const reason = rawText.replace(/^\.afk\b/i, '').trim() || 'Sedang ada urusan sebentar';
+    const displayName = senderName || formatUserId(waPhone);
+    afkUsers.set(waPhone, {
+      reason: reason.slice(0, 200),
+      since: Date.now(),
+      name: displayName,
+    });
+    await sendButtons(waJid, {
+      title: 'MODE AFK DIAKTIFKAN',
+      body: [
+        '┌─❖ STATUS AFK AKTIF',
+        `│ Pengguna : ${displayName}`,
+        `│ Alasan   : ${reason.slice(0, 200)}`,
+        '│ Info     : Bot akan memberi tahu otomatis jika ada yang mention/reply Anda.',
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [{ id: '.menu', text: 'Menu Utama' }],
+    });
+    return 'success';
   }
 
   if (cmd === '.owner') {

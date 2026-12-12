@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { verifyFfmpegAvailable } from './src/server/audio/ffmpeg.js';
+import { normalizePrayerTimezone, searchPrayerCities } from './src/server/bot/prayer.js';
+import { telegramBot } from './src/server/bot/telegram.js';
 import { whatsappBot } from './src/server/bot/whatsapp.js';
 import { firestoreMirror } from './src/server/database/firestoreMirror.js';
 import { normalizeWaPhone, store } from './src/server/database/store.js';
@@ -57,17 +59,25 @@ async function startServer(): Promise<void> {
   // Public Health Endpoint for Cloud Run / AI Studio
   app.get('/api/health', (_req, res) => {
     const session = store.getSessionInfo();
+    const tg = store.getTelegramSessionInfo();
     res.json({
       ok: true,
-      service: 'BAXDEV WA MUSIC UPLOADER',
+      service: 'BAXDEV WA & TELEGRAM MUSIC UPLOADER',
       environment: NODE_ENV,
       uptimeSec: Math.floor((Date.now() - bootTime) / 1000),
       ffmpeg: ffmpegStatus,
       whatsappStatus: session.status,
+      telegramStatus: tg.status,
+      telegramBotUsername: tg.botUsername,
+      autoReconnectEveryMin: 30,
+      nextReconnectAt: session.nextReconnectAt || null,
+      lastAutoReconnectAt: session.lastAutoReconnectAt || null,
+      telegramNextReconnectAt: tg.nextReconnectAt || null,
       envConfigured: {
         theresavApiKey: Boolean(store.getTheresavApiKey()),
         sessionEncryptionKey: hasConfiguredEncryptionKey(),
         customYtBackend: Boolean(process.env.YT_BACKEND_URL?.trim() || store.getSettings().ytBackendUrl?.trim()),
+        telegramBotToken: Boolean(store.getTelegramBotToken()),
       },
       storage: store.getServerStorageStatus(),
     });
@@ -199,6 +209,9 @@ async function startServer(): Promise<void> {
       if (store.hasBaileysCreds() && store.getSessionInfo().status === 'DISCONNECTED') {
         void whatsappBot.autoRestoreIfRegistered();
       }
+      if (store.getTelegramBotToken() && store.getTelegramSessionInfo().status === 'DISCONNECTED') {
+        void telegramBot.autoStartIfConfigured();
+      }
       res.json({ ok: true, restored, hasBaileysCreds: store.hasBaileysCreds() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed' });
@@ -223,6 +236,9 @@ async function startServer(): Promise<void> {
       if (store.hasBaileysCreds() && store.getSessionInfo().status === 'DISCONNECTED') {
         void whatsappBot.autoRestoreIfRegistered();
       }
+      if (store.getTelegramBotToken() && store.getTelegramSessionInfo().status === 'DISCONNECTED') {
+        void telegramBot.autoStartIfConfigured();
+      }
       res.json({ ok: true, restored, hasBaileysCreds: store.hasBaileysCreds() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Encrypted restore failed' });
@@ -242,6 +258,31 @@ async function startServer(): Promise<void> {
       res.json({ ok: true, vip: record });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to add VIP' });
+    }
+  });
+
+  app.post('/api/vip/batch', requireAdminAuth, (req, res) => {
+    try {
+      const rawPhones = req.body?.phones;
+      const phoneList: string[] = Array.isArray(rawPhones)
+        ? rawPhones.map((v: unknown) => String(v))
+        : String(rawPhones || '')
+            .split(/[\s,;]+/)
+            .filter(Boolean);
+      const daysRaw = req.body?.days;
+      const days =
+        daysRaw === 0 || daysRaw === '0' || daysRaw === null || daysRaw === '' || daysRaw === undefined
+          ? 0
+          : Math.max(1, Number.parseInt(String(daysRaw), 10) || 30);
+      const result = store.addVipBatch(phoneList, days, 'dashboard-admin', 100);
+      store.addLog(
+        'INFO',
+        'VIP_ADMIN_BATCH',
+        `Dashboard batch added ${result.added.length} VIP(s) (${days === 0 ? 'permanent' : `${days}d`})`,
+      );
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to add VIP batch' });
     }
   });
 
@@ -291,8 +332,7 @@ async function startServer(): Promise<void> {
     rateLimit(60_000, 10),
     async (_req, res) => {
       try {
-        const currentPhone = store.getSessionInfo().phoneNumber;
-        const session = await whatsappBot.connect(currentPhone, false);
+        const session = await whatsappBot.reconnectNow('dashboard');
         res.json({ ok: true, session });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Reconnect failed' });
@@ -312,6 +352,56 @@ async function startServer(): Promise<void> {
         res.json({ ok: true, session });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Restart failed' });
+      }
+    },
+  );
+
+  // Telegram Bot Connection & 24/7 Lifecycle Controls
+  app.post(
+    '/api/telegram/connect',
+    requireAdminAuth,
+    rateLimit(60_000, 15),
+    async (req, res) => {
+      try {
+        const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+        if (typeof req.body?.ownerIds === 'string') {
+          store.updateSettings({
+            telegramOwnerIds: req.body.ownerIds.trim().slice(0, 256),
+          });
+        }
+        const telegram = await telegramBot.connect(token || undefined, true);
+        res.json({ ok: true, telegram, settings: store.getSettings() });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Gagal menghubungkan bot Telegram',
+        });
+      }
+    },
+  );
+
+  app.post('/api/telegram/disconnect', requireAdminAuth, async (req, res) => {
+    try {
+      const clearToken = Boolean(req.body?.clearToken);
+      const telegram = await telegramBot.disconnect();
+      if (clearToken) {
+        store.setProviderSecrets({ clearTelegramBotToken: true });
+      }
+      res.json({ ok: true, telegram: store.getTelegramSessionInfo(), settings: store.getSettings() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Disconnect Telegram gagal' });
+    }
+  });
+
+  app.post(
+    '/api/telegram/reconnect',
+    requireAdminAuth,
+    rateLimit(60_000, 10),
+    async (_req, res) => {
+      try {
+        const telegram = await telegramBot.reconnectNow('dashboard');
+        res.json({ ok: true, telegram });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Reconnect Telegram gagal' });
       }
     },
   );
@@ -507,13 +597,13 @@ async function startServer(): Promise<void> {
   app.post(
     '/api/upload/resolve-preview',
     requireAdminAuth,
-    rateLimit(60_000, 15),
+    rateLimit(60_000, 60),
     async (req, res) => {
       try {
         const urls: string[] = Array.isArray(req.body?.urls)
           ? req.body.urls.map((v: unknown) => String(v))
           : [];
-        const maxLinks = store.getSettings().maxLinksPerBatch || 20;
+        const maxLinks = 100;
         const uniqueUrls: string[] = Array.from(
           new Set(urls.map((u) => u.trim()).filter(Boolean)),
         ).slice(0, maxLinks);
@@ -523,47 +613,67 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        const resolvedTracks = await Promise.all(
-          uniqueUrls.map(async (rawUrl, idx) => {
-            const check = validatePlatformMediaUrl(rawUrl);
-            if (!check.valid) {
-              return {
-                index: idx + 1,
-                sourceUrl: rawUrl,
-                valid: false,
-                error: check.reason,
-              };
-            }
-            try {
-              if (check.platform === 'youtube') {
-                const info = await resolveYoutubeAudio(check.url);
-                return {
+        const resolvedTracks: Array<{
+          index: number;
+          sourceUrl: string;
+          platform?: 'youtube' | 'tiktok';
+          title?: string;
+          provider?: string;
+          valid: boolean;
+          error?: string;
+          warning?: string;
+        }> = new Array(uniqueUrls.length);
+
+        let cursor = 0;
+        const concurrency = Math.min(10, uniqueUrls.length);
+        await Promise.all(
+          Array.from({ length: concurrency }, async () => {
+            while (cursor < uniqueUrls.length) {
+              const idx = cursor;
+              cursor += 1;
+              const rawUrl = uniqueUrls[idx];
+              const check = validatePlatformMediaUrl(rawUrl);
+              if (!check.valid) {
+                resolvedTracks[idx] = {
+                  index: idx + 1,
+                  sourceUrl: rawUrl,
+                  valid: false,
+                  error: check.reason,
+                };
+                continue;
+              }
+              try {
+                if (check.platform === 'youtube') {
+                  const info = await resolveYoutubeAudio(check.url);
+                  resolvedTracks[idx] = {
+                    index: idx + 1,
+                    sourceUrl: check.url,
+                    platform: check.platform,
+                    title: info.title,
+                    provider: info.provider,
+                    valid: true,
+                  };
+                } else {
+                  const info = await resolveTikTokAudio(check.url);
+                  resolvedTracks[idx] = {
+                    index: idx + 1,
+                    sourceUrl: check.url,
+                    platform: check.platform,
+                    title: info.title,
+                    provider: info.provider,
+                    valid: true,
+                  };
+                }
+              } catch (err) {
+                resolvedTracks[idx] = {
                   index: idx + 1,
                   sourceUrl: check.url,
                   platform: check.platform,
-                  title: info.title,
-                  provider: info.provider,
+                  title: `${check.platform.toUpperCase()} Track ${idx + 1}`,
                   valid: true,
+                  warning: err instanceof Error ? err.message : 'Preview resolution deferred',
                 };
               }
-              const info = await resolveTikTokAudio(check.url);
-              return {
-                index: idx + 1,
-                sourceUrl: check.url,
-                platform: check.platform,
-                title: info.title,
-                provider: info.provider,
-                valid: true,
-              };
-            } catch (err) {
-              return {
-                index: idx + 1,
-                sourceUrl: check.url,
-                platform: check.platform,
-                title: `${check.platform.toUpperCase()} Track ${idx + 1}`,
-                valid: true,
-                warning: err instanceof Error ? err.message : 'Preview resolution deferred',
-              };
             }
           }),
         );
@@ -578,7 +688,7 @@ async function startServer(): Promise<void> {
   app.post(
     '/api/upload/batch',
     requireAdminAuth,
-    rateLimit(60_000, 10),
+    rateLimit(60_000, 60),
     async (req: AuthedRequest, res) => {
       try {
         const waPhone = String(req.body?.waPhone || '').replace(/\D/g, '');
@@ -614,6 +724,7 @@ async function startServer(): Promise<void> {
         const batch = await enqueueUploadBatch({
           waPhone,
           ownerId: req.user?.uid || user.ownerId,
+          allowMax100: true,
           tracks,
         });
 
@@ -645,7 +756,7 @@ async function startServer(): Promise<void> {
 
   app.patch('/api/settings', requireAdminAuth, (req, res) => {
     const body = req.body || {};
-    const maxLinksPerBatch = Math.min(20, Math.max(1, Number(body.maxLinksPerBatch || 20)));
+    const maxLinksPerBatch = Math.min(100, Math.max(1, Number(body.maxLinksPerBatch || 20)));
     const maxConcurrentConversions = Math.min(4, Math.max(1, Number(body.maxConcurrentConversions || 2)));
     const maxAudioDurationSec = Math.min(1200, Math.max(30, Number(body.maxAudioDurationSec || 420)));
     const maxFileSizeMb = Math.min(50, Math.max(1, Number(body.maxFileSizeMb || 20)));
@@ -658,6 +769,7 @@ async function startServer(): Promise<void> {
     const robloxDescription = String(body.robloxDescription || 'Uploaded via BAXDEV WA Music Uploader').slice(0, 256);
     const xyloServers = String(body.xyloServers || 'server1,server2,server3').slice(0, 128);
     const ytBackendUrl = String(body.ytBackendUrl || '').trim().slice(0, 256);
+    const ucCloudUrl = String(body.ucCloudUrl || '').trim().slice(0, 256);
 
     if (body.clearTheresavApiKey) {
       store.setProviderSecrets({ clearTheresavApiKey: true });
@@ -682,6 +794,52 @@ async function startServer(): Promise<void> {
       });
     }
 
+    if (body.clearUcCloudCookie) {
+      store.setProviderSecrets({ clearUcCloudCookie: true });
+    } else if (typeof body.ucCloudCookie === 'string' && body.ucCloudCookie.trim()) {
+      store.setProviderSecrets({ ucCloudCookie: body.ucCloudCookie.trim() });
+    }
+
+    let telegramTokenUpdated = false;
+    if (body.clearTelegramBotToken) {
+      void telegramBot.disconnect();
+      store.setProviderSecrets({ clearTelegramBotToken: true });
+    } else if (typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()) {
+      store.setProviderSecrets({ telegramBotToken: body.telegramBotToken.trim() });
+      telegramTokenUpdated = true;
+    }
+
+    const telegramOwnerIds =
+      typeof body.telegramOwnerIds === 'string'
+        ? body.telegramOwnerIds.trim().slice(0, 256)
+        : store.getSettings().telegramOwnerIds || '';
+    const telegramAutoStart =
+      typeof body.telegramAutoStart === 'boolean'
+        ? body.telegramAutoStart
+        : store.getSettings().telegramAutoStart !== false;
+
+    const prayerEnabled =
+      typeof body.prayerEnabled === 'boolean'
+        ? body.prayerEnabled
+        : store.getSettings().prayerEnabled !== false;
+    const prayerCityId = String(body.prayerCityId || store.getSettings().prayerCityId || '1301')
+      .trim()
+      .slice(0, 32);
+    const prayerCityName = String(
+      body.prayerCityName || store.getSettings().prayerCityName || 'KOTA JAKARTA',
+    )
+      .trim()
+      .slice(0, 80);
+    const prayerTimezone = normalizePrayerTimezone(
+      typeof body.prayerTimezone === 'string'
+        ? body.prayerTimezone
+        : store.getSettings().prayerTimezone,
+    );
+    const prayerTarget =
+      body.prayerTarget === 'all' || body.prayerTarget === 'groups'
+        ? body.prayerTarget
+        : store.getSettings().prayerTarget || 'groups';
+
     const updated = store.updateSettings({
       maxLinksPerBatch,
       maxConcurrentConversions,
@@ -693,8 +851,41 @@ async function startServer(): Promise<void> {
       robloxDescription,
       xyloServers,
       ytBackendUrl,
+      ucCloudUrl,
+      telegramOwnerIds,
+      telegramAutoStart,
+      prayerEnabled,
+      prayerCityId,
+      prayerCityName,
+      prayerTimezone,
+      prayerTarget,
     });
-    res.json({ ok: true, settings: updated, storage: store.getServerStorageStatus() });
+
+    if (telegramTokenUpdated && telegramAutoStart) {
+      void telegramBot.connect(undefined, true).catch(() => {});
+    }
+
+    res.json({
+      ok: true,
+      settings: updated,
+      telegram: store.getTelegramSessionInfo(),
+      storage: store.getServerStorageStatus(),
+    });
+  });
+
+  app.get('/api/prayer/cities', requireAdminAuth, async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const cities = await searchPrayerCities(q);
+    res.json({ ok: true, cities });
+  });
+
+  app.post('/api/prayer/test', requireAdminAuth, rateLimit(60_000, 10), async (_req, res) => {
+    try {
+      const result = await whatsappBot.sendPrayerAnnouncementNow({ test: true });
+      res.json({ ok: true, result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Test prayer announcement failed' });
+    }
   });
 
   app.delete('/api/logs', requireAdminAuth, (_req, res) => {
@@ -758,23 +949,28 @@ async function startServer(): Promise<void> {
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    store.addLog('INFO', 'SERVER', `BAXDEV WA MUSIC UPLOADER listening on port ${PORT} (${NODE_ENV})`);
+    store.addLog('INFO', 'SERVER', `BAXDEV WA & TELEGRAM MUSIC UPLOADER listening on port ${PORT} (${NODE_ENV})`);
     void whatsappBot.autoRestoreIfRegistered();
+    void telegramBot.autoStartIfConfigured();
     void resumePendingRobloxOperations();
   });
 
-  // Lightweight self-health heartbeat to keep timers/event loop warm while container is active
+  // 24/7 Keep-alive heartbeat (local + optional external URL) so bot timers & socket stay active without browser open
   const selfKeepAliveTimer = setInterval(() => {
     void fetch(`http://127.0.0.1:${PORT}/api/health`).catch(() => {});
-  }, 4 * 60_000);
-  if (typeof selfKeepAliveTimer.unref === 'function') {
-    selfKeepAliveTimer.unref();
-  }
+    const externalUrl = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+    if (externalUrl && /^https?:\/\//i.test(externalUrl)) {
+      void fetch(`${externalUrl}/api/health`).catch(() => {});
+    }
+  }, 2 * 60_000);
 
   const gracefulShutdown = async (signal: string) => {
     clearInterval(selfKeepAliveTimer);
-    store.addLog('WARN', 'LIFECYCLE', `Received ${signal}. Shutting down WhatsApp socket and persisting state...`);
-    await whatsappBot.shutdownGracefully();
+    store.addLog('WARN', 'LIFECYCLE', `Received ${signal}. Shutting down WhatsApp & Telegram bots and persisting state...`);
+    await Promise.allSettled([
+      whatsappBot.shutdownGracefully(),
+      telegramBot.shutdownGracefully(),
+    ]);
     server.close(() => {
       process.exit(0);
     });

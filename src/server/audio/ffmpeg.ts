@@ -141,42 +141,64 @@ export async function downloadToTempFile(params: {
     throw new Error('No audio source URL or buffer provided');
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45_000);
+  const browserUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-  try {
-    const resp = await fetch(params.url, {
-      method: 'GET',
-      headers: { 'user-agent': 'BAXDEV-WA-Uploader/1.0' },
-      signal: controller.signal,
-    });
-    if (!resp.ok) {
-      throw new Error(`Failed to download audio stream (HTTP ${resp.status})`);
-    }
-    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-    if (contentType.includes('text/html')) {
-      throw new Error('Download URL returned HTML page instead of audio stream');
-    }
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45_000);
+    try {
+      const resp = await fetch(params.url, {
+        method: 'GET',
+        headers: {
+          'user-agent': browserUa,
+          accept: '*/*',
+        },
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        if (attempt < 2 && (resp.status === 403 || resp.status === 429 || resp.status >= 500)) {
+          await new Promise((r) => setTimeout(r, 900));
+          continue;
+        }
+        throw new Error(`Failed to download audio stream (HTTP ${resp.status})`);
+      }
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html') || contentType.includes('text/plain')) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 900));
+          continue;
+        }
+        throw new Error('Download URL returned HTML/text page instead of audio stream');
+      }
 
-    const contentLength = Number(resp.headers.get('content-length') || 0);
-    if (contentLength > maxBytes) {
-      throw new Error(`Remote audio file (${Math.round(contentLength / 1048576)} MB) exceeds limit (${params.maxSizeMb} MB)`);
-    }
+      const contentLength = Number(resp.headers.get('content-length') || 0);
+      if (contentLength > maxBytes) {
+        throw new Error(`Remote audio file (${Math.round(contentLength / 1048576)} MB) exceeds limit (${params.maxSizeMb} MB)`);
+      }
 
-    const arrayBuf = await resp.arrayBuffer();
-    const buf = Buffer.from(arrayBuf);
-    if (buf.length < 1024) {
-      throw new Error('Downloaded audio file is empty or corrupt');
-    }
-    if (buf.length > maxBytes) {
-      throw new Error(`Downloaded audio exceeds max size limit (${params.maxSizeMb} MB)`);
-    }
+      const arrayBuf = await resp.arrayBuffer();
+      const buf = Buffer.from(arrayBuf);
+      if (buf.length < 1024) {
+        throw new Error('Downloaded audio file is empty or corrupt');
+      }
+      if (buf.length > maxBytes) {
+        throw new Error(`Downloaded audio exceeds max size limit (${params.maxSizeMb} MB)`);
+      }
 
-    fs.writeFileSync(inputPath, buf);
-    return inputPath;
-  } finally {
-    clearTimeout(timer);
+      fs.writeFileSync(inputPath, buf);
+      return inputPath;
+    } catch (err) {
+      if (attempt < 2 && err instanceof Error && /abort|timeout|network|fetch/i.test(err.message)) {
+        await new Promise((r) => setTimeout(r, 900));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw new Error('Failed to download audio stream');
 }
 
 export async function processAudioSpeedAndEncode(params: {
@@ -442,6 +464,77 @@ export async function applyAudioEffectFilter(
       throw new Error('Output efek audio terlalu kecil atau rusak');
     }
     return out;
+  } finally {
+    for (const p of [inputPath, outputPath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
+export async function trimAudioBuffer(
+  inputBuffer: Buffer,
+  startSec: number,
+  endSec?: number,
+  maxSizeMb = 35,
+): Promise<{ buffer: Buffer; durationSec: number }> {
+  const maxBytes = maxSizeMb * 1024 * 1024;
+  if (!inputBuffer || inputBuffer.length === 0) {
+    throw new Error('Buffer audio/video kosong');
+  }
+  if (inputBuffer.length > maxBytes) {
+    throw new Error(`Ukuran media melebihi batas ${maxSizeMb} MB`);
+  }
+  if (!Number.isFinite(startSec) || startSec < 0) {
+    throw new Error('Waktu mulai potong tidak valid');
+  }
+  if (endSec !== undefined && (!Number.isFinite(endSec) || endSec <= startSec)) {
+    throw new Error('Waktu akhir harus lebih besar dari waktu mulai');
+  }
+
+  const id = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  const inputPath = safeTmpPath(`cut_in_${id}.bin`);
+  const outputPath = safeTmpPath(`cut_out_${id}.mp3`);
+
+  try {
+    fs.writeFileSync(inputPath, inputBuffer);
+    const args: string[] = ['-y', '-ss', String(startSec)];
+    if (endSec !== undefined) {
+      args.push('-to', String(endSec));
+    }
+    args.push(
+      '-i',
+      inputPath,
+      '-vn',
+      '-acodec',
+      'libmp3lame',
+      '-b:a',
+      '128k',
+      '-ac',
+      '2',
+      '-ar',
+      '44100',
+      outputPath,
+    );
+    await execFileAsync(resolveFfmpegPath(), args, { timeout: 90_000 });
+    if (!fs.existsSync(outputPath)) {
+      throw new Error('FFmpeg gagal memotong audio');
+    }
+    const out = fs.readFileSync(outputPath);
+    if (out.length < 512) {
+      throw new Error('Durasi potongan kosong atau di luar panjang media asli');
+    }
+    const probe = await probeAudioFile(outputPath).catch(() => ({
+      durationSec: endSec !== undefined ? endSec - startSec : 0,
+      codecName: 'mp3',
+      sampleRate: 44100,
+      channels: 2,
+      sizeBytes: out.length,
+    }));
+    return { buffer: out, durationSec: Math.round(probe.durationSec) };
   } finally {
     for (const p of [inputPath, outputPath]) {
       try {

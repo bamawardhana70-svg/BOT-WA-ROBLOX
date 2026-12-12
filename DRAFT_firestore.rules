@@ -161,7 +161,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['ownerId', 'maxLinksPerBatch', 'maxConcurrentConversions', 'maxAudioDurationSec', 'maxFileSizeMb', 'defaultSpeed', 'freeDailyLimit', 'botMode', 'robloxDescription', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
-        && data.maxLinksPerBatch is int && data.maxLinksPerBatch >= 1 && data.maxLinksPerBatch <= 20
+        && data.maxLinksPerBatch is int && data.maxLinksPerBatch >= 1 && data.maxLinksPerBatch <= 100
         && data.maxConcurrentConversions is int && data.maxConcurrentConversions >= 1 && data.maxConcurrentConversions <= 4
         && data.maxAudioDurationSec is int && data.maxAudioDurationSec >= 30 && data.maxAudioDurationSec <= 1200
         && data.maxFileSizeMb is int && data.maxFileSizeMb >= 1 && data.maxFileSizeMb <= 50

@@ -274,6 +274,22 @@ export const WhatsappViews: React.FC<WhatsappViewsProps> = ({
                 {new Date(session.lastHeartbeat).toLocaleTimeString()}
               </span>
             </div>
+            <div className="py-3 flex items-center justify-between">
+              <span className="text-zinc-400">24/7 Auto-Reconnect</span>
+              <span className="font-mono tabular-nums text-xs text-[#8cfe00]">
+                {session.nextReconnectAt
+                  ? `Every 30m · Next ${new Date(session.nextReconnectAt).toLocaleTimeString()}`
+                  : 'Every 30m (Active)'}
+              </span>
+            </div>
+            {session.lastAutoReconnectAt && (
+              <div className="py-3 flex items-center justify-between">
+                <span className="text-zinc-400">Last Auto-Reconnect</span>
+                <span className="font-mono tabular-nums text-xs text-zinc-300">
+                  {new Date(session.lastAutoReconnectAt).toLocaleTimeString()}
+                </span>
+              </div>
+            )}
             {session.lastDisconnectReason && (
               <div className="py-3 flex items-center justify-between gap-4">
                 <span className="text-zinc-400">Last Disconnect</span>

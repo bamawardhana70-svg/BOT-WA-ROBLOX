@@ -306,7 +306,7 @@ class FirestoreRestMirror {
 
   public syncSettings(settings: AppSettings): void {
     void this.upsertDoc('app_settings', 'global', {
-      maxLinksPerBatch: Math.min(20, Math.max(1, Math.trunc(settings.maxLinksPerBatch))),
+      maxLinksPerBatch: Math.min(100, Math.max(1, Math.trunc(settings.maxLinksPerBatch))),
       maxConcurrentConversions: Math.min(4, Math.max(1, Math.trunc(settings.maxConcurrentConversions))),
       maxAudioDurationSec: Math.min(1200, Math.max(30, Math.trunc(settings.maxAudioDurationSec))),
       maxFileSizeMb: Math.min(50, Math.max(1, Math.trunc(settings.maxFileSizeMb))),

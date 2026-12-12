@@ -12,14 +12,73 @@ export interface YoutubeTrackMetadata {
   title: string;
   channel: string;
   durationText: string;
+  durationSec?: number;
   viewsText: string;
+  publishedText?: string;
   youtubeUrl: string;
   shortUrl: string;
   thumbnailUrl: string;
   metadataSource: string;
 }
 
-const PROVIDER_TIMEOUT_MS = 18_000;
+export interface VerifiedYoutubeLinksResult {
+  meta: YoutubeTrackMetadata;
+  watchOk: boolean;
+  thumbnailOk: boolean;
+  streamOk: boolean;
+  streamUrl?: string;
+  provider?: string;
+  streamError?: string;
+}
+
+const PROVIDER_TIMEOUT_MS = 8_500;
+const METADATA_CACHE_TTL_MS = 10 * 60_000;
+const METADATA_CACHE_MAX_ENTRIES = 500;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const searchMetadataCache = new Map<string, CacheEntry<YoutubeTrackMetadata[]>>();
+const inflightSearchMap = new Map<string, Promise<YoutubeTrackMetadata[]>>();
+const underMaxDurationCache = new Map<
+  string,
+  CacheEntry<Array<YoutubeTrackMetadata & { durationSec: number }>>
+>();
+const inflightUnderMaxMap = new Map<
+  string,
+  Promise<Array<YoutubeTrackMetadata & { durationSec: number }>>
+>();
+
+function getLatestInnerTubeClientVersion(): string {
+  const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  return `2.${ymd}.00.00`;
+}
+
+function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string): T | null {
+  const hit = cache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    cache.delete(key);
+    return null;
+  }
+  // refresh LRU order
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit.value;
+}
+
+function setCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
+  if (cache.size >= METADATA_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey) cache.delete(oldestKey);
+  }
+  cache.set(key, {
+    value,
+    expiresAt: Date.now() + METADATA_CACHE_TTL_MS,
+  });
+}
 
 export function extractYoutubeVideoId(rawUrl: string): string | null {
   try {
@@ -40,7 +99,7 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
       const parts = parsed.pathname.split('/').filter(Boolean);
       if (
         parts.length >= 2 &&
-        (parts[0] === 'shorts' || parts[0] === 'embed' || parts[0] === 'live') &&
+        (parts[0] === 'shorts' || parts[0] === 'embed' || parts[0] === 'live' || parts[0] === 'v') &&
         /^[a-zA-Z0-9_-]{11}$/.test(parts[1])
       ) {
         return parts[1];
@@ -170,10 +229,107 @@ function parseIsoDurationSeconds(iso?: string): number | null {
   return Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0);
 }
 
-function collectVideoRenderersDeep(root: unknown, limit = 25): Array<Record<string, unknown>> {
+function extractRunsOrSimpleText(node: unknown): string {
+  if (!node || typeof node !== 'object') return '';
+  const rec = node as {
+    simpleText?: string;
+    content?: string;
+    runs?: Array<{ text?: string }>;
+  };
+  if (typeof rec.simpleText === 'string' && rec.simpleText.trim()) return rec.simpleText.trim();
+  if (typeof rec.content === 'string' && rec.content.trim()) return rec.content.trim();
+  if (Array.isArray(rec.runs)) {
+    return rec.runs.map((r) => r.text || '').join('').trim();
+  }
+  return '';
+}
+
+function mapLockupViewModelToMetadata(lockup: Record<string, unknown>): YoutubeTrackMetadata | null {
+  const videoId = typeof lockup.contentId === 'string' ? lockup.contentId.trim() : '';
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+
+  const metaRoot = (lockup.metadata as Record<string, unknown> | undefined)?.lockupMetadataViewModel as
+    | Record<string, unknown>
+    | undefined;
+  const title = extractRunsOrSimpleText(metaRoot?.title) || 'YouTube Music';
+
+  const contentMeta = (metaRoot?.metadata as Record<string, unknown> | undefined)
+    ?.contentMetadataViewModel as Record<string, unknown> | undefined;
+  const rows = Array.isArray(contentMeta?.metadataRows)
+    ? (contentMeta.metadataRows as Array<Record<string, unknown>>)
+    : [];
+
+  let channel = 'YouTube Channel';
+  let viewsText = '-';
+  let publishedText: string | undefined;
+  for (let i = 0; i < rows.length; i += 1) {
+    const parts = Array.isArray(rows[i]?.metadataParts)
+      ? (rows[i].metadataParts as Array<Record<string, unknown>>)
+      : [];
+    const textVals = parts
+      .map((p) => extractRunsOrSimpleText(p.text))
+      .filter((t) => Boolean(t));
+    if (i === 0 && textVals[0]) {
+      channel = textVals[0];
+    }
+    for (const tv of textVals) {
+      if (/view|ditonton|x\s*ditonton/i.test(tv)) {
+        viewsText = tv;
+      } else if (/(lalu|ago|detik|menit|jam|hari|minggu|bulan|tahun|streamed|premiered)/i.test(tv)) {
+        publishedText = tv;
+      }
+    }
+  }
+
+  let durationText = 'Tidak diketahui';
+  const thumbVm = (lockup.contentImage as Record<string, unknown> | undefined)?.thumbnailViewModel as
+    | Record<string, unknown>
+    | undefined;
+  const overlays = Array.isArray(thumbVm?.overlays)
+    ? (thumbVm.overlays as Array<Record<string, unknown>>)
+    : [];
+  for (const ov of overlays) {
+    const badgeOv = ov.thumbnailOverlayBadgeViewModel as Record<string, unknown> | undefined;
+    const badges = Array.isArray(badgeOv?.thumbnailBadges)
+      ? (badgeOv.thumbnailBadges as Array<Record<string, unknown>>)
+      : [];
+    for (const b of badges) {
+      const badgeVm = b.thumbnailBadgeViewModel as Record<string, unknown> | undefined;
+      const txt = typeof badgeVm?.text === 'string' ? badgeVm.text.trim() : '';
+      if (txt && /^\d+(?:[:.]\d{2}){1,2}$/.test(txt)) {
+        durationText = normalizeDurationText(txt);
+        break;
+      }
+    }
+    if (durationText !== 'Tidak diketahui') break;
+  }
+
+  const durationSec = parseDurationToSeconds(durationText) ?? undefined;
+  const imageSources = ((thumbVm?.image as Record<string, unknown> | undefined)?.sources ||
+    []) as Array<{ url?: string }>;
+  const bestThumb =
+    imageSources[imageSources.length - 1]?.url ||
+    `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+  return {
+    videoId,
+    title,
+    channel,
+    durationText,
+    ...(durationSec ? { durationSec } : {}),
+    viewsText,
+    ...(publishedText ? { publishedText } : {}),
+    youtubeUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    shortUrl: `https://youtu.be/${videoId}`,
+    thumbnailUrl: bestThumb,
+    metadataSource: 'YouTube InnerTube API',
+  };
+}
+
+function collectSearchMetadataDeep(root: unknown, limit = 25): YoutubeTrackMetadata[] {
   const queue: unknown[] = [root];
   const seen = new Set<unknown>();
-  const collected: Array<Record<string, unknown>> = [];
+  const collected: YoutubeTrackMetadata[] = [];
   const seenIds = new Set<string>();
 
   while (queue.length > 0 && collected.length < limit) {
@@ -191,7 +347,17 @@ function collectVideoRenderersDeep(root: unknown, limit = 25): Array<Record<stri
     if (vr && typeof vr.videoId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(vr.videoId)) {
       if (!seenIds.has(vr.videoId)) {
         seenIds.add(vr.videoId);
-        collected.push(vr);
+        collected.push(mapVideoRendererToMetadata(vr));
+      }
+      continue;
+    }
+
+    const lockup = rec.lockupViewModel as Record<string, unknown> | undefined;
+    if (lockup && typeof lockup.contentId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(lockup.contentId)) {
+      const mapped = mapLockupViewModelToMetadata(lockup);
+      if (mapped && !seenIds.has(mapped.videoId)) {
+        seenIds.add(mapped.videoId);
+        collected.push(mapped);
       }
       continue;
     }
@@ -208,19 +374,34 @@ function collectVideoRenderersDeep(root: unknown, limit = 25): Array<Record<stri
 
 function mapVideoRendererToMetadata(vr: Record<string, unknown>): YoutubeTrackMetadata {
   const videoId = String(vr.videoId || '');
-  const titleObj = vr.title as { runs?: Array<{ text?: string }>; simpleText?: string } | undefined;
-  const ownerObj = vr.ownerText as { runs?: Array<{ text?: string }> } | undefined;
-  const lengthObj = vr.lengthText as { simpleText?: string } | undefined;
-  const viewObj = vr.shortViewCountText as { simpleText?: string } | undefined;
-  const thumbObj = vr.thumbnail as { thumbnails?: Array<{ url?: string }> } | undefined;
+  const title = extractRunsOrSimpleText(vr.title) || 'YouTube Music';
+  const channel =
+    extractRunsOrSimpleText(vr.ownerText) ||
+    extractRunsOrSimpleText(vr.longBylineText) ||
+    'YouTube Channel';
 
-  const title =
-    titleObj?.runs?.map((r) => r.text || '').join('').trim() ||
-    titleObj?.simpleText?.trim() ||
-    'YouTube Music';
-  const channel = ownerObj?.runs?.[0]?.text?.trim() || 'YouTube Channel';
-  const durationText = normalizeDurationText(lengthObj?.simpleText);
-  const viewsText = viewObj?.simpleText?.trim() || '-';
+  let rawLength = extractRunsOrSimpleText(vr.lengthText);
+  if (!rawLength && Array.isArray(vr.thumbnailOverlays)) {
+    for (const ov of vr.thumbnailOverlays as Array<Record<string, unknown>>) {
+      const timeRenderer = ov?.thumbnailOverlayTimeStatusRenderer as
+        | Record<string, unknown>
+        | undefined;
+      const txt = extractRunsOrSimpleText(timeRenderer?.text);
+      if (txt && /^\d+(?:[:.]\d{2}){1,2}$/.test(txt)) {
+        rawLength = txt;
+        break;
+      }
+    }
+  }
+  const durationText = normalizeDurationText(rawLength);
+  const durationSec = parseDurationToSeconds(durationText) ?? undefined;
+  const viewsText =
+    extractRunsOrSimpleText(vr.shortViewCountText) ||
+    extractRunsOrSimpleText(vr.viewCountText) ||
+    '-';
+  const publishedText = extractRunsOrSimpleText(vr.publishedTimeText) || undefined;
+
+  const thumbObj = vr.thumbnail as { thumbnails?: Array<{ url?: string }> } | undefined;
   const thumbs = thumbObj?.thumbnails || [];
   const bestThumb =
     thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
@@ -230,7 +411,9 @@ function mapVideoRendererToMetadata(vr: Record<string, unknown>): YoutubeTrackMe
     title,
     channel,
     durationText,
+    ...(durationSec ? { durationSec } : {}),
     viewsText,
+    ...(publishedText ? { publishedText } : {}),
     youtubeUrl: `https://www.youtube.com/watch?v=${videoId}`,
     shortUrl: `https://youtu.be/${videoId}`,
     thumbnailUrl: bestThumb,
@@ -238,33 +421,36 @@ function mapVideoRendererToMetadata(vr: Record<string, unknown>): YoutubeTrackMe
   };
 }
 
-function findVideoRendererDeep(root: unknown, preferredId?: string): Record<string, unknown> | null {
-  const list = collectVideoRenderersDeep(root, 20);
-  if (preferredId) {
-    const exact = list.find((vr) => vr.videoId === preferredId);
-    if (exact) return exact;
-  }
-  return list[0] || null;
-}
-
-async function fetchInnerTubeSearchRaw(query: string): Promise<unknown> {
+async function fetchInnerTubeSearchRaw(
+  query: string,
+  videoOnly = true,
+  sortByLatest = false,
+): Promise<unknown> {
   const endpoint = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
+  const clientVersion = getLatestInnerTubeClientVersion();
+  // CAISAhAB = sort by upload date (terbaru) + video filter; EgIQAQ%3D%3D = relevance + video filter
+  const searchParams = sortByLatest ? 'CAISAhAB' : videoOnly ? 'EgIQAQ%3D%3D' : undefined;
   return fetchJsonWithTimeout(endpoint, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      'user-agent': BROWSER_UA,
+      'x-youtube-client-name': '1',
+      'x-youtube-client-version': clientVersion,
+      origin: 'https://www.youtube.com',
+      referer: 'https://www.youtube.com/',
     },
     body: JSON.stringify({
       context: {
         client: {
           clientName: 'WEB',
-          clientVersion: '2.20241120.01.00',
+          clientVersion,
           hl: 'id',
           gl: 'ID',
         },
       },
       query,
+      ...(searchParams ? { params: searchParams } : {}),
     }),
   });
 }
@@ -273,13 +459,19 @@ async function searchYoutubeViaInnerTube(
   query: string,
   preferredVideoId?: string,
 ): Promise<YoutubeTrackMetadata | null> {
-  const raw = await fetchInnerTubeSearchRaw(query);
-  const vr = findVideoRendererDeep(raw, preferredVideoId);
-  if (!vr || typeof vr.videoId !== 'string') return null;
-  return mapVideoRendererToMetadata(vr);
+  const raw = await fetchInnerTubeSearchRaw(query, !preferredVideoId, false);
+  const list = collectSearchMetadataDeep(raw, 20);
+  if (preferredVideoId) {
+    return list.find((item) => item.videoId === preferredVideoId) || list[0] || null;
+  }
+  return list[0] || null;
 }
 
-export async function searchYoutubeMetadata(queryOrUrl: string): Promise<YoutubeTrackMetadata> {
+export async function searchYoutubeMetadataCandidates(
+  queryOrUrl: string,
+  maxCandidates = 6,
+  opts?: { fastDirectOnly?: boolean; sortByLatest?: boolean },
+): Promise<YoutubeTrackMetadata[]> {
   const trimmed = queryOrUrl.trim();
   if (!trimmed) {
     throw new Error('Masukkan judul lagu atau link YouTube.');
@@ -298,152 +490,311 @@ export async function searchYoutubeMetadata(queryOrUrl: string): Promise<Youtube
     }
   }
 
-  const searchTerm = directVideoId ? `https://www.youtube.com/watch?v=${directVideoId}` : trimmed;
+  const modeTag = opts?.fastDirectOnly ? 'fast' : opts?.sortByLatest ? 'latest' : 'full';
+  const cacheKey = `${trimmed.toLowerCase()}::${maxCandidates}::${modeTag}`;
+  const cached = getCachedValue(searchMetadataCache, cacheKey);
+  if (cached) return cached;
 
-  if (!directVideoId) {
-    try {
-      const apiRes = await searchYoutubeViaDataApi(trimmed);
-      if (apiRes) return apiRes;
-    } catch {
-      // fallback to InnerTube
+  const existingInflight = inflightSearchMap.get(cacheKey);
+  if (existingInflight) return existingInflight;
+
+  const task = (async (): Promise<YoutubeTrackMetadata[]> => {
+    const results: YoutubeTrackMetadata[] = [];
+    const seenIds = new Set<string>();
+    const pushUnique = (item: YoutubeTrackMetadata | null | undefined) => {
+      if (!item || !item.videoId || seenIds.has(item.videoId)) return;
+      seenIds.add(item.videoId);
+      results.push(item);
+    };
+
+    if (directVideoId) {
+      const canonicalUrl = `https://www.youtube.com/watch?v=${directVideoId}`;
+      if (opts?.fastDirectOnly) {
+        const oembed = await fetchYoutubeOEmbed(canonicalUrl);
+        if (oembed?.title) {
+          pushUnique({
+            videoId: directVideoId,
+            title: oembed.title.trim(),
+            channel: oembed.author_name?.trim() || 'YouTube Channel',
+            durationText: 'Tidak diketahui',
+            viewsText: '-',
+            youtubeUrl: canonicalUrl,
+            shortUrl: `https://youtu.be/${directVideoId}`,
+            thumbnailUrl: oembed.thumbnail_url || `https://i.ytimg.com/vi/${directVideoId}/hqdefault.jpg`,
+            metadataSource: 'YouTube oEmbed API',
+          });
+        }
+      } else {
+        // Parallel lookup: oEmbed (exact title/author/thumb) + InnerTube (duration, views, publishedTime)
+        const [oembed, innerRaw] = await Promise.all([
+          fetchYoutubeOEmbed(canonicalUrl),
+          fetchInnerTubeSearchRaw(directVideoId, false, false).catch(() => null),
+        ]);
+        const innerItems = innerRaw ? collectSearchMetadataDeep(innerRaw, 10) : [];
+        const innerMatch = innerItems.find((item) => item.videoId === directVideoId);
+
+        if (oembed?.title || innerMatch) {
+          pushUnique({
+            videoId: directVideoId,
+            title: oembed?.title?.trim() || innerMatch?.title || 'YouTube Video',
+            channel: oembed?.author_name?.trim() || innerMatch?.channel || 'YouTube Channel',
+            durationText: innerMatch?.durationText || 'Tidak diketahui',
+            ...(innerMatch?.durationSec ? { durationSec: innerMatch.durationSec } : {}),
+            viewsText: innerMatch?.viewsText || '-',
+            ...(innerMatch?.publishedText ? { publishedText: innerMatch.publishedText } : {}),
+            youtubeUrl: canonicalUrl,
+            shortUrl: `https://youtu.be/${directVideoId}`,
+            thumbnailUrl:
+              oembed?.thumbnail_url ||
+              innerMatch?.thumbnailUrl ||
+              `https://i.ytimg.com/vi/${directVideoId}/hqdefault.jpg`,
+            metadataSource: innerMatch ? 'YouTube InnerTube + oEmbed' : 'YouTube oEmbed API',
+          });
+        }
+      }
+
+      if (results.length === 0) {
+        const raw = await fetchInnerTubeSearchRaw(directVideoId, false, false).catch(() => null);
+        if (raw) {
+          const items = collectSearchMetadataDeep(raw, 10);
+          const exact = items.find((item) => item.videoId === directVideoId);
+          pushUnique(exact || items[0]);
+        }
+      }
+
+      if (results.length === 0) {
+        const byUrl = await searchYoutubeViaInnerTube(canonicalUrl, directVideoId).catch(() => null);
+        pushUnique(byUrl);
+      }
+
+      if (results.length === 0) {
+        throw new Error(`Lagu YouTube tidak ditemukan untuk "${trimmed}".`);
+      }
+
+      const finalDirect = results.slice(0, maxCandidates);
+      setCachedValue(searchMetadataCache, cacheKey, finalDirect);
+      return finalDirect;
     }
-  }
 
+    if (process.env.YOUTUBE_API_KEY?.trim() && !opts?.sortByLatest) {
+      try {
+        const apiRes = await searchYoutubeViaDataApi(trimmed);
+        pushUnique(apiRes);
+      } catch {
+        // fallback to InnerTube
+      }
+    }
+
+    if (results.length < maxCandidates) {
+      try {
+        const raw = await fetchInnerTubeSearchRaw(trimmed, true, Boolean(opts?.sortByLatest));
+        const items = collectSearchMetadataDeep(raw, Math.max(15, maxCandidates * 3));
+        for (const item of items) {
+          pushUnique(item);
+          if (results.length >= maxCandidates) break;
+        }
+      } catch (err) {
+        if (results.length === 0) {
+          throw new Error(
+            `Gagal mencari lagu di YouTube API: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+          );
+        }
+      }
+    }
+
+    if (results.length === 0) {
+      throw new Error(`Lagu YouTube tidak ditemukan untuk "${trimmed}".`);
+    }
+
+    const finalResults = results.slice(0, maxCandidates);
+    setCachedValue(searchMetadataCache, cacheKey, finalResults);
+    return finalResults;
+  })();
+
+  inflightSearchMap.set(cacheKey, task);
   try {
-    const innerRes = await searchYoutubeViaInnerTube(
-      directVideoId || trimmed,
-      directVideoId || undefined,
+    return await task;
+  } finally {
+    inflightSearchMap.delete(cacheKey);
+  }
+}
+
+export async function searchYoutubeMetadata(
+  queryOrUrl: string,
+  opts?: { fastDirectOnly?: boolean; sortByLatest?: boolean },
+): Promise<YoutubeTrackMetadata> {
+  const candidates = await searchYoutubeMetadataCandidates(queryOrUrl, 1, opts);
+  return candidates[0];
+}
+
+export async function searchYoutubeCandidatesUnderMaxDuration(
+  query: string,
+  maxSeconds = 420,
+  maxCandidates = 6,
+): Promise<Array<YoutubeTrackMetadata & { durationSec: number }>> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    throw new Error('Masukkan judul lagu untuk dicari di YouTube.');
+  }
+
+  const cacheKey = `${trimmed.toLowerCase()}::${maxSeconds}::${maxCandidates}`;
+  const cached = getCachedValue(underMaxDurationCache, cacheKey);
+  if (cached) return cached;
+
+  const existingInflight = inflightUnderMaxMap.get(cacheKey);
+  if (existingInflight) return existingInflight;
+
+  const task = (async (): Promise<Array<YoutubeTrackMetadata & { durationSec: number }>> => {
+    const collected: Array<YoutubeTrackMetadata & { durationSec: number }> = [];
+    const seenIds = new Set<string>();
+    const pushCandidate = (cand: YoutubeTrackMetadata & { durationSec: number }) => {
+      if (!cand.videoId || seenIds.has(cand.videoId)) return;
+      seenIds.add(cand.videoId);
+      collected.push(cand);
+    };
+
+    const apiKey = process.env.YOUTUBE_API_KEY?.trim();
+    if (apiKey) {
+      try {
+        const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=10&q=${encodeURIComponent(trimmed)}&key=${encodeURIComponent(apiKey)}`;
+        const searchRes = (await fetchJsonWithTimeout(searchUrl)) as {
+          items?: Array<{
+            id?: { videoId?: string };
+            snippet?: {
+              title?: string;
+              channelTitle?: string;
+              thumbnails?: { high?: { url?: string }; medium?: { url?: string } };
+            };
+          }>;
+        };
+        const items = searchRes.items || [];
+        const ids = items.map((i) => i.id?.videoId).filter((v): v is string => Boolean(v));
+        if (ids.length > 0) {
+          const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails,statistics&id=${encodeURIComponent(ids.join(','))}&key=${encodeURIComponent(apiKey)}`;
+          const details = (await fetchJsonWithTimeout(detailsUrl)) as {
+            items?: Array<{
+              id?: string;
+              contentDetails?: { duration?: string };
+              statistics?: { viewCount?: string };
+            }>;
+          };
+          const detailById = new Map((details.items || []).map((d) => [d.id || '', d]));
+          for (const item of items) {
+            const videoId = item.id?.videoId;
+            if (!videoId) continue;
+            const d = detailById.get(videoId);
+            const sec = parseIsoDurationSeconds(d?.contentDetails?.duration);
+            if (sec !== null && sec > 0 && sec < maxSeconds) {
+              pushCandidate({
+                videoId,
+                title: item.snippet?.title?.trim() || 'YouTube Music',
+                channel: item.snippet?.channelTitle?.trim() || 'YouTube Channel',
+                durationText: formatIsoDuration(d?.contentDetails?.duration),
+                durationSec: sec,
+                viewsText: d?.statistics?.viewCount
+                  ? `${Number(d.statistics.viewCount).toLocaleString('id-ID')} views`
+                  : '-',
+                youtubeUrl: `https://www.youtube.com/watch?v=${videoId}`,
+                shortUrl: `https://youtu.be/${videoId}`,
+                thumbnailUrl:
+                  item.snippet?.thumbnails?.high?.url ||
+                  item.snippet?.thumbnails?.medium?.url ||
+                  `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                metadataSource: 'YouTube Data API v3',
+              });
+              if (collected.length >= maxCandidates) {
+                setCachedValue(underMaxDurationCache, cacheKey, collected);
+                return collected;
+              }
+            }
+          }
+        }
+      } catch {
+        // fall through to InnerTube
+      }
+    }
+
+    const raw = await fetchInnerTubeSearchRaw(trimmed, true);
+    const candidates = collectSearchMetadataDeep(raw, 25);
+    for (const meta of candidates) {
+      const sec = parseDurationToSeconds(meta.durationText);
+      if (sec !== null && sec > 0 && sec < maxSeconds) {
+        pushCandidate({
+          ...meta,
+          durationSec: sec,
+        });
+        if (collected.length >= maxCandidates) {
+          setCachedValue(underMaxDurationCache, cacheKey, collected);
+          return collected;
+        }
+      }
+    }
+
+    if (collected.length > 0) {
+      setCachedValue(underMaxDurationCache, cacheKey, collected);
+      return collected;
+    }
+
+    throw new Error(
+      `Tidak ditemukan video YouTube berdurasi di bawah ${Math.floor(maxSeconds / 60)} menit untuk "${trimmed}".`,
     );
-    if (innerRes && (!directVideoId || innerRes.videoId === directVideoId)) {
-      return innerRes;
-    }
-  } catch (err) {
-    if (!directVideoId) {
-      throw new Error(
-        `Gagal mencari lagu di YouTube API: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
-      );
-    }
+  })();
+
+  inflightUnderMaxMap.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    inflightUnderMaxMap.delete(cacheKey);
   }
-
-  if (directVideoId) {
-    const canonicalUrl = `https://www.youtube.com/watch?v=${directVideoId}`;
-    const oembed = await fetchYoutubeOEmbed(canonicalUrl);
-    if (oembed?.title) {
-      return {
-        videoId: directVideoId,
-        title: oembed.title.trim(),
-        channel: oembed.author_name?.trim() || 'YouTube Channel',
-        durationText: 'Tidak diketahui',
-        viewsText: '-',
-        youtubeUrl: canonicalUrl,
-        shortUrl: `https://youtu.be/${directVideoId}`,
-        thumbnailUrl: oembed.thumbnail_url || `https://i.ytimg.com/vi/${directVideoId}/hqdefault.jpg`,
-        metadataSource: 'YouTube oEmbed API',
-      };
-    }
-
-    // Try InnerTube with full URL if direct ID search missed
-    const byUrl = await searchYoutubeViaInnerTube(searchTerm, directVideoId).catch(() => null);
-    if (byUrl) return byUrl;
-  }
-
-  throw new Error(`Lagu YouTube tidak ditemukan untuk "${trimmed}".`);
 }
 
 export async function searchYoutubeUnderMaxDuration(
   query: string,
   maxSeconds = 420,
 ): Promise<YoutubeTrackMetadata & { durationSec: number }> {
-  const trimmed = query.trim();
-  if (!trimmed) {
-    throw new Error('Masukkan judul lagu untuk dicari di YouTube.');
-  }
-
-  const apiKey = process.env.YOUTUBE_API_KEY?.trim();
-  if (apiKey) {
-    try {
-      const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=10&q=${encodeURIComponent(trimmed)}&key=${encodeURIComponent(apiKey)}`;
-      const searchRes = (await fetchJsonWithTimeout(searchUrl)) as {
-        items?: Array<{
-          id?: { videoId?: string };
-          snippet?: {
-            title?: string;
-            channelTitle?: string;
-            thumbnails?: { high?: { url?: string }; medium?: { url?: string } };
-          };
-        }>;
-      };
-      const items = searchRes.items || [];
-      const ids = items.map((i) => i.id?.videoId).filter((v): v is string => Boolean(v));
-      if (ids.length > 0) {
-        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails,statistics&id=${encodeURIComponent(ids.join(','))}&key=${encodeURIComponent(apiKey)}`;
-        const details = (await fetchJsonWithTimeout(detailsUrl)) as {
-          items?: Array<{
-            id?: string;
-            contentDetails?: { duration?: string };
-            statistics?: { viewCount?: string };
-          }>;
-        };
-        const detailById = new Map((details.items || []).map((d) => [d.id || '', d]));
-        for (const item of items) {
-          const videoId = item.id?.videoId;
-          if (!videoId) continue;
-          const d = detailById.get(videoId);
-          const sec = parseIsoDurationSeconds(d?.contentDetails?.duration);
-          if (sec !== null && sec > 0 && sec < maxSeconds) {
-            return {
-              videoId,
-              title: item.snippet?.title?.trim() || 'YouTube Music',
-              channel: item.snippet?.channelTitle?.trim() || 'YouTube Channel',
-              durationText: formatIsoDuration(d?.contentDetails?.duration),
-              durationSec: sec,
-              viewsText: d?.statistics?.viewCount
-                ? `${Number(d.statistics.viewCount).toLocaleString('id-ID')} views`
-                : '-',
-              youtubeUrl: `https://www.youtube.com/watch?v=${videoId}`,
-              shortUrl: `https://youtu.be/${videoId}`,
-              thumbnailUrl:
-                item.snippet?.thumbnails?.high?.url ||
-                item.snippet?.thumbnails?.medium?.url ||
-                `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-              metadataSource: 'YouTube Data API v3',
-            };
-          }
-        }
-      }
-    } catch {
-      // fall through to InnerTube
-    }
-  }
-
-  const raw = await fetchInnerTubeSearchRaw(trimmed);
-  const candidates = collectVideoRenderersDeep(raw, 25);
-  for (const vr of candidates) {
-    const meta = mapVideoRendererToMetadata(vr);
-    const sec = parseDurationToSeconds(meta.durationText);
-    if (sec !== null && sec > 0 && sec < maxSeconds) {
-      return {
-        ...meta,
-        durationSec: sec,
-      };
-    }
-  }
-
-  throw new Error(
-    `Tidak ditemukan video YouTube berdurasi di bawah ${Math.floor(maxSeconds / 60)} menit untuk "${trimmed}".`,
-  );
+  const candidates = await searchYoutubeCandidatesUnderMaxDuration(query, maxSeconds, 1);
+  return candidates[0];
 }
 
-async function fetchJsonWithTimeout(url: string, init?: RequestInit): Promise<unknown> {
+const PROVIDER_TIMEOUT_MS_YTMP3 = 35_000;
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+class AsyncSlotLimiter {
+  private active = 0;
+  private queue: Array<() => void> = [];
+  constructor(private readonly maxConcurrent: number) {}
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => this.queue.push(resolve));
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active = Math.max(0, this.active - 1);
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
+const theresavLimiter = new AsyncSlotLimiter(6);
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<unknown> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
+  const timeoutMs = init?.timeoutMs ?? PROVIDER_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(url, {
       ...init,
       signal: controller.signal,
       headers: {
         accept: 'application/json',
-        'user-agent': 'BAXDEV-WA-Uploader/1.0',
+        'user-agent': BROWSER_UA,
         ...(init?.headers || {}),
       },
     });
@@ -456,170 +807,241 @@ async function fetchJsonWithTimeout(url: string, init?: RequestInit): Promise<un
   }
 }
 
-function isLikelyAudioUrl(url: string, label?: string): boolean {
-  const lowerUrl = url.toLowerCase();
-  const lowerLabel = (label || '').toLowerCase();
-  if (lowerUrl.includes('.mp4') && !lowerLabel.includes('audio') && !lowerLabel.includes('mp3')) {
-    return false;
+async function probeDownloadableMediaUrl(
+  mediaUrl: string,
+  apiKey: string,
+): Promise<{ ok: boolean; status: number; reason?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    let isTheresavHost = false;
+    try {
+      isTheresavHost = new URL(mediaUrl).hostname.toLowerCase().endsWith('theresav.eu');
+    } catch {
+      isTheresavHost = false;
+    }
+
+    const resp = await fetch(mediaUrl, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: {
+        'user-agent': BROWSER_UA,
+        accept: '*/*',
+        range: 'bytes=0-63',
+        ...(isTheresavHost && apiKey ? { 'x-apikey': apiKey } : {}),
+      },
+    });
+
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // ignore stream cancel error
+    }
+
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('text/plain') || ct.includes('application/json')) {
+      return {
+        ok: false,
+        status: resp.status || 403,
+        reason: `unexpected content-type ${ct.split(';')[0]}`,
+      };
+    }
+
+    if (resp.status === 200 || resp.status === 206 || resp.status === 416) {
+      return { ok: true, status: resp.status };
+    }
+
+    return { ok: false, status: resp.status, reason: `HTTP ${resp.status}` };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      reason: err instanceof Error ? err.message : 'probe failed',
+    };
+  } finally {
+    clearTimeout(timer);
   }
-  if (lowerLabel.includes('video') && !lowerLabel.includes('audio')) {
-    return false;
-  }
-  return (
-    lowerLabel.includes('audio') ||
-    lowerLabel.includes('mp3') ||
-    lowerLabel.includes('kbps') ||
-    lowerUrl.includes('.mp3') ||
-    lowerUrl.includes('.m4a') ||
-    lowerUrl.includes('.ogg') ||
-    lowerUrl.includes('.wav') ||
-    lowerUrl.includes('mime=audio') ||
-    lowerUrl.includes('audio') ||
-    !lowerUrl.includes('.mp4')
-  );
 }
 
-async function tryXyloServer(youtubeUrl: string, server: string): Promise<ResolvedAudioTrack> {
-  const endpoint = `https://xyloapi.qzz.io/api/downloader/youtube?url=${encodeURIComponent(youtubeUrl)}&server=${encodeURIComponent(server)}`;
-  const raw = (await fetchJsonWithTimeout(endpoint)) as Record<string, unknown>;
-
-  const topSuccess = raw.success ?? (raw.data as Record<string, unknown> | undefined)?.success;
-  if (topSuccess === false) {
-    throw new Error(`XyloAPI ${server} returned success=false`);
-  }
-
+function extractTheresavAudioCandidate(raw: Record<string, unknown>): {
+  downloadUrl: string;
+  title: string;
+} {
+  const resultNode =
+    raw.result && typeof raw.result === 'object' ? (raw.result as Record<string, unknown>) : undefined;
   const dataNode =
-    (raw.data as Record<string, unknown>)?.data &&
-    typeof (raw.data as Record<string, unknown>).data === 'object'
-      ? ((raw.data as Record<string, unknown>).data as Record<string, unknown>)
-      : ((raw.data as Record<string, unknown>) || raw);
+    raw.data && typeof raw.data === 'object' ? (raw.data as Record<string, unknown>) : undefined;
 
-  const title = String(dataNode.title || raw.title || 'YouTube Audio').trim();
-  const links = (dataNode.links || raw.links || []) as Array<Record<string, unknown>>;
+  const candidates = [
+    raw.download_url,
+    raw.downloadUrl,
+    raw.url,
+    raw.audio,
+    raw.mp3,
+    resultNode?.download_url,
+    resultNode?.downloadUrl,
+    resultNode?.url,
+    resultNode?.audio,
+    dataNode?.download_url,
+    dataNode?.downloadUrl,
+    dataNode?.url,
+    dataNode?.audio,
+  ];
 
-  let candidateUrl = '';
-  if (Array.isArray(links)) {
-    for (const item of links) {
-      const label = String(item.label || item.quality || item.format || item.type || '');
-      const u = String(item.url || item.link || item.download || '');
-      if (u && isLikelyAudioUrl(u, label)) {
-        if (label.toLowerCase().includes('mp3') || label.toLowerCase().includes('audio')) {
-          candidateUrl = u;
-          break;
-        }
-        if (!candidateUrl) candidateUrl = u;
-      }
-    }
+  const dl = candidates.find((v): v is string => typeof v === 'string' && /^https?:\/\//i.test(v.trim()))?.trim() || '';
+  const rawTitle =
+    (typeof raw.title === 'string' && raw.title.trim()) ||
+    (typeof resultNode?.title === 'string' && resultNode.title.trim()) ||
+    (typeof dataNode?.title === 'string' && dataNode.title.trim()) ||
+    'YouTube Audio';
+
+  return { downloadUrl: dl, title: rawTitle };
+}
+
+async function resolveViaTheresavEndpoint(
+  endpointType: 'ytmp3' | 'ytmp4',
+  youtubeUrl: string,
+  apiKey: string,
+): Promise<ResolvedAudioTrack> {
+  const endpoint = `https://api.theresav.eu/api/download/${endpointType}?url=${encodeURIComponent(youtubeUrl)}`;
+  const raw = (await fetchJsonWithTimeout(endpoint, {
+    method: 'GET',
+    timeoutMs: PROVIDER_TIMEOUT_MS_YTMP3,
+    headers: {
+      'x-apikey': apiKey,
+    },
+  })) as Record<string, unknown>;
+
+  if (raw.status === false || raw.success === false) {
+    const errDetail =
+      (typeof raw.error === 'string' && raw.error) ||
+      (typeof raw.message === 'string' && raw.message) ||
+      'status=false';
+    throw new Error(`Theresav ${endpointType.toUpperCase()} error: ${errDetail}`);
   }
 
-  if (!candidateUrl && typeof dataNode.audio === 'string') {
-    candidateUrl = dataNode.audio;
-  }
-  if (!candidateUrl && typeof dataNode.mp3 === 'string') {
-    candidateUrl = dataNode.mp3;
-  }
-  if (!candidateUrl && typeof dataNode.url === 'string' && isLikelyAudioUrl(dataNode.url, 'audio')) {
-    candidateUrl = dataNode.url;
+  const { downloadUrl, title } = extractTheresavAudioCandidate(raw);
+  if (!downloadUrl) {
+    throw new Error(`Theresav ${endpointType.toUpperCase()} tidak mengembalikan download_url yang valid.`);
   }
 
-  if (!candidateUrl) {
-    throw new Error(`XyloAPI ${server} did not return a valid audio URL`);
+  const safeUrl = validateExternalDownloadUrl(downloadUrl);
+  const probe = await probeDownloadableMediaUrl(safeUrl, apiKey);
+  if (!probe.ok) {
+    throw new Error(`Stream ${endpointType.toUpperCase()} ditolak (${probe.reason || `HTTP ${probe.status}`})`);
   }
 
   return {
     title,
-    audioUrl: validateExternalDownloadUrl(candidateUrl),
-    provider: `XyloAPI (${server})`,
-  };
-}
-
-async function tryNexRay(youtubeUrl: string): Promise<ResolvedAudioTrack> {
-  const endpoint = `https://api.nexray.eu.cc/downloader/ytmp3?url=${encodeURIComponent(youtubeUrl)}`;
-  const raw = (await fetchJsonWithTimeout(endpoint)) as {
-    status?: boolean;
-    result?: { title?: string; url?: string };
-  };
-
-  if (!raw.status || !raw.result?.url) {
-    throw new Error('NexRay returned invalid or empty audio result');
-  }
-
-  return {
-    title: (raw.result.title || 'YouTube Audio').trim(),
-    audioUrl: validateExternalDownloadUrl(raw.result.url),
-    provider: 'NexRay',
-  };
-}
-
-async function tryCustomBackend(youtubeUrl: string): Promise<ResolvedAudioTrack> {
-  const baseUrl = (process.env.YT_BACKEND_URL?.trim() || store.getSettings().ytBackendUrl?.trim() || '').replace(/\/+$/, '');
-  const secret = store.getYtBackendSecret();
-  if (!baseUrl) {
-    throw new Error('YT_BACKEND_URL not configured');
-  }
-
-  try {
-    await fetch(`${baseUrl}/warm`, { method: 'GET' });
-  } catch {
-    // non-fatal warm
-  }
-
-  const raw = (await fetchJsonWithTimeout(`${baseUrl}/convert`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-backend-secret': secret,
-    },
-    body: JSON.stringify({ url: youtubeUrl }),
-  })) as { title?: string; url?: string; audioUrl?: string };
-
-  const audioUrl = raw.url || raw.audioUrl;
-  if (!audioUrl) {
-    throw new Error('Custom YT backend did not return audio URL');
-  }
-
-  return {
-    title: (raw.title || 'YouTube Audio').trim(),
-    audioUrl: validateExternalDownloadUrl(audioUrl),
-    provider: 'Custom YT Backend',
+    audioUrl: safeUrl,
+    provider: endpointType === 'ytmp3' ? 'Theresav YTMP3' : 'Theresav YTMP4 (MP3 Extract)',
   };
 }
 
 export async function resolveYoutubeAudio(youtubeUrl: string): Promise<ResolvedAudioTrack> {
-  const configuredServers = process.env.XYLO_SERVERS || store.getSettings().xyloServers || 'server1,server2,server3';
-  const serversEnv = configuredServers
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const apiKey = store.getTheresavApiKey().trim();
+  if (!apiKey) {
+    throw new Error('Theresav API key belum dikonfigurasi.');
+  }
 
-  const firstServer = serversEnv[0] || 'server1';
-  const remainingServers = serversEnv.slice(1);
+  const videoId = extractYoutubeVideoId(youtubeUrl);
+  const urlVariants = Array.from(
+    new Set(
+      videoId
+        ? [`https://www.youtube.com/watch?v=${videoId}`, `https://youtu.be/${videoId}`, youtubeUrl.trim()]
+        : [youtubeUrl.trim()],
+    ),
+  );
 
-  const attempts: Array<{ name: string; fn: () => Promise<ResolvedAudioTrack> }> = [
-    { name: `XyloAPI ${firstServer}`, fn: () => tryXyloServer(youtubeUrl, firstServer) },
-    { name: 'NexRay', fn: () => tryNexRay(youtubeUrl) },
-    ...remainingServers.map((srv) => ({
-      name: `XyloAPI ${srv}`,
-      fn: () => tryXyloServer(youtubeUrl, srv),
-    })),
+  // Order: primary ytmp3 across URL variants (bypasses stale 403 cache), then ytmp4 on Theresav (extracts MP3 via FFmpeg)
+  const plan: Array<{ endpointType: 'ytmp3' | 'ytmp4'; targetUrl: string }> = [
+    ...urlVariants.slice(0, 2).map((targetUrl) => ({ endpointType: 'ytmp3' as const, targetUrl })),
+    ...urlVariants.slice(0, 2).map((targetUrl) => ({ endpointType: 'ytmp4' as const, targetUrl })),
   ];
 
-  if (process.env.YT_BACKEND_URL?.trim() || store.getSettings().ytBackendUrl?.trim()) {
-    attempts.push({ name: 'Custom YT Backend', fn: () => tryCustomBackend(youtubeUrl) });
-  }
-
-  const errors: string[] = [];
-  for (const attempt of attempts) {
-    try {
-      const resolved = await attempt.fn();
-      store.addLog('INFO', 'YT_DOWNLOADER', `Resolved "${resolved.title}" via ${resolved.provider}`);
-      return resolved;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'unknown error';
-      errors.push(`${attempt.name}: ${msg}`);
-      store.addLog('WARN', 'YT_DOWNLOADER', `Fallback after ${attempt.name} failed: ${msg}`);
+  return theresavLimiter.run(async () => {
+    const errors: string[] = [];
+    for (let i = 0; i < plan.length; i += 1) {
+      const step = plan[i];
+      try {
+        const resolved = await resolveViaTheresavEndpoint(step.endpointType, step.targetUrl, apiKey);
+        store.addLog('INFO', 'YT_DOWNLOADER', `Resolved "${resolved.title}" via ${resolved.provider}`);
+        return resolved;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unknown error';
+        errors.push(`${step.endpointType}: ${msg}`);
+        store.addLog(
+          'WARN',
+          'YT_DOWNLOADER',
+          `Theresav ${step.endpointType.toUpperCase()} (${step.targetUrl}) failed: ${msg}`,
+        );
+        if (i < plan.length - 1) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
     }
-  }
 
-  throw new Error(`All YouTube providers failed (${errors.join(' | ')})`);
+    throw new Error(`Theresav API gagal (${errors[errors.length - 1] || 'HTTP 403'})`);
+  });
+}
+
+async function probeUrlOk(url: string, timeoutMs = 5_000): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function verifyYoutubeWorkingLinks(urlOrQuery: string): Promise<VerifiedYoutubeLinksResult> {
+  const meta = await searchYoutubeMetadata(urlOrQuery, { fastDirectOnly: false });
+  const maxResThumb = meta.videoId
+    ? `https://i.ytimg.com/vi/${meta.videoId}/maxresdefault.jpg`
+    : meta.thumbnailUrl;
+
+  const [oembedCheck, maxResOk, fallbackThumbOk] = await Promise.all([
+    fetchYoutubeOEmbed(meta.youtubeUrl).catch(() => null),
+    probeUrlOk(maxResThumb),
+    probeUrlOk(meta.thumbnailUrl),
+  ]);
+
+  const watchOk = Boolean(oembedCheck?.title) || (await probeUrlOk(meta.youtubeUrl));
+  const bestThumb = maxResOk ? maxResThumb : meta.thumbnailUrl;
+  const thumbnailOk = maxResOk || fallbackThumbOk;
+
+  try {
+    const resolved = await resolveYoutubeAudio(meta.youtubeUrl);
+    const enrichedMeta: YoutubeTrackMetadata = {
+      ...meta,
+      thumbnailUrl: bestThumb,
+      ...(resolved.title && resolved.title !== 'YouTube Audio' && meta.title === 'YouTube Music'
+        ? { title: resolved.title }
+        : {}),
+    };
+    return {
+      meta: enrichedMeta,
+      watchOk,
+      thumbnailOk,
+      streamOk: true,
+      streamUrl: resolved.audioUrl,
+      provider: resolved.provider,
+    };
+  } catch (err) {
+    return {
+      meta: { ...meta, thumbnailUrl: bestThumb },
+      watchOk,
+      thumbnailOk,
+      streamOk: false,
+      streamError: err instanceof Error ? err.message : 'Stream tidak dapat diakses saat ini',
+    };
+  }
 }

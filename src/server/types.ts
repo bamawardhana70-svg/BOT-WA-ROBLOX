@@ -18,10 +18,20 @@ export type WhatsappConnectionStatus =
   | 'RECONNECTING'
   | 'LOGGED_OUT';
 
+export type TelegramConnectionStatus =
+  | 'DISCONNECTED'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'INVALID_TOKEN';
+
+export type BotPlatform = 'whatsapp' | 'telegram';
+
 export interface WhatsappUserRecord {
   id: string;
   ownerId: string;
   waPhone: string;
+  platform?: BotPlatform;
   robloxUserId: string;
   robloxUsername: string;
   robloxDisplayName: string;
@@ -99,6 +109,51 @@ export interface WhatsappSessionInfo {
   lastDisconnectReason: string | null;
   uptimeStartedAt: string | null;
   reconnectAttempts: number;
+  nextReconnectAt?: string | null;
+  lastAutoReconnectAt?: string | null;
+}
+
+export interface TelegramSessionInfo {
+  status: TelegramConnectionStatus;
+  botId: string | null;
+  botUsername: string | null;
+  botFirstName: string | null;
+  tokenMasked: string | null;
+  hasToken: boolean;
+  ownerIds: string[];
+  knownGroupsCount: number;
+  knownUsersCount: number;
+  lastHeartbeat: string;
+  lastError: string | null;
+  uptimeStartedAt: string | null;
+  reconnectAttempts: number;
+  nextReconnectAt?: string | null;
+  lastAutoReconnectAt?: string | null;
+}
+
+export interface TelegramMemberCacheItem {
+  userId: string;
+  username?: string;
+  firstName?: string;
+  lastName?: string;
+  admin?: 'admin' | 'superadmin' | null;
+  lastSeenAt: string;
+}
+
+export interface TelegramKnownGroup {
+  chatId: string;
+  title: string;
+  type: 'group' | 'supergroup';
+  members: Record<string, TelegramMemberCacheItem>;
+  updatedAt: string;
+}
+
+export interface TelegramKnownUser {
+  userId: string;
+  username?: string;
+  firstName?: string;
+  lastName?: string;
+  lastSeenAt: string;
 }
 
 export type BotMode = 'public' | 'vip' | 'owner';
@@ -127,6 +182,7 @@ export interface AppSettings {
   robloxDescription: string;
   xyloServers?: string;
   ytBackendUrl?: string;
+  ucCloudUrl?: string;
   hasTheresavApiKey?: boolean;
   theresavKeyMasked?: string;
   hasYtBackendSecret?: boolean;
@@ -135,6 +191,19 @@ export interface AppSettings {
   defaultRobloxKeyMasked?: string;
   defaultRobloxUsername?: string;
   defaultRobloxUserId?: string;
+  hasUcCloudCookie?: boolean;
+  ucCloudCookieMasked?: string;
+  hasTelegramBotToken?: boolean;
+  telegramBotTokenMasked?: string;
+  telegramBotUsername?: string;
+  telegramOwnerIds?: string;
+  telegramAutoStart?: boolean;
+  prayerEnabled?: boolean;
+  prayerCityId?: string;
+  prayerCityName?: string;
+  prayerTimezone?: 'Asia/Jakarta' | 'Asia/Makassar' | 'Asia/Jayapura';
+  prayerTarget?: 'groups' | 'all';
+  prayerMutedJids?: string[];
   updatedAt: string;
 }
 
@@ -151,6 +220,9 @@ export interface ServerStorageStatus {
     bannedPhones: number;
     baileysAuthKeys: number;
     baileysCredsSaved: boolean;
+    telegramCredsSaved: boolean;
+    telegramGroups: number;
+    telegramUsers: number;
     history: number;
     library: number;
     queues: number;
@@ -172,11 +244,24 @@ export interface BotLogEntry {
 export interface PendingTrackDraft {
   index: number;
   sourceUrl: string;
+  fallbackSourceUrls?: string[];
   platform: MediaPlatform;
   title: string;
   speed: PlaybackSpeed;
   resolvedAudioUrl?: string;
   metadataError?: string;
+}
+
+export interface WaMessageKeyLike {
+  remoteJid?: string | null;
+  fromMe?: boolean | null;
+  id?: string | null;
+  participant?: string | null;
+}
+
+export interface BotSendOptions {
+  skipQuote?: boolean;
+  quotedOverride?: unknown;
 }
 
 export interface PendingBatchSession {
@@ -187,5 +272,7 @@ export interface PendingBatchSession {
   tracks: PendingTrackDraft[];
   mode: 'select_mode' | 'select_global_speed' | 'select_per_track_speed' | 'awaiting_confirm';
   currentTrackIdx: number;
+  originMessage?: unknown;
+  botMessageKeys?: WaMessageKeyLike[];
   createdAt: string;
 }

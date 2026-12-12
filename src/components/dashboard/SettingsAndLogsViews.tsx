@@ -29,6 +29,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [defaultRobloxUsername, setDefaultRobloxUsername] = useState(
     settings.defaultRobloxUsername || '',
   );
+  const [ucCloudCookie, setUcCloudCookie] = useState('');
+  const [telegramBotToken, setTelegramBotToken] = useState('');
+  const [prayerCityQuery, setPrayerCityQuery] = useState('');
+  const [prayerCityOptions, setPrayerCityOptions] = useState<Array<{ id: string; lokasi: string }>>([]);
+  const [searchingCity, setSearchingCity] = useState(false);
+  const [testingPrayer, setTestingPrayer] = useState(false);
   const [saving, setSaving] = useState(false);
   const [storageBusy, setStorageBusy] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -73,6 +79,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 defaultRobloxUsername: defaultRobloxUsername.trim(),
               }
             : {}),
+          ...(ucCloudCookie.trim() ? { ucCloudCookie: ucCloudCookie.trim() } : {}),
+          ...(telegramBotToken.trim() ? { telegramBotToken: telegramBotToken.trim() } : {}),
         }),
       });
       onUpdated(resp.settings);
@@ -80,6 +88,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setTheresavApiKey('');
       setYtBackendSecret('');
       setDefaultRobloxApiKey('');
+      setUcCloudCookie('');
+      setTelegramBotToken('');
       setSavedMsg('Semua pengaturan & API Key berhasil disimpan ke server hosting.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed');
@@ -89,7 +99,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleClearSecret = async (
-    field: 'clearTheresavApiKey' | 'clearYtBackendSecret' | 'clearDefaultRobloxApiKey',
+    field:
+      | 'clearTheresavApiKey'
+      | 'clearYtBackendSecret'
+      | 'clearDefaultRobloxApiKey'
+      | 'clearUcCloudCookie'
+      | 'clearTelegramBotToken',
     label: string,
   ) => {
     setSaving(true);
@@ -192,6 +207,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleSearchPrayerCity = async () => {
+    const q = prayerCityQuery.trim();
+    if (!q) return;
+    setSearchingCity(true);
+    setError(null);
+    try {
+      const resp = await apiRequest<{ ok: boolean; cities: Array<{ id: string; lokasi: string }> }>(
+        `/api/prayer/cities?q=${encodeURIComponent(q)}`,
+      );
+      setPrayerCityOptions(resp.cities || []);
+      if (resp.cities?.[0]) {
+        setForm((prev) => ({
+          ...prev,
+          prayerCityId: resp.cities[0].id,
+          prayerCityName: resp.cities[0].lokasi,
+        }));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mencari kota');
+    } finally {
+      setSearchingCity(false);
+    }
+  };
+
+  const handleTestPrayerSend = async () => {
+    setTestingPrayer(true);
+    setError(null);
+    setSavedMsg(null);
+    try {
+      const resp = await apiRequest<{
+        ok: boolean;
+        result: { sent: number; failed: number; prayer: string; time: string; city: string };
+      }>('/api/prayer/test', { method: 'POST' });
+      setSavedMsg(
+        `Test pengumuman sholat (${resp.result.prayer} · ${resp.result.time}) terkirim ke ${resp.result.sent} chat (${resp.result.city}).`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengirim test pengumuman sholat');
+    } finally {
+      setTestingPrayer(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="space-y-1">
@@ -217,11 +275,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <h3 className="text-base font-semibold text-white">Audio, Queue &amp; Saved API Keys</h3>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
-              <label className="text-xs text-zinc-400">Max Links Per Batch (1-20)</label>
+              <label className="text-xs text-zinc-400">Max Links Per Batch (Free 1-100 · VIP/Owner 100)</label>
               <input
                 type="number"
                 min={1}
-                max={20}
+                max={100}
                 value={form.maxLinksPerBatch}
                 onChange={(e) => setForm({ ...form, maxLinksPerBatch: Number(e.target.value) })}
                 className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
@@ -409,6 +467,213 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm text-white focus:outline-none focus:border-[#8cfe00]"
               />
             </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-zinc-400">UC Cloud Cookie (Optional)</label>
+                {settings.hasUcCloudCookie && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearSecret('clearUcCloudCookie', 'UC Cloud Cookie')}
+                    className="text-[11px] text-red-400 hover:underline"
+                  >
+                    Hapus Cookie
+                  </button>
+                )}
+              </div>
+              <input
+                type="password"
+                value={ucCloudCookie}
+                onChange={(e) => setUcCloudCookie(e.target.value)}
+                placeholder={
+                  settings.hasUcCloudCookie
+                    ? `Tersimpan (${settings.ucCloudCookieMasked || 'encrypted'}) — isi untuk ganti`
+                    : 'Cookie __pus / UC Drive untuk fallback download akun'
+                }
+                className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs text-zinc-400">UC Cloud Resolver API URL (Optional)</label>
+              <input
+                type="text"
+                value={form.ucCloudUrl || ''}
+                onChange={(e) => setForm({ ...form, ucCloudUrl: e.target.value })}
+                placeholder="https://... (opsional override resolver UC Cloud)"
+                className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+              />
+            </div>
+
+            <div className="sm:col-span-2 pt-3 border-t border-white/10 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Telegram Bot (24/7 Dual Platform)</h4>
+                  <p className="text-xs text-zinc-400">
+                    Semua fitur bot WA jalan otomatis di Telegram (/cmd &amp; .cmd) dengan auto-reconnect 30 menit.
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs text-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.telegramAutoStart !== false}
+                    onChange={(e) => setForm({ ...form, telegramAutoStart: e.target.checked })}
+                    className="accent-[#8cfe00] w-4 h-4"
+                  />
+                  <span>Auto-start saat server boot</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs text-zinc-400">
+                      Telegram Bot Token {settings.telegramBotUsername ? `(@${settings.telegramBotUsername})` : ''}
+                    </label>
+                    {settings.hasTelegramBotToken && (
+                      <button
+                        type="button"
+                        onClick={() => void handleClearSecret('clearTelegramBotToken', 'Telegram Bot Token')}
+                        className="text-[11px] text-red-400 hover:underline"
+                      >
+                        Hapus Token
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={telegramBotToken}
+                    onChange={(e) => setTelegramBotToken(e.target.value)}
+                    placeholder={
+                      settings.hasTelegramBotToken
+                        ? `Tersimpan (${settings.telegramBotTokenMasked || 'encrypted'}) — isi untuk ganti`
+                        : 'Token dari @BotFather (123456:ABC...)'
+                    }
+                    className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs text-zinc-400">Telegram Owner IDs (Koma)</label>
+                  <input
+                    type="text"
+                    value={form.telegramOwnerIds || ''}
+                    onChange={(e) => setForm({ ...form, telegramOwnerIds: e.target.value })}
+                    placeholder="123456789, 987654321 (cek via /id)"
+                    className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="sm:col-span-2 pt-3 border-t border-white/10 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Auto Pengumuman Sholat Tiap Waktu</h4>
+                  <p className="text-xs text-zinc-400">
+                    Kirim pengingat otomatis masuk waktu Subuh, Dzuhur, Ashar, Maghrib &amp; Isya (Kemenag RI).
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs text-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.prayerEnabled !== false}
+                    onChange={(e) => setForm({ ...form, prayerEnabled: e.target.checked })}
+                    className="accent-[#8cfe00] w-4 h-4"
+                  />
+                  <span>{form.prayerEnabled !== false ? 'Aktif' : 'Nonaktif'}</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs text-zinc-400">
+                    Wilayah Jadwal Sholat ({form.prayerCityName || 'KOTA JAKARTA'} · ID {form.prayerCityId || '1301'})
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={prayerCityQuery}
+                      onChange={(e) => setPrayerCityQuery(e.target.value)}
+                      placeholder="Cari kota (misal: Bandung, Surabaya)..."
+                      className="flex-1 rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-xs text-white focus:outline-none focus:border-[#8cfe00]"
+                    />
+                    <button
+                      type="button"
+                      disabled={searchingCity}
+                      onClick={() => void handleSearchPrayerCity()}
+                      className="px-3 py-2 rounded-lg border border-white/15 bg-white/5 text-xs text-white hover:bg-white/10 disabled:opacity-50"
+                    >
+                      {searchingCity ? 'Cari...' : 'Cari Kota'}
+                    </button>
+                  </div>
+                  {prayerCityOptions.length > 0 && (
+                    <select
+                      value={form.prayerCityId || '1301'}
+                      onChange={(e) => {
+                        const found = prayerCityOptions.find((c) => c.id === e.target.value);
+                        if (found) {
+                          setForm({ ...form, prayerCityId: found.id, prayerCityName: found.lokasi });
+                        }
+                      }}
+                      className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-xs text-white focus:outline-none focus:border-[#8cfe00]"
+                    >
+                      {prayerCityOptions.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.lokasi} (ID {c.id})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1.5">
+                    <label className="text-xs text-zinc-400">Zona Waktu</label>
+                    <select
+                      value={form.prayerTimezone || 'Asia/Jakarta'}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          prayerTimezone: e.target.value as AppSettings['prayerTimezone'],
+                        })
+                      }
+                      className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+                    >
+                      <option value="Asia/Jakarta">WIB (Jakarta)</option>
+                      <option value="Asia/Makassar">WITA (Makassar)</option>
+                      <option value="Asia/Jayapura">WIT (Jayapura)</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs text-zinc-400">Target Kirim</label>
+                    <select
+                      value={form.prayerTarget || 'groups'}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          prayerTarget: e.target.value as AppSettings['prayerTarget'],
+                        })
+                      }
+                      className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-xs text-white focus:outline-none focus:border-[#8cfe00]"
+                    >
+                      <option value="groups">Semua Grup</option>
+                      <option value="all">Grup + User Tertaut</option>
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    <button
+                      type="button"
+                      disabled={testingPrayer}
+                      onClick={() => void handleTestPrayerSend()}
+                      className="w-full px-3 py-1.5 rounded-lg border border-[#8cfe00]/30 bg-[#071503] text-xs font-medium text-[#8cfe00] hover:bg-[#0e2606] disabled:opacity-50"
+                    >
+                      {testingPrayer ? 'Mengirim Test...' : 'Test Kirim Pengumuman Sholat Sekarang'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <button
@@ -467,6 +732,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {storageStatus?.counts.baileysCredsSaved
                     ? `SAVED (${storageStatus.counts.baileysAuthKeys} keys)`
                     : 'NOT PAIRED'}
+                </span>
+              </div>
+              <div className="py-2.5 flex justify-between gap-2">
+                <span className="text-zinc-400">Sesi Telegram Bot</span>
+                <span
+                  className={
+                    storageStatus?.counts.telegramCredsSaved
+                      ? 'text-[#8cfe00] font-mono'
+                      : 'text-zinc-400 font-mono'
+                  }
+                >
+                  {storageStatus?.counts.telegramCredsSaved
+                    ? `${settings.telegramBotUsername ? `@${settings.telegramBotUsername}` : 'TOKEN SAVED'} (${storageStatus.counts.telegramGroups ?? 0} gc / ${storageStatus.counts.telegramUsers ?? 0} usr)`
+                    : 'NOT CONFIGURED'}
                 </span>
               </div>
               <div className="py-2.5 flex justify-between gap-2">

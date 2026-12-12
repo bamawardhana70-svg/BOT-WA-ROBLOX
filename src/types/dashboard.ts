@@ -18,6 +18,13 @@ export type WhatsappConnectionStatus =
   | 'RECONNECTING'
   | 'LOGGED_OUT';
 
+export type TelegramConnectionStatus =
+  | 'DISCONNECTED'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'INVALID_TOKEN';
+
 export interface WhatsappSessionInfo {
   status: WhatsappConnectionStatus;
   phoneNumber: string;
@@ -30,12 +37,33 @@ export interface WhatsappSessionInfo {
   lastDisconnectReason: string | null;
   uptimeStartedAt: string | null;
   reconnectAttempts: number;
+  nextReconnectAt?: string | null;
+  lastAutoReconnectAt?: string | null;
+}
+
+export interface TelegramSessionInfo {
+  status: TelegramConnectionStatus;
+  botId: string | null;
+  botUsername: string | null;
+  botFirstName: string | null;
+  tokenMasked: string | null;
+  hasToken: boolean;
+  ownerIds: string[];
+  knownGroupsCount: number;
+  knownUsersCount: number;
+  lastHeartbeat: string;
+  lastError: string | null;
+  uptimeStartedAt: string | null;
+  reconnectAttempts: number;
+  nextReconnectAt?: string | null;
+  lastAutoReconnectAt?: string | null;
 }
 
 export interface WhatsappUserRecord {
   id: string;
   ownerId: string;
   waPhone: string;
+  platform?: 'whatsapp' | 'telegram';
   robloxUserId: string;
   robloxUsername: string;
   robloxDisplayName: string;
@@ -121,6 +149,7 @@ export interface AppSettings {
   robloxDescription: string;
   xyloServers?: string;
   ytBackendUrl?: string;
+  ucCloudUrl?: string;
   hasTheresavApiKey?: boolean;
   theresavKeyMasked?: string;
   hasYtBackendSecret?: boolean;
@@ -129,6 +158,19 @@ export interface AppSettings {
   defaultRobloxKeyMasked?: string;
   defaultRobloxUsername?: string;
   defaultRobloxUserId?: string;
+  hasUcCloudCookie?: boolean;
+  ucCloudCookieMasked?: string;
+  hasTelegramBotToken?: boolean;
+  telegramBotTokenMasked?: string;
+  telegramBotUsername?: string;
+  telegramOwnerIds?: string;
+  telegramAutoStart?: boolean;
+  prayerEnabled?: boolean;
+  prayerCityId?: string;
+  prayerCityName?: string;
+  prayerTimezone?: 'Asia/Jakarta' | 'Asia/Makassar' | 'Asia/Jayapura';
+  prayerTarget?: 'groups' | 'all';
+  prayerMutedJids?: string[];
   updatedAt: string;
 }
 
@@ -145,6 +187,9 @@ export interface ServerStorageStatus {
     bannedPhones: number;
     baileysAuthKeys: number;
     baileysCredsSaved: boolean;
+    telegramCredsSaved?: boolean;
+    telegramGroups?: number;
+    telegramUsers?: number;
     history: number;
     library: number;
     queues: number;
@@ -165,6 +210,7 @@ export interface BotLogEntry {
 
 export interface DashboardStateResponse {
   session: WhatsappSessionInfo;
+  telegram?: TelegramSessionInfo;
   stats: {
     totalUsers: number;
     totalUploads: number;
@@ -200,6 +246,7 @@ export type DashboardPage =
   | 'overview'
   | 'connection'
   | 'pairing'
+  | 'telegram'
   | 'queue'
   | 'history'
   | 'users'

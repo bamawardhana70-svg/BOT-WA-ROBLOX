@@ -12,6 +12,7 @@ import {
   Menu,
   Radio,
   ScrollText,
+  Send,
   Settings,
   Shield,
   Users,
@@ -23,6 +24,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { OverviewView } from './components/dashboard/OverviewView';
 import { UploadHistoryView, UploadQueueView } from './components/dashboard/QueueAndHistoryViews';
 import { LogsView, SettingsView } from './components/dashboard/SettingsAndLogsViews';
+import { TelegramView } from './components/dashboard/TelegramView';
 import { RobloxApiView, UsersView } from './components/dashboard/UsersAndRobloxViews';
 import { WhatsappViews } from './components/dashboard/WhatsappViews';
 import { auth, logOutFirebase, signInWithGoogle } from './firebase';
@@ -54,6 +56,7 @@ import type {
   DashboardPage,
   DashboardStateResponse,
   MusicLibraryItem,
+  TelegramSessionInfo,
   UploadHistoryItem,
   UploadQueueItem,
   WhatsappSessionInfo,
@@ -64,6 +67,7 @@ const NAV_ITEMS: Array<{ id: DashboardPage; label: string; icon: React.Component
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'connection', label: 'WhatsApp Connection', icon: Radio },
   { id: 'pairing', label: 'Pairing Code', icon: KeyRound },
+  { id: 'telegram', label: 'Telegram Bot', icon: Send },
   { id: 'queue', label: 'Upload Queue', icon: ListOrdered },
   { id: 'history', label: 'Upload History', icon: History },
   { id: 'users', label: 'User Management', icon: Users },
@@ -283,6 +287,10 @@ function DashboardShell() {
           return prev ? { ...prev, session: s } : prev;
         });
         void syncSessionToFirestore(s).catch(() => {});
+      },
+      onTelegram: (tg) => {
+        const t = tg as TelegramSessionInfo;
+        setState((prev) => (prev ? { ...prev, telegram: t } : prev));
       },
       onQueue: (item) => {
         const q = item as UploadQueueItem;
@@ -642,13 +650,24 @@ function DashboardShell() {
                 {cloudAuthBusy ? 'Menghubungkan...' : 'Cloud Save (Google)'}
               </button>
             )}
-            <div className="hidden sm:flex items-center gap-2 text-xs font-mono text-zinc-300">
-              <Activity
-                className={`w-3.5 h-3.5 ${
-                  state?.session.status === 'CONNECTED' ? 'text-[#8cfe00]' : 'text-zinc-500'
-                }`}
-              />
-              <span>WA: {state?.session.status || 'LOADING'}</span>
+            <div className="hidden sm:flex items-center gap-3 text-xs font-mono text-zinc-300">
+              <div className="flex items-center gap-1.5">
+                <Activity
+                  className={`w-3.5 h-3.5 ${
+                    state?.session.status === 'CONNECTED' ? 'text-[#8cfe00]' : 'text-zinc-500'
+                  }`}
+                />
+                <span>WA: {state?.session.status || 'LOADING'}</span>
+              </div>
+              <span className="text-zinc-700">|</span>
+              <div className="flex items-center gap-1.5">
+                <Send
+                  className={`w-3.5 h-3.5 ${
+                    state?.telegram?.status === 'CONNECTED' ? 'text-[#8cfe00]' : 'text-zinc-500'
+                  }`}
+                />
+                <span>TG: {state?.telegram?.status || 'DISCONNECTED'}</span>
+              </div>
             </div>
           </div>
         </header>
@@ -684,6 +703,24 @@ function DashboardShell() {
                   onSessionUpdated={(session) => {
                     scheduleBrowserBackupSave();
                     setState((prev) => (prev ? { ...prev, session } : prev));
+                  }}
+                />
+              )}
+              {page === 'telegram' && (
+                <TelegramView
+                  telegram={state.telegram}
+                  settings={state.settings}
+                  onUpdated={({ telegram, settings }) => {
+                    scheduleBrowserBackupSave();
+                    setState((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            telegram,
+                            ...(settings ? { settings } : {}),
+                          }
+                        : prev,
+                    );
                   }}
                 />
               )}

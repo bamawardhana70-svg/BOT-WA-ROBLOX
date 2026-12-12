@@ -1,4 +1,4 @@
-import { ArrowUpRight, KeyRound, Layers, Link2, Music2, RefreshCw, Smartphone } from 'lucide-react';
+import { ArrowUpRight, KeyRound, Layers, Link2, Music2, RefreshCw, Send, Smartphone } from 'lucide-react';
 import React from 'react';
 import type { DashboardPage, DashboardStateResponse } from '../../types/dashboard';
 
@@ -30,7 +30,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, onNavigate, on
             BAXDEV Operations · Single-Host AI Studio &amp; Cloud Run Architecture
           </p>
           <h2 className="text-2xl md:text-3xl font-semibold tracking-tight text-white">
-            WhatsApp to Roblox Audio Command Center
+            WhatsApp &amp; Telegram Bot Command Center
           </h2>
         </div>
         <div className="flex items-center gap-3 shrink-0">
@@ -41,6 +41,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, onNavigate, on
           >
             <RefreshCw className="w-4 h-4" />
             Refresh State
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('telegram')}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-white/15 bg-white/5 text-sm font-medium text-white hover:bg-white/10 transition-colors whitespace-nowrap"
+          >
+            <Send className="w-4 h-4 text-[#8cfe00]" />
+            Telegram Bot
           </button>
           <button
             type="button"
@@ -56,12 +64,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, onNavigate, on
       {/* Primary KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
         <div className="liquid-glass rounded-xl p-5 space-y-2">
-          <span className="text-xs text-zinc-400">WhatsApp Session</span>
+          <span className="text-xs text-zinc-400">WA &amp; Telegram Bots</span>
           <div className="text-lg font-semibold font-mono tabular-nums text-white">
             {session.status}
           </div>
           <div className="text-xs text-zinc-500 font-mono tabular-nums truncate">
-            {session.phoneNumber ? `+${session.phoneNumber}` : 'No number paired'}
+            {session.phoneNumber ? `+${session.phoneNumber}` : 'WA Unpaired'} · TG{' '}
+            {data.telegram?.botUsername ? `@${data.telegram.botUsername}` : data.telegram?.status || 'OFF'}
           </div>
         </div>
 
@@ -78,7 +87,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, onNavigate, on
           <div className="text-2xl font-semibold font-mono tabular-nums text-[#8cfe00]">
             {stats.activeQueueCount}
           </div>
-          <div className="text-xs text-zinc-500">Max 20 links / batch</div>
+          <div className="text-xs text-zinc-500">
+            Max {data.settings.maxLinksPerBatch || 20} · VIP 100 links
+          </div>
         </div>
 
         <div className="liquid-glass rounded-xl p-5 space-y-2">
@@ -207,6 +218,25 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ data, onNavigate, on
                 <div>
                   <div className="text-sm font-medium text-white">8-Digit Pairing Code</div>
                   <div className="text-xs text-zinc-400">Linked Devices without QR</div>
+                </div>
+              </div>
+              <ArrowUpRight className="w-4 h-4 text-zinc-500" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('telegram')}
+              className="w-full flex items-center justify-between p-3.5 rounded-xl bg-white/[0.03] border border-white/10 hover:border-[#8cfe00]/40 transition-colors text-left"
+            >
+              <div className="flex items-center gap-3">
+                <Send className="w-4 h-4 text-[#8cfe00] shrink-0" />
+                <div>
+                  <div className="text-sm font-medium text-white">Connect Telegram Bot</div>
+                  <div className="text-xs text-zinc-400">
+                    {data.telegram?.botUsername
+                      ? `@${data.telegram.botUsername} · ${data.telegram.status}`
+                      : 'Full feature parity via BotFather token'}
+                  </div>
                 </div>
               </div>
               <ArrowUpRight className="w-4 h-4 text-zinc-500" />

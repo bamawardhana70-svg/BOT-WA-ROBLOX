@@ -16,8 +16,10 @@ export interface BatchJobInput {
   waPhone: string;
   waJid?: string;
   ownerId: string;
+  allowMax100?: boolean;
   tracks: Array<{
     sourceUrl: string;
+    fallbackSourceUrls?: string[];
     platform: MediaPlatform;
     title: string;
     speed: PlaybackSpeed;
@@ -50,8 +52,11 @@ class Semaphore {
   }
 }
 
+const downloadSemaphore = new Semaphore(() => 10);
 const conversionSemaphore = new Semaphore(() => store.getSettings().maxConcurrentConversions || 2);
-const robloxUploadSemaphore = new Semaphore(() => 1);
+const robloxUploadSemaphore = new Semaphore(() => 3);
+const resolvedAudioUrlCache = new Map<string, string>();
+const fallbackSourceUrlsCache = new Map<string, string[]>();
 const cancelledQueueIds = new Set<string>();
 const refundedQueueIds = new Set<string>();
 
@@ -155,25 +160,66 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
     });
 
     let tempInputPath = '';
-    if (current.platform === 'youtube') {
-      const resolved = await resolveYoutubeAudio(current.sourceUrl);
-      if (resolved.title) {
-        current = updateItemStatus(current, { title: resolved.title.slice(0, 120) });
+    const cachedUrl = resolvedAudioUrlCache.get(current.id);
+    resolvedAudioUrlCache.delete(current.id);
+    const tempDownloadLimitMb = Math.max(settings.maxFileSizeMb, 45);
+
+    await downloadSemaphore.acquire();
+    try {
+      if (cachedUrl) {
+        try {
+          tempInputPath = await downloadToTempFile({
+            url: cachedUrl,
+            maxSizeMb: tempDownloadLimitMb,
+          });
+        } catch {
+          tempInputPath = '';
+        }
       }
-      tempInputPath = await downloadToTempFile({
-        url: resolved.audioUrl,
-        maxSizeMb: settings.maxFileSizeMb,
-      });
-    } else {
-      const resolved = await resolveTikTokAudio(current.sourceUrl);
-      if (resolved.title) {
-        current = updateItemStatus(current, { title: resolved.title.slice(0, 120) });
+
+      if (!tempInputPath) {
+        if (current.platform === 'youtube') {
+          const fallbackUrls = fallbackSourceUrlsCache.get(current.id) || [];
+          const urlsToTry = Array.from(new Set([current.sourceUrl, ...fallbackUrls].filter(Boolean)));
+          let lastErr: unknown = null;
+
+          for (const candidateUrl of urlsToTry) {
+            if (cancelledQueueIds.has(current.id)) {
+              throw new Error('Cancelled by user');
+            }
+            try {
+              const resolved = await resolveYoutubeAudio(candidateUrl);
+              if (resolved.title && resolved.title !== 'YouTube Audio') {
+                current = updateItemStatus(current, { title: resolved.title.slice(0, 120) });
+              }
+              tempInputPath = await downloadToTempFile({
+                url: resolved.audioUrl,
+                maxSizeMb: tempDownloadLimitMb,
+              });
+              break;
+            } catch (err) {
+              lastErr = err;
+              tempInputPath = '';
+            }
+          }
+
+          if (!tempInputPath) {
+            throw lastErr instanceof Error ? lastErr : new Error('Gagal mengunduh audio YouTube');
+          }
+        } else {
+          const resolved = await resolveTikTokAudio(current.sourceUrl);
+          if (resolved.title) {
+            current = updateItemStatus(current, { title: resolved.title.slice(0, 120) });
+          }
+          tempInputPath = await downloadToTempFile({
+            url: resolved.audioUrl,
+            buffer: resolved.binaryBuffer,
+            maxSizeMb: tempDownloadLimitMb,
+          });
+        }
       }
-      tempInputPath = await downloadToTempFile({
-        url: resolved.audioUrl,
-        buffer: resolved.binaryBuffer,
-        maxSizeMb: settings.maxFileSizeMb,
-      });
+    } finally {
+      downloadSemaphore.release();
     }
 
     if (cancelledQueueIds.has(current.id)) {
@@ -271,6 +317,8 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
     return current;
   } finally {
     cancelledQueueIds.delete(current.id);
+    resolvedAudioUrlCache.delete(current.id);
+    fallbackSourceUrlsCache.delete(current.id);
   }
 }
 
@@ -279,10 +327,6 @@ export async function enqueueUploadBatch(input: BatchJobInput): Promise<{
   items: UploadQueueItem[];
 }> {
   const settings = store.getSettings();
-  const active = store.getActiveBatchForUser(input.waPhone);
-  if (active.length > 0) {
-    throw new Error('User already has an active upload batch in progress');
-  }
 
   const dedupedMap = new Map<string, BatchJobInput['tracks'][number]>();
   for (const track of input.tracks) {
@@ -290,7 +334,12 @@ export async function enqueueUploadBatch(input: BatchJobInput): Promise<{
       dedupedMap.set(track.sourceUrl, track);
     }
   }
-  const uniqueTracks = Array.from(dedupedMap.values()).slice(0, settings.maxLinksPerBatch);
+  const isPrivileged =
+    Boolean(input.allowMax100) || store.isOwner(input.waPhone) || store.isVip(input.waPhone);
+  const maxBatchLimit = isPrivileged
+    ? 100
+    : Math.min(100, Math.max(1, settings.maxLinksPerBatch || 20));
+  const uniqueTracks = Array.from(dedupedMap.values()).slice(0, maxBatchLimit);
 
   const quotaCheck = store.consumeDailyQuota(input.waPhone, uniqueTracks.length);
   if (!quotaCheck.allowed) {
@@ -303,8 +352,15 @@ export async function enqueueUploadBatch(input: BatchJobInput): Promise<{
   const now = new Date().toISOString();
 
   const queueItems: UploadQueueItem[] = uniqueTracks.map((track, idx) => {
+    const id = `q_${batchId}_${idx + 1}`;
+    if (track.resolvedAudioUrl) {
+      resolvedAudioUrlCache.set(id, track.resolvedAudioUrl);
+    }
+    if (track.fallbackSourceUrls && track.fallbackSourceUrls.length > 0) {
+      fallbackSourceUrlsCache.set(id, track.fallbackSourceUrls);
+    }
     const item: UploadQueueItem = {
-      id: `q_${batchId}_${idx + 1}`,
+      id,
       ownerId: input.ownerId,
       waPhone: input.waPhone,
       batchId,

@@ -47,10 +47,10 @@ export const UploadQueueView: React.FC<QueueViewProps> = ({ users, queues, onRef
           .map((s) => s.trim())
           .filter(Boolean),
       ),
-    ).slice(0, 20);
+    ).slice(0, 100);
 
     if (urls.length === 0) {
-      setError('Paste 1 to 20 YouTube or TikTok URLs first.');
+      setError('Paste 1 to 100 YouTube or TikTok URLs first.');
       return;
     }
 
@@ -169,7 +169,7 @@ export const UploadQueueView: React.FC<QueueViewProps> = ({ users, queues, onRef
           rows={4}
           value={linksRaw}
           onChange={(e) => setLinksRaw(e.target.value)}
-          placeholder="Paste YouTube or TikTok URLs separated by spaces or new lines (max 20 links)..."
+          placeholder="Paste YouTube or TikTok URLs separated by spaces or new lines (max 100 links)..."
           className="w-full rounded-xl bg-black/70 border border-white/15 p-4 text-sm font-mono text-white placeholder:text-zinc-600 focus:outline-none focus:border-[#8cfe00]"
         />
 

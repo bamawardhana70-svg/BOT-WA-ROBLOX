@@ -19,6 +19,10 @@ import type {
   MusicLibraryItem,
   PendingBatchSession,
   ServerStorageStatus,
+  TelegramKnownGroup,
+  TelegramKnownUser,
+  TelegramMemberCacheItem,
+  TelegramSessionInfo,
   UploadHistoryItem,
   UploadQueueItem,
   VipUserRecord,
@@ -50,6 +54,12 @@ interface ProviderSecretsVault {
   encryptedTheresavApiKey?: string;
   encryptedYtBackendSecret?: string;
   encryptedDefaultRobloxApiKey?: string;
+  encryptedUcCloudCookie?: string;
+  encryptedTelegramBotToken?: string;
+  telegramBotId?: string;
+  telegramBotUsername?: string;
+  telegramBotFirstName?: string;
+  telegramTokenMasked?: string;
   defaultRobloxUserId?: string;
   defaultRobloxUsername?: string;
   defaultRobloxKeyMasked?: string;
@@ -66,10 +76,13 @@ interface PersistedVault {
   settings: AppSettings;
   logs: BotLogEntry[];
   baileysAuth: Record<string, string>;
+  telegramGroups: Record<string, TelegramKnownGroup>;
+  telegramUsers: Record<string, TelegramKnownUser>;
   providerSecrets?: ProviderSecretsVault;
   sessionMeta: {
     phoneNumber: string;
     workerLockId: string;
+    lastPrayerSentKey?: string;
   };
   lastSavedAt?: string;
 }
@@ -101,10 +114,21 @@ function createDefaultVault(): PersistedVault {
       robloxDescription: 'Uploaded via BAXDEV WA Music Uploader',
       xyloServers: process.env.XYLO_SERVERS || 'server1,server2,server3',
       ytBackendUrl: process.env.YT_BACKEND_URL || '',
+      ucCloudUrl: process.env.UC_CLOUD_API_URL || '',
+      telegramOwnerIds: process.env.TELEGRAM_OWNER_ID || '',
+      telegramAutoStart: true,
+      prayerEnabled: true,
+      prayerCityId: '1301',
+      prayerCityName: 'KOTA JAKARTA',
+      prayerTimezone: 'Asia/Jakarta',
+      prayerTarget: 'groups',
+      prayerMutedJids: [],
       updatedAt: now,
     },
     logs: [],
     baileysAuth: {},
+    telegramGroups: {},
+    telegramUsers: {},
     providerSecrets: {},
     sessionMeta: {
       phoneNumber: process.env.ADMIN_PHONE || '',
@@ -119,6 +143,7 @@ class BaxdevStore {
   private pendingBatches = new Map<string, PendingBatchSession>();
   private saveTimer: NodeJS.Timeout | null = null;
   private sessionInfo: WhatsappSessionInfo;
+  private telegramSessionInfo: TelegramSessionInfo;
 
   constructor() {
     this.vault = this.loadVault();
@@ -134,6 +159,24 @@ class BaxdevStore {
       lastDisconnectReason: null,
       uptimeStartedAt: null,
       reconnectAttempts: 0,
+    };
+    const tgToken = this.getTelegramBotToken();
+    this.telegramSessionInfo = {
+      status: 'DISCONNECTED',
+      botId: this.vault.providerSecrets?.telegramBotId || null,
+      botUsername: this.vault.providerSecrets?.telegramBotUsername || null,
+      botFirstName: this.vault.providerSecrets?.telegramBotFirstName || null,
+      tokenMasked: tgToken ? maskApiKey(tgToken) : null,
+      hasToken: Boolean(tgToken),
+      ownerIds: this.getTelegramOwnerIds(),
+      knownGroupsCount: Object.keys(this.vault.telegramGroups || {}).length,
+      knownUsersCount: Object.keys(this.vault.telegramUsers || {}).length,
+      lastHeartbeat: new Date().toISOString(),
+      lastError: null,
+      uptimeStartedAt: null,
+      reconnectAttempts: 0,
+      nextReconnectAt: null,
+      lastAutoReconnectAt: null,
     };
   }
 
@@ -155,6 +198,10 @@ class BaxdevStore {
       library: Array.isArray(parsed.library) ? parsed.library : [],
       logs: Array.isArray(parsed.logs) ? parsed.logs : [],
       baileysAuth: parsed.baileysAuth && typeof parsed.baileysAuth === 'object' ? parsed.baileysAuth : {},
+      telegramGroups:
+        parsed.telegramGroups && typeof parsed.telegramGroups === 'object' ? parsed.telegramGroups : {},
+      telegramUsers:
+        parsed.telegramUsers && typeof parsed.telegramUsers === 'object' ? parsed.telegramUsers : {},
       providerSecrets:
         parsed.providerSecrets && typeof parsed.providerSecrets === 'object' ? parsed.providerSecrets : {},
       sessionMeta: {
@@ -357,12 +404,179 @@ class BaxdevStore {
     return this.isBaileysCredsRegistered();
   }
 
+  public getTelegramSessionInfo(): TelegramSessionInfo {
+    const token = this.getTelegramBotToken();
+    return {
+      ...this.telegramSessionInfo,
+      hasToken: Boolean(token),
+      tokenMasked: token ? maskApiKey(token) : null,
+      ownerIds: this.getTelegramOwnerIds(),
+      knownGroupsCount: Object.keys(this.vault.telegramGroups || {}).length,
+      knownUsersCount: Object.keys(this.vault.telegramUsers || {}).length,
+    };
+  }
+
+  public updateTelegramSessionInfo(patch: Partial<TelegramSessionInfo>): TelegramSessionInfo {
+    this.telegramSessionInfo = {
+      ...this.telegramSessionInfo,
+      ...patch,
+      lastHeartbeat: new Date().toISOString(),
+    };
+    const nextSnapshot = this.getTelegramSessionInfo();
+    this.broadcast('telegram', nextSnapshot);
+    return nextSnapshot;
+  }
+
+  public getTelegramBotToken(): string {
+    const envVal = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    if (envVal) return envVal;
+    const enc = this.vault.providerSecrets?.encryptedTelegramBotToken;
+    if (enc) {
+      try {
+        return decryptSecret(enc);
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  }
+
+  public getTelegramOwnerIds(): string[] {
+    const raw = `${process.env.TELEGRAM_OWNER_ID || ''},${this.vault.settings.telegramOwnerIds || ''}`;
+    const ids = new Set<string>();
+    for (const part of raw.split(/[\s,;]+/)) {
+      const digits = part.replace(/\D/g, '');
+      if (digits.length >= 5) {
+        ids.add(digits);
+      }
+    }
+    return Array.from(ids);
+  }
+
+  public recordTelegramGroup(chat: {
+    chatId: string;
+    title: string;
+    type: 'group' | 'supergroup';
+  }): TelegramKnownGroup {
+    const existing = this.vault.telegramGroups[chat.chatId];
+    const next: TelegramKnownGroup = {
+      chatId: chat.chatId,
+      title: (chat.title || existing?.title || 'Telegram Group').slice(0, 128),
+      type: chat.type,
+      members: existing?.members || {},
+      updatedAt: new Date().toISOString(),
+    };
+    this.vault.telegramGroups[chat.chatId] = next;
+    // Cap stored groups at 200 (most recently updated)
+    const entries = Object.entries(this.vault.telegramGroups);
+    if (entries.length > 200) {
+      entries.sort((a, b) => b[1].updatedAt.localeCompare(a[1].updatedAt));
+      this.vault.telegramGroups = Object.fromEntries(entries.slice(0, 200));
+    }
+    this.schedulePersist();
+    return next;
+  }
+
+  public recordTelegramGroupMember(
+    chatId: string,
+    member: Omit<TelegramMemberCacheItem, 'lastSeenAt'>,
+  ): void {
+    const grp = this.vault.telegramGroups[chatId];
+    if (!grp || !member.userId) return;
+    const prev = grp.members[member.userId];
+    grp.members[member.userId] = {
+      userId: member.userId,
+      username: member.username ?? prev?.username,
+      firstName: member.firstName ?? prev?.firstName,
+      lastName: member.lastName ?? prev?.lastName,
+      admin: member.admin !== undefined ? member.admin : prev?.admin ?? null,
+      lastSeenAt: new Date().toISOString(),
+    };
+    const memberEntries = Object.entries(grp.members);
+    if (memberEntries.length > 500) {
+      memberEntries.sort((a, b) => b[1].lastSeenAt.localeCompare(a[1].lastSeenAt));
+      grp.members = Object.fromEntries(memberEntries.slice(0, 500));
+    }
+    grp.updatedAt = new Date().toISOString();
+    this.schedulePersist();
+  }
+
+  public syncTelegramGroupAdmins(
+    chatId: string,
+    admins: Array<{
+      userId: string;
+      username?: string;
+      firstName?: string;
+      lastName?: string;
+      admin: 'admin' | 'superadmin';
+    }>,
+  ): void {
+    const grp = this.vault.telegramGroups[chatId];
+    if (!grp) return;
+    const adminMap = new Map(admins.map((a) => [a.userId, a]));
+    for (const [uid, m] of Object.entries(grp.members)) {
+      if (!adminMap.has(uid)) {
+        m.admin = null;
+      }
+    }
+    for (const a of admins) {
+      const prev = grp.members[a.userId];
+      grp.members[a.userId] = {
+        userId: a.userId,
+        username: a.username ?? prev?.username,
+        firstName: a.firstName ?? prev?.firstName,
+        lastName: a.lastName ?? prev?.lastName,
+        admin: a.admin,
+        lastSeenAt: prev?.lastSeenAt || new Date().toISOString(),
+      };
+    }
+    grp.updatedAt = new Date().toISOString();
+    this.schedulePersist();
+  }
+
+  public removeTelegramGroup(chatId: string): void {
+    if (this.vault.telegramGroups[chatId]) {
+      delete this.vault.telegramGroups[chatId];
+      this.schedulePersist();
+    }
+  }
+
+  public listTelegramGroups(): TelegramKnownGroup[] {
+    return Object.values(this.vault.telegramGroups || {});
+  }
+
+  public getTelegramGroup(chatId: string): TelegramKnownGroup | undefined {
+    return this.vault.telegramGroups?.[chatId];
+  }
+
+  public recordTelegramUser(user: Omit<TelegramKnownUser, 'lastSeenAt'>): void {
+    if (!user.userId) return;
+    this.vault.telegramUsers[user.userId] = {
+      userId: user.userId,
+      username: user.username,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      lastSeenAt: new Date().toISOString(),
+    };
+    const entries = Object.entries(this.vault.telegramUsers);
+    if (entries.length > 1000) {
+      entries.sort((a, b) => b[1].lastSeenAt.localeCompare(a[1].lastSeenAt));
+      this.vault.telegramUsers = Object.fromEntries(entries.slice(0, 1000));
+    }
+    this.schedulePersist();
+  }
+
+  public listTelegramUsers(): TelegramKnownUser[] {
+    return Object.values(this.vault.telegramUsers || {});
+  }
+
   public isVaultEmptyForRestore(): boolean {
     const ps = this.vault.providerSecrets;
     const hasProviderSecrets = Boolean(
       ps?.encryptedTheresavApiKey ||
         ps?.encryptedYtBackendSecret ||
-        ps?.encryptedDefaultRobloxApiKey,
+        ps?.encryptedDefaultRobloxApiKey ||
+        ps?.encryptedTelegramBotToken,
     );
     return (
       Object.keys(this.vault.users).length === 0 &&
@@ -414,10 +628,23 @@ class BaxdevStore {
       baileysAuth: this.getCompactBaileysAuth(),
       dailyUsage: this.vault.dailyUsage,
       providerSecrets: this.vault.providerSecrets || {},
+      telegramGroups: this.vault.telegramGroups || {},
+      telegramUsers: this.vault.telegramUsers || {},
       sessionMeta: this.vault.sessionMeta,
       settingsExtras: {
         xyloServers: this.vault.settings.xyloServers || '',
         ytBackendUrl: this.vault.settings.ytBackendUrl || '',
+        ucCloudUrl: this.vault.settings.ucCloudUrl || '',
+        telegramOwnerIds: this.vault.settings.telegramOwnerIds || '',
+        telegramAutoStart: this.vault.settings.telegramAutoStart !== false,
+        prayerEnabled: this.vault.settings.prayerEnabled !== false,
+        prayerCityId: this.vault.settings.prayerCityId || '1301',
+        prayerCityName: this.vault.settings.prayerCityName || 'KOTA JAKARTA',
+        prayerTimezone: this.vault.settings.prayerTimezone || 'Asia/Jakarta',
+        prayerTarget: this.vault.settings.prayerTarget || 'groups',
+        prayerMutedJids: Array.isArray(this.vault.settings.prayerMutedJids)
+          ? this.vault.settings.prayerMutedJids
+          : [],
       },
     };
     const gz = zlib.gzipSync(Buffer.from(JSON.stringify(compactPayload), 'utf8'));
@@ -434,8 +661,22 @@ class BaxdevStore {
       baileysAuth?: Record<string, string>;
       dailyUsage?: Record<string, DailyQuotaUsage>;
       providerSecrets?: PersistedVault['providerSecrets'];
+      telegramGroups?: Record<string, TelegramKnownGroup>;
+      telegramUsers?: Record<string, TelegramKnownUser>;
       sessionMeta?: PersistedVault['sessionMeta'];
-      settingsExtras?: { xyloServers?: string; ytBackendUrl?: string };
+      settingsExtras?: {
+        xyloServers?: string;
+        ytBackendUrl?: string;
+        ucCloudUrl?: string;
+        telegramOwnerIds?: string;
+        telegramAutoStart?: boolean;
+        prayerEnabled?: boolean;
+        prayerCityId?: string;
+        prayerCityName?: string;
+        prayerTimezone?: 'Asia/Jakarta' | 'Asia/Makassar' | 'Asia/Jayapura';
+        prayerTarget?: 'groups' | 'all';
+        prayerMutedJids?: string[];
+      };
     };
 
     let restored = 0;
@@ -455,6 +696,22 @@ class BaxdevStore {
       for (const [k, v] of Object.entries(parsed.dailyUsage)) {
         if (v && !this.vault.dailyUsage[k]) {
           this.vault.dailyUsage[k] = v;
+          restored += 1;
+        }
+      }
+    }
+    if (parsed.telegramGroups && typeof parsed.telegramGroups === 'object') {
+      for (const [k, v] of Object.entries(parsed.telegramGroups)) {
+        if (v && !this.vault.telegramGroups[k]) {
+          this.vault.telegramGroups[k] = v;
+          restored += 1;
+        }
+      }
+    }
+    if (parsed.telegramUsers && typeof parsed.telegramUsers === 'object') {
+      for (const [k, v] of Object.entries(parsed.telegramUsers)) {
+        if (v && !this.vault.telegramUsers[k]) {
+          this.vault.telegramUsers[k] = v;
           restored += 1;
         }
       }
@@ -487,6 +744,35 @@ class BaxdevStore {
       this.vault.settings.ytBackendUrl = parsed.settingsExtras.ytBackendUrl;
       restored += 1;
     }
+    if (parsed.settingsExtras?.ucCloudUrl && !this.vault.settings.ucCloudUrl) {
+      this.vault.settings.ucCloudUrl = parsed.settingsExtras.ucCloudUrl;
+      restored += 1;
+    }
+    if (parsed.settingsExtras?.telegramOwnerIds && !this.vault.settings.telegramOwnerIds) {
+      this.vault.settings.telegramOwnerIds = parsed.settingsExtras.telegramOwnerIds;
+      restored += 1;
+    }
+    if (typeof parsed.settingsExtras?.telegramAutoStart === 'boolean') {
+      this.vault.settings.telegramAutoStart = parsed.settingsExtras.telegramAutoStart;
+    }
+    if (typeof parsed.settingsExtras?.prayerEnabled === 'boolean') {
+      this.vault.settings.prayerEnabled = parsed.settingsExtras.prayerEnabled;
+    }
+    if (parsed.settingsExtras?.prayerCityId) {
+      this.vault.settings.prayerCityId = parsed.settingsExtras.prayerCityId;
+      if (parsed.settingsExtras.prayerCityName) {
+        this.vault.settings.prayerCityName = parsed.settingsExtras.prayerCityName;
+      }
+    }
+    if (parsed.settingsExtras?.prayerTimezone) {
+      this.vault.settings.prayerTimezone = parsed.settingsExtras.prayerTimezone;
+    }
+    if (parsed.settingsExtras?.prayerTarget) {
+      this.vault.settings.prayerTarget = parsed.settingsExtras.prayerTarget;
+    }
+    if (Array.isArray(parsed.settingsExtras?.prayerMutedJids)) {
+      this.vault.settings.prayerMutedJids = parsed.settingsExtras.prayerMutedJids;
+    }
 
     if (restored > 0) {
       this.persistNow();
@@ -511,6 +797,8 @@ class BaxdevStore {
       logs: this.vault.logs.slice(0, 150),
       settings: this.vault.settings,
       baileysAuth: this.getCompactBaileysAuth(),
+      telegramGroups: this.vault.telegramGroups,
+      telegramUsers: this.vault.telegramUsers,
       providerSecrets: this.vault.providerSecrets,
       sessionMeta: this.vault.sessionMeta,
     };
@@ -575,6 +863,22 @@ class BaxdevStore {
       for (const [k, v] of Object.entries(parsed.dailyUsage)) {
         if (v && !this.vault.dailyUsage[k]) {
           this.vault.dailyUsage[k] = v;
+          count += 1;
+        }
+      }
+    }
+    if (parsed.telegramGroups && typeof parsed.telegramGroups === 'object') {
+      for (const [k, v] of Object.entries(parsed.telegramGroups)) {
+        if (v && !this.vault.telegramGroups[k]) {
+          this.vault.telegramGroups[k] = v;
+          count += 1;
+        }
+      }
+    }
+    if (parsed.telegramUsers && typeof parsed.telegramUsers === 'object') {
+      for (const [k, v] of Object.entries(parsed.telegramUsers)) {
+        if (v && !this.vault.telegramUsers[k]) {
+          this.vault.telegramUsers[k] = v;
           count += 1;
         }
       }
@@ -771,15 +1075,40 @@ class BaxdevStore {
     return '';
   }
 
+  public getUcCloudCookie(): string {
+    const envVal = process.env.UC_CLOUD_COOKIE?.trim();
+    if (envVal) return envVal;
+    const enc = this.vault.providerSecrets?.encryptedUcCloudCookie;
+    if (enc) {
+      try {
+        return decryptSecret(enc);
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  }
+
+  public getUcCloudApiUrl(): string {
+    return (this.vault.settings.ucCloudUrl || process.env.UC_CLOUD_API_URL || '').trim();
+  }
+
   public setProviderSecrets(secrets: {
     theresavApiKey?: string;
     ytBackendSecret?: string;
     defaultRobloxApiKey?: string;
     defaultRobloxUserId?: string;
     defaultRobloxUsername?: string;
+    ucCloudCookie?: string;
+    telegramBotToken?: string;
+    telegramBotId?: string;
+    telegramBotUsername?: string;
+    telegramBotFirstName?: string;
     clearTheresavApiKey?: boolean;
     clearYtBackendSecret?: boolean;
     clearDefaultRobloxApiKey?: boolean;
+    clearUcCloudCookie?: boolean;
+    clearTelegramBotToken?: boolean;
   }): void {
     this.vault.providerSecrets = this.vault.providerSecrets || {};
     if (secrets.clearTheresavApiKey) {
@@ -811,6 +1140,40 @@ class BaxdevStore {
       }
     }
 
+    if (secrets.clearUcCloudCookie) {
+      delete this.vault.providerSecrets.encryptedUcCloudCookie;
+    } else if (secrets.ucCloudCookie !== undefined) {
+      const cleanCookie = secrets.ucCloudCookie.trim();
+      this.vault.providerSecrets.encryptedUcCloudCookie = cleanCookie
+        ? encryptSecret(cleanCookie)
+        : undefined;
+    }
+
+    if (secrets.clearTelegramBotToken) {
+      delete this.vault.providerSecrets.encryptedTelegramBotToken;
+      delete this.vault.providerSecrets.telegramTokenMasked;
+      delete this.vault.providerSecrets.telegramBotId;
+      delete this.vault.providerSecrets.telegramBotUsername;
+      delete this.vault.providerSecrets.telegramBotFirstName;
+    } else if (secrets.telegramBotToken !== undefined) {
+      const cleanTg = secrets.telegramBotToken.trim();
+      if (cleanTg) {
+        this.vault.providerSecrets.encryptedTelegramBotToken = encryptSecret(cleanTg);
+        this.vault.providerSecrets.telegramTokenMasked = maskApiKey(cleanTg);
+      }
+    }
+
+    if (secrets.telegramBotId !== undefined) {
+      this.vault.providerSecrets.telegramBotId = secrets.telegramBotId.trim() || undefined;
+    }
+    if (secrets.telegramBotUsername !== undefined) {
+      this.vault.providerSecrets.telegramBotUsername = secrets.telegramBotUsername.trim() || undefined;
+    }
+    if (secrets.telegramBotFirstName !== undefined) {
+      this.vault.providerSecrets.telegramBotFirstName =
+        secrets.telegramBotFirstName.trim() || undefined;
+    }
+
     if (secrets.defaultRobloxUserId !== undefined) {
       this.vault.providerSecrets.defaultRobloxUserId = secrets.defaultRobloxUserId.trim() || undefined;
     }
@@ -821,12 +1184,15 @@ class BaxdevStore {
     this.persistNow();
     firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
     this.broadcast('settings', this.getSettings());
+    this.broadcast('telegram', this.getTelegramSessionInfo());
   }
 
   public getSettings(): AppSettings {
     const explicitTheresav = this.getExplicitTheresavApiKey();
     const ytSecret = this.getYtBackendSecret();
     const defaultRobloxKey = this.getDefaultRobloxApiKey();
+    const ucCloudCookie = this.getUcCloudCookie();
+    const tgToken = this.getTelegramBotToken();
     return {
       ...this.vault.settings,
       hasTheresavApiKey: Boolean(explicitTheresav),
@@ -839,6 +1205,15 @@ class BaxdevStore {
         (defaultRobloxKey ? maskApiKey(defaultRobloxKey) : undefined),
       defaultRobloxUsername: this.vault.providerSecrets?.defaultRobloxUsername,
       defaultRobloxUserId: this.vault.providerSecrets?.defaultRobloxUserId,
+      hasUcCloudCookie: Boolean(ucCloudCookie),
+      ucCloudCookieMasked: ucCloudCookie ? maskApiKey(ucCloudCookie) : undefined,
+      ucCloudUrl: this.getUcCloudApiUrl(),
+      hasTelegramBotToken: Boolean(tgToken),
+      telegramBotTokenMasked: tgToken ? maskApiKey(tgToken) : undefined,
+      telegramBotUsername:
+        this.telegramSessionInfo.botUsername || this.vault.providerSecrets?.telegramBotUsername,
+      telegramOwnerIds: this.vault.settings.telegramOwnerIds ?? process.env.TELEGRAM_OWNER_ID ?? '',
+      telegramAutoStart: this.vault.settings.telegramAutoStart !== false,
     };
   }
 
@@ -851,8 +1226,21 @@ class BaxdevStore {
     this.persistNow();
     const current = this.getSettings();
     firestoreMirror.syncSettings(current);
+    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
     this.broadcast('settings', current);
+    if (patch.telegramOwnerIds !== undefined || patch.telegramAutoStart !== undefined) {
+      this.broadcast('telegram', this.getTelegramSessionInfo());
+    }
     return current;
+  }
+
+  public getLastPrayerSentKey(): string {
+    return this.vault.sessionMeta.lastPrayerSentKey || '';
+  }
+
+  public setLastPrayerSentKey(key: string): void {
+    this.vault.sessionMeta.lastPrayerSentKey = key;
+    this.schedulePersist();
   }
 
   public getServerStorageStatus(): ServerStorageStatus {
@@ -879,6 +1267,8 @@ class BaxdevStore {
     if (this.getExplicitTheresavApiKey()) providerKeysSaved.push('Theresav API Key');
     if (this.getYtBackendSecret()) providerKeysSaved.push('YT Backend Secret');
     if (this.getDefaultRobloxApiKey()) providerKeysSaved.push('Default Roblox API Key');
+    if (this.getUcCloudCookie()) providerKeysSaved.push('UC Cloud Cookie');
+    if (this.getTelegramBotToken()) providerKeysSaved.push('Telegram Bot Token');
 
     const usersWithApiKey = Object.values(this.vault.users).filter(
       (u) => Boolean(u.encryptedApiKey && u.encryptedApiKey !== '[ENCRYPTED]'),
@@ -897,6 +1287,9 @@ class BaxdevStore {
         bannedPhones: this.vault.bannedPhones.length,
         baileysAuthKeys: Object.keys(this.vault.baileysAuth).length,
         baileysCredsSaved: this.hasBaileysCreds(),
+        telegramCredsSaved: Boolean(this.getTelegramBotToken()),
+        telegramGroups: Object.keys(this.vault.telegramGroups || {}).length,
+        telegramUsers: Object.keys(this.vault.telegramUsers || {}).length,
         history: this.vault.history.length,
         library: this.vault.library.length,
         queues: this.vault.queues.length,
@@ -923,7 +1316,10 @@ class BaxdevStore {
     const clean = normalizeWaPhone(waPhone);
     if (!clean) return false;
     const envOwner = normalizeWaPhone(process.env.ADMIN_PHONE || '');
-    return clean === OWNER_PHONE || (Boolean(envOwner) && clean === envOwner);
+    if (clean === OWNER_PHONE || (Boolean(envOwner) && clean === envOwner)) {
+      return true;
+    }
+    return this.getTelegramOwnerIds().includes(clean);
   }
 
   public isVip(waPhone: string): boolean {
@@ -962,6 +1358,61 @@ class BaxdevStore {
     firestoreMirror.syncVip(rec);
     this.broadcast('state', this.getDashboardSnapshot());
     return rec;
+  }
+
+  public addVipBatch(
+    rawPhones: string[],
+    days?: number | null,
+    addedBy = OWNER_PHONE,
+    maxBatch = 100,
+  ): {
+    added: VipUserRecord[];
+    invalid: string[];
+    skippedOverflow: number;
+  } {
+    const cap = Math.min(100, Math.max(1, Math.trunc(maxBatch)));
+    const uniqueClean = new Set<string>();
+    const invalid: string[] = [];
+
+    for (const raw of rawPhones) {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) continue;
+      const clean = normalizeWaPhone(trimmed);
+      if (!clean || clean.length < 7 || clean.length > 20) {
+        invalid.push(trimmed);
+        continue;
+      }
+      uniqueClean.add(clean);
+    }
+
+    const allValid = Array.from(uniqueClean);
+    const skippedOverflow = Math.max(0, allValid.length - cap);
+    const targetPhones = allValid.slice(0, cap);
+    if (targetPhones.length === 0) {
+      throw new Error('Tidak ada nomor WhatsApp valid untuk ditambahkan ke VIP.');
+    }
+
+    const now = new Date();
+    const createdIso = now.toISOString();
+    const expiresAt =
+      days && days > 0 ? new Date(now.getTime() + days * 86_400_000).toISOString() : null;
+
+    const added: VipUserRecord[] = [];
+    for (const clean of targetPhones) {
+      const rec: VipUserRecord = {
+        waPhone: clean,
+        addedBy,
+        expiresAt,
+        createdAt: createdIso,
+      };
+      this.vault.vipUsers[clean] = rec;
+      added.push(rec);
+      firestoreMirror.syncVip(rec);
+    }
+
+    this.persistNow();
+    this.broadcast('state', this.getDashboardSnapshot());
+    return { added, invalid, skippedOverflow };
   }
 
   public removeVip(waPhone: string): boolean {
@@ -1042,7 +1493,7 @@ class BaxdevStore {
     date: string;
   } {
     const clean = normalizeWaPhone(waPhone);
-    const owner = clean === OWNER_PHONE;
+    const owner = this.isOwner(clean);
     const vip = this.isVip(clean);
     const unlimited = owner || vip;
     const limit = this.vault.settings.freeDailyLimit ?? 10;
@@ -1100,7 +1551,7 @@ class BaxdevStore {
 
   public refundDailyQuota(waPhone: string, count = 1): void {
     const clean = normalizeWaPhone(waPhone);
-    if (!clean || clean === OWNER_PHONE || this.isVip(clean)) return;
+    if (!clean || this.isOwner(clean) || this.isVip(clean)) return;
     const date = getJakartaDateKey();
     const rec = this.vault.dailyUsage[clean];
     if (rec && rec.date === date && rec.count > 0) {
@@ -1218,6 +1669,33 @@ class BaxdevStore {
       if (typeof s.ytBackendUrl === 'string') {
         this.vault.settings.ytBackendUrl = s.ytBackendUrl;
       }
+      if (typeof s.ucCloudUrl === 'string') {
+        this.vault.settings.ucCloudUrl = s.ucCloudUrl;
+      }
+      if (typeof s.telegramOwnerIds === 'string') {
+        this.vault.settings.telegramOwnerIds = s.telegramOwnerIds;
+      }
+      if (typeof s.telegramAutoStart === 'boolean') {
+        this.vault.settings.telegramAutoStart = s.telegramAutoStart;
+      }
+      if (typeof s.prayerEnabled === 'boolean') {
+        this.vault.settings.prayerEnabled = s.prayerEnabled;
+      }
+      if (typeof s.prayerCityId === 'string' && s.prayerCityId.trim()) {
+        this.vault.settings.prayerCityId = s.prayerCityId.trim();
+      }
+      if (typeof s.prayerCityName === 'string' && s.prayerCityName.trim()) {
+        this.vault.settings.prayerCityName = s.prayerCityName.trim();
+      }
+      if (s.prayerTimezone) {
+        this.vault.settings.prayerTimezone = s.prayerTimezone;
+      }
+      if (s.prayerTarget) {
+        this.vault.settings.prayerTarget = s.prayerTarget;
+      }
+      if (Array.isArray(s.prayerMutedJids)) {
+        this.vault.settings.prayerMutedJids = s.prayerMutedJids;
+      }
       restoredCount += 1;
     }
 
@@ -1246,6 +1724,7 @@ class BaxdevStore {
 
     return {
       session: this.getSessionInfo(),
+      telegram: this.getTelegramSessionInfo(),
       stats: {
         totalUsers: Object.keys(this.vault.users).length,
         totalUploads,
