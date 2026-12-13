@@ -807,6 +807,8 @@ async function fetchJsonWithTimeout(
   }
 }
 
+const DEFAULT_THERESAV_API_KEY = 'U8LwW';
+
 async function probeDownloadableMediaUrl(
   mediaUrl: string,
   apiKey: string,
@@ -816,19 +818,21 @@ async function probeDownloadableMediaUrl(
   try {
     let isTheresavHost = false;
     try {
-      isTheresavHost = new URL(mediaUrl).hostname.toLowerCase().endsWith('theresav.eu');
+      const host = new URL(mediaUrl).hostname.toLowerCase();
+      isTheresavHost = host.endsWith('theresav.com') || host.endsWith('theresav.eu');
     } catch {
       isTheresavHost = false;
     }
 
     const resp = await fetch(mediaUrl, {
       method: 'GET',
+      redirect: 'follow',
       signal: controller.signal,
       headers: {
         'user-agent': BROWSER_UA,
         accept: '*/*',
         range: 'bytes=0-63',
-        ...(isTheresavHost && apiKey ? { 'x-apikey': apiKey } : {}),
+        ...(isTheresavHost && apiKey ? { 'x-api-key': apiKey, 'x-apikey': apiKey } : {}),
       },
     });
 
@@ -863,7 +867,7 @@ async function probeDownloadableMediaUrl(
   }
 }
 
-function extractTheresavAudioCandidate(raw: Record<string, unknown>): {
+function extractAudioDownloadCandidate(raw: Record<string, unknown>): {
   downloadUrl: string;
   title: string;
 } {
@@ -875,17 +879,22 @@ function extractTheresavAudioCandidate(raw: Record<string, unknown>): {
   const candidates = [
     raw.download_url,
     raw.downloadUrl,
+    raw.download,
     raw.url,
     raw.audio,
     raw.mp3,
     resultNode?.download_url,
     resultNode?.downloadUrl,
+    resultNode?.download,
     resultNode?.url,
     resultNode?.audio,
+    resultNode?.mp3,
     dataNode?.download_url,
     dataNode?.downloadUrl,
+    dataNode?.download,
     dataNode?.url,
     dataNode?.audio,
+    dataNode?.mp3,
   ];
 
   const dl = candidates.find((v): v is string => typeof v === 'string' && /^https?:\/\//i.test(v.trim()))?.trim() || '';
@@ -898,17 +907,56 @@ function extractTheresavAudioCandidate(raw: Record<string, unknown>): {
   return { downloadUrl: dl, title: rawTitle };
 }
 
-async function resolveViaTheresavEndpoint(
-  endpointType: 'ytmp3' | 'ytmp4',
-  youtubeUrl: string,
-  apiKey: string,
-): Promise<ResolvedAudioTrack> {
-  const endpoint = `https://api.theresav.eu/api/download/${endpointType}?url=${encodeURIComponent(youtubeUrl)}`;
+async function resolveViaVarhadEndpoint(youtubeUrl: string): Promise<ResolvedAudioTrack> {
+  const endpoint = `https://api.varhad.me/download/ytmp3?url=${encodeURIComponent(youtubeUrl)}`;
   const raw = (await fetchJsonWithTimeout(endpoint, {
     method: 'GET',
     timeoutMs: PROVIDER_TIMEOUT_MS_YTMP3,
     headers: {
-      'x-apikey': apiKey,
+      accept: 'application/json',
+    },
+  })) as Record<string, unknown>;
+
+  if (raw.status === false || raw.success === false) {
+    const errDetail =
+      (typeof raw.error === 'string' && raw.error) ||
+      (typeof raw.message === 'string' && raw.message) ||
+      'status=false';
+    throw new Error(`Varhad YTMP3 error: ${errDetail}`);
+  }
+
+  const { downloadUrl, title } = extractAudioDownloadCandidate(raw);
+  if (!downloadUrl) {
+    throw new Error('Varhad YTMP3 tidak mengembalikan URL download yang valid.');
+  }
+
+  const safeUrl = validateExternalDownloadUrl(downloadUrl);
+  const probe = await probeDownloadableMediaUrl(safeUrl, '');
+  if (!probe.ok) {
+    throw new Error(`Stream Varhad YTMP3 ditolak (${probe.reason || `HTTP ${probe.status}`})`);
+  }
+
+  return {
+    title,
+    audioUrl: safeUrl,
+    provider: 'Varhad YTMP3',
+  };
+}
+
+async function resolveViaTheresavEndpoint(
+  endpointType: 'ytmp3' | 'ytmp4',
+  youtubeUrl: string,
+  apiKey: string,
+  domain: 'api.theresav.com' | 'api.theresav.eu' = 'api.theresav.com',
+): Promise<ResolvedAudioTrack> {
+  const endpoint = `https://${domain}/api/download/${endpointType}?url=${encodeURIComponent(youtubeUrl)}`;
+  const raw = (await fetchJsonWithTimeout(endpoint, {
+    method: 'GET',
+    timeoutMs: PROVIDER_TIMEOUT_MS_YTMP3,
+    headers: {
+      accept: 'application/json',
+      'x-api-key': apiKey,
+      ...(domain === 'api.theresav.eu' ? { 'x-apikey': apiKey } : {}),
     },
   })) as Record<string, unknown>;
 
@@ -920,7 +968,7 @@ async function resolveViaTheresavEndpoint(
     throw new Error(`Theresav ${endpointType.toUpperCase()} error: ${errDetail}`);
   }
 
-  const { downloadUrl, title } = extractTheresavAudioCandidate(raw);
+  const { downloadUrl, title } = extractAudioDownloadCandidate(raw);
   if (!downloadUrl) {
     throw new Error(`Theresav ${endpointType.toUpperCase()} tidak mengembalikan download_url yang valid.`);
   }
@@ -939,11 +987,7 @@ async function resolveViaTheresavEndpoint(
 }
 
 export async function resolveYoutubeAudio(youtubeUrl: string): Promise<ResolvedAudioTrack> {
-  const apiKey = store.getTheresavApiKey().trim();
-  if (!apiKey) {
-    throw new Error('Theresav API key belum dikonfigurasi.');
-  }
-
+  const apiKey = store.getTheresavApiKey().trim() || DEFAULT_THERESAV_API_KEY;
   const videoId = extractYoutubeVideoId(youtubeUrl);
   const urlVariants = Array.from(
     new Set(
@@ -953,10 +997,34 @@ export async function resolveYoutubeAudio(youtubeUrl: string): Promise<ResolvedA
     ),
   );
 
-  // Order: primary ytmp3 across URL variants (bypasses stale 403 cache), then ytmp4 on Theresav (extracts MP3 via FFmpeg)
-  const plan: Array<{ endpointType: 'ytmp3' | 'ytmp4'; targetUrl: string }> = [
-    ...urlVariants.slice(0, 2).map((targetUrl) => ({ endpointType: 'ytmp3' as const, targetUrl })),
-    ...urlVariants.slice(0, 2).map((targetUrl) => ({ endpointType: 'ytmp4' as const, targetUrl })),
+  const primaryWatchUrl = urlVariants[0];
+  const secondaryUrl = urlVariants[1] || primaryWatchUrl;
+
+  const plan: Array<{ label: string; run: () => Promise<ResolvedAudioTrack> }> = [
+    {
+      label: 'Varhad YTMP3',
+      run: () => resolveViaVarhadEndpoint(primaryWatchUrl),
+    },
+    {
+      label: 'Theresav YTMP3',
+      run: () => resolveViaTheresavEndpoint('ytmp3', primaryWatchUrl, apiKey, 'api.theresav.com'),
+    },
+    ...(secondaryUrl !== primaryWatchUrl
+      ? [
+          {
+            label: 'Varhad YTMP3 (short)',
+            run: () => resolveViaVarhadEndpoint(secondaryUrl),
+          },
+          {
+            label: 'Theresav YTMP3 (short)',
+            run: () => resolveViaTheresavEndpoint('ytmp3', secondaryUrl, apiKey, 'api.theresav.com'),
+          },
+        ]
+      : []),
+    {
+      label: 'Theresav YTMP4 fallback',
+      run: () => resolveViaTheresavEndpoint('ytmp4', primaryWatchUrl, apiKey, 'api.theresav.com'),
+    },
   ];
 
   return theresavLimiter.run(async () => {
@@ -964,24 +1032,20 @@ export async function resolveYoutubeAudio(youtubeUrl: string): Promise<ResolvedA
     for (let i = 0; i < plan.length; i += 1) {
       const step = plan[i];
       try {
-        const resolved = await resolveViaTheresavEndpoint(step.endpointType, step.targetUrl, apiKey);
+        const resolved = await step.run();
         store.addLog('INFO', 'YT_DOWNLOADER', `Resolved "${resolved.title}" via ${resolved.provider}`);
         return resolved;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'unknown error';
-        errors.push(`${step.endpointType}: ${msg}`);
-        store.addLog(
-          'WARN',
-          'YT_DOWNLOADER',
-          `Theresav ${step.endpointType.toUpperCase()} (${step.targetUrl}) failed: ${msg}`,
-        );
+        errors.push(`${step.label}: ${msg}`);
+        store.addLog('WARN', 'YT_DOWNLOADER', `${step.label} (${primaryWatchUrl}) failed: ${msg}`);
         if (i < plan.length - 1) {
           await new Promise((r) => setTimeout(r, 150));
         }
       }
     }
 
-    throw new Error(`Theresav API gagal (${errors[errors.length - 1] || 'HTTP 403'})`);
+    throw new Error(`YouTube MP3 API gagal (${errors[errors.length - 1] || 'HTTP 403'})`);
   });
 }
 

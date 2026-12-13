@@ -49,6 +49,7 @@ import {
   type PrayerTimeKey,
 } from './prayer.js';
 import { telegramBot } from './telegram.js';
+import { voipCaller } from './voipCaller.js';
 
 const BOT_PHOTO_PATH = path.resolve(
   process.cwd(),
@@ -1036,6 +1037,7 @@ class WhatsappBotManager {
   }
 
   private closeActiveSocket(): void {
+    voipCaller.detachSocket();
     this.clearPreventiveReconnectTimer();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1257,6 +1259,7 @@ class WhatsappBotManager {
           const jid = sock.user?.id || null;
           const name = sock.user?.name || null;
           this.lastConnectedAt = Date.now();
+          voipCaller.attachSocket(sock);
           this.startSocketHeartbeat(sock);
           this.schedulePreventiveReconnect(PREVENTIVE_RECONNECT_INTERVAL_MS);
           store.updateSessionInfo({
@@ -2379,6 +2382,12 @@ class WhatsappBotManager {
               },
               triggerPrayerAnnouncement: (opts) => this.sendPrayerAnnouncementNow(opts),
               triggerReconnect: (reason) => this.reconnectNow(reason || 'owner_cmd'),
+              callMusic: (callParams) => voipCaller.startMusicCall(callParams),
+              callMusicGroup: (groupCallParams) => voipCaller.startGroupMusicCall(groupCallParams),
+              stopMusicCall: (reason) => voipCaller.stopActiveCall(reason),
+              muteMusicCall: (muted) => voipCaller.setMuted(muted),
+              getMusicCallStatus: () => voipCaller.getActiveCallInfo(),
+              warmupVoip: () => voipCaller.warmupEngine(),
               onDeferredOutcome: async (succeeded) => {
                 await reactToMessage(succeeded ? '✅' : '❌');
               },

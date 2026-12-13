@@ -6,6 +6,7 @@ import {
   convertBufferToVoiceNoteOgg,
   downloadToTempFile,
   extractMp3FromBuffer,
+  probeAudioFile,
   trimAudioBuffer,
   type AudioEffectType,
 } from '../audio/ffmpeg.js';
@@ -74,6 +75,11 @@ import type {
   WaMessageKeyLike,
   WhatsappSessionInfo,
 } from '../types.js';
+import type {
+  ActiveMusicCallInfo,
+  StartGroupMusicCallParams,
+  StartMusicCallParams,
+} from './voipCaller.js';
 
 export interface QuickReplyButton {
   id: string;
@@ -310,6 +316,13 @@ export const DOT_COMMANDS = new Set([
   '.ytsearch',
   '.yts',
   '.ytterbaru',
+  '.music',
+  '.musicgc',
+  '.playgc',
+  '.stopmusic',
+  '.endcall',
+  '.mutecall',
+  '.unmutecall',
   '.uc',
   '.ucdl',
   '.uccloud',
@@ -576,6 +589,9 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '│ ▸ *.uc* `<link uc>` — Download UC Cloud *(Khusus Private Chat)*',
     '│ ▸ *.tt* `<link>` · *.ttmp3* `<link>` — Video/MP3 TikTok',
     '│ ▸ *.ytmp3* `<link/judul>` — Download MP3 YouTube (bisa multi)',
+    '│ ▸ *.music* `<@tag/no> <judul>` — Telepon target & putar lagu',
+    '│ ▸ *.musicgc* `<judul>` — Putar musik di grup via panggilan suara',
+    '│ ▸ *.stopmusic* · *.mutecall* — Hentikan / mute panggilan musik',
     '│ ▸ *.ytmeta* `<link/judul>` — Cek metadata terbaru & link aktif YT/TT',
     '│ ▸ *.ytsearch* / *.ytterbaru* `<judul>` — Cari 5 video YouTube terbaru',
     '│ ▸ *.cut* `<awal> [akhir]` — Potong audio/video jadi MP3',
@@ -670,6 +686,9 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         { id: '.tt', title: 'Download Video TikTok (.tt)', description: 'Unduh video TikTok tanpa watermark' },
         { id: '.ttmp3', title: 'Download Audio TikTok (.ttmp3)', description: 'Unduh audio/MP3 dari link TikTok' },
         { id: '.ytmp3', title: 'Download YouTube MP3 (.ytmp3)', description: 'Unduh 1 atau banyak audio/MP3 YouTube sekaligus' },
+        { id: '.music', title: 'Telepon & Putar Musik (.music)', description: 'Bot menelpon @tag/nomor lalu memutar lagu di call' },
+        { id: '.musicgc', title: 'Musik Call Grup (.musicgc)', description: 'Putar musik via voice call ke grup WhatsApp' },
+        { id: '.stopmusic', title: 'Stop Panggilan Musik (.stopmusic)', description: 'Akhiri panggilan suara musik yang sedang aktif' },
         { id: '.cut', title: 'Potong Audio/Video (.cut)', description: 'Cut audio berdasarkan detik/menit ke MP3' },
         { id: '.tomp3', title: 'Video ke MP3 (.tomp3)', description: 'Ekstrak audio MP3 dari video atau VN' },
         { id: '.vn', title: 'Ubah ke Voice Note (.vn)', description: 'Konversi audio/video jadi Voice Note (PTT)' },
@@ -1522,6 +1541,12 @@ export async function handleIncomingWhatsappCommand(params: {
     skippedReason?: string;
   }>;
   triggerReconnect?: (reason?: string) => Promise<WhatsappSessionInfo | TelegramSessionInfo>;
+  callMusic?: (params: StartMusicCallParams) => Promise<ActiveMusicCallInfo>;
+  callMusicGroup?: (params: StartGroupMusicCallParams) => Promise<ActiveMusicCallInfo>;
+  stopMusicCall?: (reason?: string) => boolean;
+  muteMusicCall?: (muted: boolean) => boolean;
+  getMusicCallStatus?: () => ActiveMusicCallInfo | null;
+  warmupVoip?: () => Promise<void>;
   onDeferredOutcome?: (succeeded: boolean) => Promise<void> | void;
 }): Promise<CommandOutcome> {
   const {
@@ -1564,6 +1589,12 @@ export async function handleIncomingWhatsappCommand(params: {
     sendHidetag,
     triggerPrayerAnnouncement,
     triggerReconnect,
+    callMusic,
+    callMusicGroup,
+    stopMusicCall,
+    muteMusicCall,
+    getMusicCallStatus,
+    warmupVoip,
     onDeferredOutcome,
   } = params;
   const sendButtons: SendWaButtons =
@@ -4780,6 +4811,442 @@ export async function handleIncomingWhatsappCommand(params: {
       );
     }
     return 'success';
+  }
+
+  if (cmd === '.stopmusic' || cmd === '.endcall') {
+    if (platform !== 'whatsapp' || !stopMusicCall) {
+      await sendText(waJid, 'Fitur panggilan suara musik hanya tersedia di WhatsApp.');
+      return 'failed';
+    }
+    const active = getMusicCallStatus?.();
+    const stopped = stopMusicCall('stopped_by_user');
+    if (!stopped) {
+      await sendText(waJid, 'Tidak ada panggilan musik yang sedang aktif saat ini.');
+      return 'failed';
+    }
+    await sendText(
+      waJid,
+      `📵 Panggilan musik dihentikan${active ? `: *${active.trackTitle}* (${active.targetLabel})` : ''}.`,
+    );
+    return 'success';
+  }
+
+  if (cmd === '.mutecall' || cmd === '.unmutecall') {
+    if (platform !== 'whatsapp' || !muteMusicCall) {
+      await sendText(waJid, 'Fitur panggilan suara musik hanya tersedia di WhatsApp.');
+      return 'failed';
+    }
+    const shouldMute = cmd === '.mutecall';
+    const ok = muteMusicCall(shouldMute);
+    if (!ok) {
+      await sendText(waJid, 'Tidak ada panggilan musik yang sedang aktif.');
+      return 'failed';
+    }
+    await sendText(
+      waJid,
+      shouldMute ? '🔇 Audio panggilan di-mute.' : '🔊 Audio panggilan dibuka kembali (unmute).',
+    );
+    return 'success';
+  }
+
+  if (cmd === '.music' || cmd === '.musicgc' || cmd === '.playgc') {
+    if (platform !== 'whatsapp' || !callMusic || !callMusicGroup) {
+      await sendText(waJid, 'Fitur panggilan musik WhatsApp (.music / .musicgc) hanya tersedia di WhatsApp.');
+      return 'failed';
+    }
+
+    const resolveAndDownloadMusicTrack = async (
+      query: string,
+    ): Promise<{ title: string; provider: string; filePath: string; durationSec: number }> => {
+      const fsMod = await import('node:fs');
+      const maxSizeMb = Math.max(25, store.getSettings().maxFileSizeMb || 45);
+      const urls = extractUrls(query);
+
+      const tryDownloadCandidate = async (
+        youtubeUrl: string,
+        fallbackTitle?: string,
+        fallbackDurationSec?: number,
+      ): Promise<{ title: string; provider: string; filePath: string; durationSec: number }> => {
+        let resolved = await resolveYoutubeAudio(youtubeUrl, { skipProbe: true });
+        let filePath: string;
+        try {
+          filePath = await downloadToTempFile({
+            url: resolved.audioUrl,
+            maxSizeMb,
+          });
+        } catch {
+          resolved = await resolveYoutubeAudio(youtubeUrl, { skipProbe: false, bypassCache: true });
+          filePath = await downloadToTempFile({
+            url: resolved.audioUrl,
+            maxSizeMb,
+          });
+        }
+
+        const title =
+          resolved.title && resolved.title !== 'YouTube Audio'
+            ? resolved.title
+            : fallbackTitle || 'YouTube Audio';
+
+        let durationSec = resolved.durationSec || fallbackDurationSec || 0;
+        if (!durationSec || durationSec <= 0) {
+          try {
+            const probed = await probeAudioFile(filePath);
+            if (Number.isFinite(probed.durationSec) && probed.durationSec > 0) {
+              durationSec = Math.ceil(probed.durationSec);
+            }
+          } catch {
+            // fallback below if ffprobe cannot inspect
+          }
+        }
+        if (!durationSec || durationSec <= 0) {
+          durationSec = 180;
+        }
+
+        if (!fsMod.existsSync(filePath) || fsMod.statSync(filePath).size < 1024) {
+          try {
+            if (fsMod.existsSync(filePath)) fsMod.unlinkSync(filePath);
+          } catch {
+            // ignore
+          }
+          throw new Error('File audio hasil unduhan kosong atau korup.');
+        }
+
+        return {
+          title,
+          provider: resolved.provider,
+          filePath,
+          durationSec,
+        };
+      };
+
+      if (urls.length > 0) {
+        const validated = validatePlatformMediaUrl(urls[0]);
+        if (!validated.valid || validated.platform !== 'youtube') {
+          throw new Error('Link harus berupa URL YouTube yang valid.');
+        }
+        return tryDownloadCandidate(validated.url);
+      }
+
+      const candidates = await searchYoutubeMetadataCandidates(query, 3);
+      let lastErr: unknown = null;
+      for (const cand of candidates) {
+        try {
+          return await tryDownloadCandidate(cand.youtubeUrl, cand.title, cand.durationSec);
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error('Lagu tidak ditemukan atau gagal diunduh.');
+    };
+
+    const cleanupTempAudio = async (filePath: string) => {
+      try {
+        const fsMod = await import('node:fs');
+        if (filePath && fsMod.existsSync(filePath)) {
+          fsMod.unlinkSync(filePath);
+        }
+      } catch {
+        // ignore cleanup error
+      }
+    };
+
+    if (cmd === '.musicgc' || cmd === '.playgc') {
+      if (!isGroup || !getGroupMetadata) {
+        await sendButtons(waJid, {
+          title: 'KHUSUS GRUP WHATSAPP (.musicgc)',
+          body: [
+            '┌─❖ PLAY MUSIC VIA GROUP CALL',
+            '│ ▸ Perintah *.musicgc <judul>* hanya bisa dijalankan di dalam *Grup WhatsApp*.',
+            '│ ▸ Di private chat atau untuk menelpon nomor tertentu, gunakan:',
+            '│   *.music <nomer/@tag> <judul>*',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [{ id: '.menu', text: 'Menu Utama' }],
+        });
+        return 'failed';
+      }
+
+      const songQuery = rawText.replace(/^\.(musicgc|playgc)\b/i, '').trim() || quotedText?.trim() || '';
+      if (!songQuery) {
+        const active = getMusicCallStatus?.();
+        await sendButtons(waJid, {
+          title: 'MUSIC GROUP CALL (.musicgc)',
+          body: [
+            '┌─❖ PUTAR MUSIK DI GRUP VIA CALL',
+            '│ ▸ *.musicgc* `<judul lagu / link YouTube>`',
+            '│ ▸ Contoh: *.musicgc Alan Walker Faded*',
+            '│ ▸ Contoh link: *.musicgc https://youtu.be/...*',
+            '│ ▸ Kontrol: *.stopmusic* · *.mutecall* · *.unmutecall*',
+            ...(active
+              ? [
+                  '│',
+                  `│ 🔊 Aktif: *${active.trackTitle}* (${active.phase.toUpperCase()})`,
+                ]
+              : []),
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: active
+            ? [
+                { id: '.stopmusic', text: 'Stop Call' },
+                { id: '.menu', text: 'Menu Utama' },
+              ]
+            : [{ id: '.menu', text: 'Menu Utama' }],
+        });
+        return 'success';
+      }
+
+      const existingCall = getMusicCallStatus?.();
+      if (existingCall) {
+        await sendText(
+          waJid,
+          `⚠️ Masih ada panggilan aktif (*${existingCall.trackTitle}* ke ${existingCall.targetLabel}). Ketik *.stopmusic* terlebih dahulu.`,
+        );
+        return 'failed';
+      }
+
+      const prepPromise = sendText(
+        waJid,
+        `🔍 Mencari *${songQuery.slice(0, 60)}* & menyiapkan panggilan grup...`,
+      ).catch(() => null);
+      let downloaded: { title: string; provider: string; filePath: string; durationSec: number } | null = null;
+      try {
+        const [trackResult, meta] = await Promise.all([
+          resolveAndDownloadMusicTrack(songQuery),
+          getGroupMetadata(),
+          warmupVoip ? warmupVoip() : Promise.resolve(),
+        ]);
+        downloaded = trackResult;
+        if (!meta || !meta.participants.length) {
+          throw new Error('Gagal membaca daftar anggota grup.');
+        }
+
+        let reachedConnected = false;
+        const callInfo = await callMusicGroup({
+          groupJid: waJid,
+          groupName: meta.subject || 'WhatsApp Group',
+          participants: meta.participants.map((p) => ({
+            id: p.id,
+            phoneNumber: p.phoneNumber,
+            lid: p.lid,
+          })),
+          trackTitle: downloaded.title,
+          audioFilePath: downloaded.filePath,
+          durationSec: downloaded.durationSec,
+          onCleanup: () => {
+            if (downloaded?.filePath) {
+              void cleanupTempAudio(downloaded.filePath);
+            }
+          },
+          onStatus: async (phase, detail) => {
+            if (phase === 'connected') {
+              reachedConnected = true;
+              await sendText(
+                waJid,
+                `🔊 Call grup terhubung! Sedang memutar *${downloaded?.title || songQuery}* (${downloaded?.durationSec || 0}s).\nKetik *.stopmusic* untuk berhenti.`,
+              );
+            } else if (phase === 'ended') {
+              if (!reachedConnected && detail !== 'stopped_by_user') {
+                await sendText(
+                  waJid,
+                  `📵 Call grup ditutup (${detail || 'ended'}) sebelum tersambung.`,
+                );
+              } else {
+                await sendText(waJid, `📵 Pemutaran musik di call grup selesai (${detail || 'ended'}).`);
+              }
+            }
+          },
+        });
+
+        void prepPromise.then((k) => {
+          if (k?.id) void deleteMessage?.(k).catch(() => false);
+        });
+        await sendText(
+          waJid,
+          `📞 Memulai panggilan grup *${meta.subject || 'Grup'}* (${meta.participants.length} anggota)\n🎵 Lagu: *${callInfo.trackTitle}* (${downloaded.durationSec}s · ${downloaded.provider})\n⏳ Angkat panggilan grup untuk mendengarkan musik. Ketik *.stopmusic* untuk berhenti.`,
+        );
+        return 'success';
+      } catch (err) {
+        if (downloaded?.filePath) {
+          await cleanupTempAudio(downloaded.filePath);
+        }
+        void prepPromise.then((k) => {
+          if (k?.id) void deleteMessage?.(k).catch(() => false);
+        });
+        await sendText(
+          waJid,
+          `❌ Gagal memutar musik di call grup: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+        );
+        return 'failed';
+      }
+    }
+
+    // cmd === '.music'
+    const rawMusicBody = rawText.replace(/^\.music\b/i, '').trim();
+    let targetRaw = '';
+    let targetPnHint = '';
+    let targetLidHint = '';
+    let targetDisplayLabel = '';
+    let songQuery = rawMusicBody;
+
+    if (mentionedJids.length > 0) {
+      targetRaw = mentionedJids[0];
+      const mentionBare = jidBareNumber(targetRaw);
+      songQuery = rawMusicBody
+        .replace(new RegExp(`@${mentionBare}\\b`, 'gi'), ' ')
+        .replace(/^@\S+\s*/, '')
+        .trim();
+      targetDisplayLabel = mentionBare ? `@${mentionBare}` : targetRaw;
+    } else {
+      const leadingPhoneMatch = rawMusicBody.match(
+        /^\s*(\+\d{1,3}[\s-]\d{2,5}(?:[\s-]\d{3,6}){1,3}|@?\+?\d[\d()-]{6,18}\d)(?:\s+([\s\S]+))?$/,
+      );
+      if (leadingPhoneMatch) {
+        const cleanedCand = leadingPhoneMatch[1].replace(/^@/, '');
+        const normalizedCandidate = normalizeWaPhone(cleanedCand);
+        if (normalizedCandidate && normalizedCandidate.length >= 8 && normalizedCandidate.length <= 15) {
+          targetRaw = normalizedCandidate;
+          targetDisplayLabel = `+${normalizedCandidate}`;
+          songQuery = (leadingPhoneMatch[2] || '').trim();
+        }
+      }
+    }
+
+    if (!targetRaw && quotedParticipant) {
+      targetRaw = quotedParticipant;
+      targetDisplayLabel = quotedSenderName || `+${jidBareNumber(quotedParticipant)}`;
+    } else if (!targetRaw && !isGroup && senderJid && rawMusicBody) {
+      targetRaw = senderJid;
+      targetDisplayLabel = senderName || `+${waPhone}`;
+    }
+
+    if (!songQuery && quotedText?.trim()) {
+      songQuery = quotedText.trim();
+    }
+
+    if (!targetRaw || !songQuery) {
+      const active = getMusicCallStatus?.();
+      await sendButtons(waJid, {
+        title: 'PLAY MUSIC VIA CALL (.music)',
+        body: [
+          '┌─❖ TELEPON & PUTAR MUSIK',
+          '│ ▸ *.music* `<@tag atau nomor> <judul / link YT>`',
+          '│ ▸ Contoh nomor : *.music 081234567890 Alan Walker Faded*',
+          '│ ▸ Contoh tag   : *.music @user Tulus Monokrom*',
+          '│ ▸ Bisa reply pesan target: *.music Judul Lagu*',
+          '│ ▸ Call grup    : *.musicgc <judul lagu>*',
+          '│ ▸ Kontrol call : *.stopmusic* · *.mutecall* · *.unmutecall*',
+          ...(active
+            ? [
+                '│',
+                `│ 🔊 Aktif: *${active.trackTitle}* ➔ ${active.targetLabel} (${active.phase.toUpperCase()})`,
+              ]
+            : []),
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: active
+          ? [
+              { id: '.stopmusic', text: 'Stop Call' },
+              { id: '.menu', text: 'Menu Utama' },
+            ]
+          : [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    const existingCall = getMusicCallStatus?.();
+    if (existingCall) {
+      await sendText(
+        waJid,
+        `⚠️ Masih ada panggilan aktif (*${existingCall.trackTitle}* ke ${existingCall.targetLabel}). Ketik *.stopmusic* terlebih dahulu.`,
+      );
+      return 'failed';
+    }
+
+    const prepPromise = sendText(
+      waJid,
+      `🔍 Mencari *${songQuery.slice(0, 60)}* & menyiapkan telepon ke ${targetDisplayLabel}...`,
+    ).catch(() => null);
+    let downloaded: { title: string; provider: string; filePath: string; durationSec: number } | null = null;
+    try {
+      const [trackResult, groupMeta] = await Promise.all([
+        resolveAndDownloadMusicTrack(songQuery),
+        isGroup && getGroupMetadata ? getGroupMetadata().catch(() => null) : Promise.resolve(null),
+        warmupVoip ? warmupVoip() : Promise.resolve(),
+      ]);
+      downloaded = trackResult;
+
+      if (groupMeta) {
+        const found = groupMeta.participants.find((p) => isParticipantMatch(p, targetRaw));
+        if (found) {
+          if (found.phoneNumber) {
+            targetPnHint = found.phoneNumber;
+            const barePn = jidBareNumber(found.phoneNumber);
+            if (barePn) targetDisplayLabel = `+${barePn}`;
+          }
+          if (found.lid) {
+            targetLidHint = found.lid;
+          }
+        }
+      }
+
+      const callInfo = await callMusic({
+        targetJid: targetRaw,
+        targetPnHint: targetPnHint || undefined,
+        targetLidHint: targetLidHint || undefined,
+        targetLabel: targetDisplayLabel,
+        trackTitle: downloaded.title,
+        audioFilePath: downloaded.filePath,
+        durationSec: downloaded.durationSec,
+        onCleanup: () => {
+          if (downloaded?.filePath) {
+            void cleanupTempAudio(downloaded.filePath);
+          }
+        },
+        onStatus: async (phase, detail) => {
+          if (phase === 'ringing') {
+            store.addLog('INFO', 'WA_MUSIC_CALL', `Ringing ${targetDisplayLabel} (${downloaded?.title || songQuery})`);
+          } else if (phase === 'connected') {
+            await sendText(
+              waJid,
+              `🔊 Panggilan ke *${targetDisplayLabel}* tersambung! Sedang memutar *${downloaded?.title || songQuery}* (${downloaded?.durationSec || 0}s).\nKetik *.stopmusic* untuk mengakhiri panggilan.`,
+            );
+          } else if (phase === 'ended') {
+            const reasonText =
+              detail === 'track_finished'
+                ? 'lagu selesai diputar'
+                : detail === 'no_answer'
+                  ? 'tidak dijawab'
+                  : detail === 'remote_end'
+                    ? 'ditutup oleh penerima'
+                    : detail === 'stopped_by_user'
+                      ? 'dihentikan'
+                      : detail || 'selesai';
+            await sendText(waJid, `📵 Panggilan ke *${targetDisplayLabel}* berakhir (${reasonText}).`);
+          }
+        },
+      });
+
+      void prepPromise.then((k) => {
+        if (k?.id) void deleteMessage?.(k).catch(() => false);
+      });
+      await sendText(
+        waJid,
+        `📞 Sedang menelpon *${callInfo.targetLabel}*...\n🎵 Lagu: *${callInfo.trackTitle}* (${downloaded.durationSec}s · ${downloaded.provider})\n⏳ Musik otomatis diputar begitu panggilan diangkat. Ketik *.stopmusic* untuk membatalkan.`,
+      );
+      return 'success';
+    } catch (err) {
+      if (downloaded?.filePath) {
+        await cleanupTempAudio(downloaded.filePath);
+      }
+      void prepPromise.then((k) => {
+        if (k?.id) void deleteMessage?.(k).catch(() => false);
+      });
+      await sendText(
+        waJid,
+        `❌ Gagal menelpon ${targetDisplayLabel}: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+      );
+      return 'failed';
+    }
   }
 
   if (cmd === '.uc' || cmd === '.ucdl' || cmd === '.uccloud') {
