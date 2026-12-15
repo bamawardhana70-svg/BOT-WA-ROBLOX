@@ -10,11 +10,13 @@ import type {
 import {
   checkAndHandleAfkPassive,
   handleIncomingWhatsappCommand,
+  hasActiveAfkUsers,
   isBotCommandOrBatchReply,
   type GroupMetadataInfo,
   type GroupParticipantInfo,
   type SendButtonsOptions,
 } from './commands.js';
+import { canConsumePlainGameReply } from './games.js';
 import {
   fetchPrayerScheduleForDate,
   formatPrayerAnnouncementMessage,
@@ -218,6 +220,7 @@ const REGISTERED_TELEGRAM_COMMANDS = [
   { command: 'upload', description: 'Upload musik YouTube/TikTok ke Roblox' },
   { command: 'roblox', description: 'Tautkan akun Roblox & Open Cloud API Key' },
   { command: 'ytmp3', description: 'Download audio MP3 YouTube (single/multi)' },
+  { command: 'ytmp4', description: 'Download video MP4 YouTube' },
   { command: 'ytmeta', description: 'Cek metadata & verifikasi link aktif YT/TT' },
   { command: 'ytterbaru', description: 'Cari 5 video YouTube terbaru' },
   { command: 'tt', description: 'Download video TikTok tanpa watermark' },
@@ -254,6 +257,8 @@ export class TelegramBotManager {
   private pollLoopPromise: Promise<void> | null = null;
   private preventiveReconnectTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private commandsSynced = false;
   private updateOffset = 0;
   private callbackMap = new Map<string, { payload: string; createdAt: number }>();
   private botPhotoBuffer: Buffer | null | undefined = undefined;
@@ -958,19 +963,24 @@ export class TelegramBotManager {
       ? formatTelegramDisplayName(msg.reply_to_message.from)
       : undefined;
 
-    await checkAndHandleAfkPassive({
-      waJid: chatId,
-      waPhone: userId,
-      senderName,
-      isGroup,
-      text: rawText,
-      mentionedJids,
-      quotedParticipant,
-      sendPlainText: async (jid, textBody, opts) =>
-        this.sendPlainText(jid, textBody, opts),
-    }).catch(() => {});
+    if (hasActiveAfkUsers()) {
+      void checkAndHandleAfkPassive({
+        waJid: chatId,
+        waPhone: userId,
+        senderName,
+        isGroup,
+        text: rawText,
+        mentionedJids,
+        quotedParticipant,
+        sendPlainText: async (jid, textBody, opts) =>
+          this.sendPlainText(jid, textBody, opts),
+      }).catch(() => {});
+    }
 
-    if (!isBotCommandOrBatchReply(userId, rawText, botUsername || undefined)) {
+    if (
+      !isBotCommandOrBatchReply(userId, rawText, botUsername || undefined) &&
+      !canConsumePlainGameReply(chatId, userId, rawText)
+    ) {
       return;
     }
 
@@ -1083,6 +1093,7 @@ export class TelegramBotManager {
             msg.photo ||
             msg.video ||
             msg.animation ||
+            msg.video_note ||
             msg.audio ||
             msg.voice ||
             msg.sticker ||
@@ -1090,6 +1101,29 @@ export class TelegramBotManager {
               ? msg
               : msg.reply_to_message;
           if (!targetMsg) return null;
+
+          if (targetMsg.document) {
+            const docMime = (targetMsg.document.mime_type || '').toLowerCase();
+            const docName = (targetMsg.document.file_name || '').toLowerCase();
+            const isTextOrCodeDoc =
+              docMime.startsWith('text/') ||
+              docMime === 'image/svg+xml' ||
+              docMime.includes('javascript') ||
+              docMime.includes('json') ||
+              docMime.includes('xml') ||
+              /\.(js|mjs|cjs|ts|tsx|jsx|html|htm|css|svg|json|txt|md|xml|csv|py|sh|yml|yaml|sql)$/i.test(
+                docName,
+              );
+            if (isTextOrCodeDoc || (!docMime.startsWith('image/') && !docMime.startsWith('video/') && !docMime.startsWith('audio/'))) {
+              return {
+                kind: 'document',
+                buffer: await this.downloadFileBuffer(targetMsg.document.file_id),
+                mimetype: targetMsg.document.mime_type || 'application/octet-stream',
+                caption: targetMsg.caption,
+                fileName: targetMsg.document.file_name || 'document.bin',
+              };
+            }
+          }
 
           const img = this.extractMediaFromMessage(targetMsg, 'image');
           if (img) {
@@ -1143,6 +1177,17 @@ export class TelegramBotManager {
           return null;
         },
         getViewOnceMedia: async () => null,
+        sendPoll: async (jid, question, options, selectableCount = 1) => {
+          const res = (await this.apiCall('sendPoll', {
+            chat_id: jid,
+            question,
+            options,
+            allows_multiple_answers: selectableCount > 1,
+          })) as { message_id?: number } | undefined;
+          return res?.message_id
+            ? { remoteJid: jid, fromMe: true, id: String(res.message_id) }
+            : null;
+        },
         listJoinedGroups: async () =>
           store.listTelegramGroups().map((g) => ({
             id: g.chatId,
@@ -1537,6 +1582,30 @@ export class TelegramBotManager {
     })();
   }
 
+  private ensureWatchdogRunning(): void {
+    if (this.watchdogTimer) return;
+    this.watchdogTimer = setInterval(() => {
+      if (this.manualStop) return;
+      const token = (this.activeToken || store.getTelegramBotToken()).trim();
+      const settings = store.getSettings();
+      if (!token || settings.telegramAutoStart === false) return;
+
+      const info = store.getTelegramSessionInfo();
+      if (info.status === 'INVALID_TOKEN') return;
+
+      if (this.running && !this.pollLoopPromise) {
+        store.addLog('WARN', 'TELEGRAM_WATCHDOG', 'Detected stopped polling loop; restarting 24/7 polling...');
+        this.startPollingLoop();
+        return;
+      }
+
+      if (!this.running && !this.pollLoopPromise && (info.status === 'DISCONNECTED' || info.status === 'RECONNECTING')) {
+        store.addLog('WARN', 'TELEGRAM_WATCHDOG', 'Detected disconnected Telegram bot; reconnecting 24/7...');
+        void this.connect(token, false).catch(() => {});
+      }
+    }, 20_000);
+  }
+
   public async connect(tokenOverride?: string, persistToken = true): Promise<TelegramSessionInfo> {
     const token = (tokenOverride?.trim() || store.getTelegramBotToken()).trim();
     if (!token || !/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) {
@@ -1546,6 +1615,7 @@ export class TelegramBotManager {
     await this.stopPollingLoop();
     this.manualStop = false;
     this.activeToken = token;
+    this.ensureWatchdogRunning();
 
     store.updateTelegramSessionInfo({
       status: 'CONNECTING',
@@ -1554,14 +1624,17 @@ export class TelegramBotManager {
 
     try {
       const me = await this.apiCall<TelegramUserObj>('getMe', {}, { tokenOverride: token, timeoutMs: 12_000 });
-      await this.apiCall('deleteWebhook', { drop_pending_updates: false }, { tokenOverride: token }).catch(
-        () => {},
-      );
-      await this.apiCall(
-        'setMyCommands',
-        { commands: REGISTERED_TELEGRAM_COMMANDS },
-        { tokenOverride: token },
-      ).catch(() => {});
+      if (persistToken || !this.commandsSynced) {
+        await this.apiCall('deleteWebhook', { drop_pending_updates: false }, { tokenOverride: token }).catch(
+          () => {},
+        );
+        void this.apiCall(
+          'setMyCommands',
+          { commands: REGISTERED_TELEGRAM_COMMANDS },
+          { tokenOverride: token },
+        ).catch(() => {});
+        this.commandsSynced = true;
+      }
 
       if (persistToken) {
         store.setProviderSecrets({
@@ -1572,13 +1645,14 @@ export class TelegramBotManager {
         });
       }
 
+      const existingUptime = store.getTelegramSessionInfo().uptimeStartedAt;
       const nextInfo = store.updateTelegramSessionInfo({
         status: 'CONNECTED',
         botId: String(me.id),
         botUsername: me.username || null,
         botFirstName: me.first_name || 'BAXDEV Bot',
         lastError: null,
-        uptimeStartedAt: new Date().toISOString(),
+        uptimeStartedAt: existingUptime || new Date().toISOString(),
         reconnectAttempts: 0,
       });
 
@@ -1586,6 +1660,9 @@ export class TelegramBotManager {
       if (!this.heartbeatTimer) {
         this.heartbeatTimer = setInterval(() => {
           if (this.running && !this.manualStop) {
+            if (!this.pollLoopPromise) {
+              this.startPollingLoop();
+            }
             store.updateTelegramSessionInfo({});
           }
         }, 25_000);
@@ -1595,16 +1672,17 @@ export class TelegramBotManager {
       store.addLog(
         'INFO',
         'TELEGRAM_BOT',
-        `Telegram bot connected as @${me.username || me.id} (24/7 polling active)`,
+        `Telegram bot connected as @${me.username || me.id} (24/7 polling active, uptime preserved)`,
       );
       return nextInfo;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menghubungkan bot Telegram';
       const isAuthErr = err instanceof TelegramApiError && err.statusCode === 401;
+      const existingUptime = store.getTelegramSessionInfo().uptimeStartedAt;
       store.updateTelegramSessionInfo({
-        status: isAuthErr ? 'INVALID_TOKEN' : 'DISCONNECTED',
+        status: isAuthErr ? 'INVALID_TOKEN' : 'RECONNECTING',
         lastError: msg,
-        uptimeStartedAt: null,
+        uptimeStartedAt: isAuthErr ? null : existingUptime,
       });
       store.addLog('ERROR', 'TELEGRAM_BOT', `Telegram connection failed: ${msg}`);
       throw new Error(msg);
@@ -1676,6 +1754,10 @@ export class TelegramBotManager {
 
   public async shutdownGracefully(): Promise<void> {
     this.manualStop = true;
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     await this.stopPollingLoop();
   }
 }

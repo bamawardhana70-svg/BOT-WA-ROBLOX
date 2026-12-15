@@ -1,23 +1,32 @@
-import { Crown, Download, KeyRound, Search, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+import { Crown, Download, KeyRound, Search, Shield, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
 import React, { useState } from 'react';
 import { apiRequest, downloadAuthorizedText } from '../../lib/api';
-import type { MusicLibraryItem, VipUserRecord, WhatsappUserRecord } from '../../types/dashboard';
+import type { BotAdminRecord, MusicLibraryItem, VipUserRecord, WhatsappUserRecord } from '../../types/dashboard';
 
 interface UsersViewProps {
   users: WhatsappUserRecord[];
   vipUsers: VipUserRecord[];
+  adminUsers?: BotAdminRecord[];
   library: MusicLibraryItem[];
   onRefresh: () => Promise<void>;
 }
 
-export const UsersView: React.FC<UsersViewProps> = ({ users, vipUsers, library, onRefresh }) => {
+export const UsersView: React.FC<UsersViewProps> = ({
+  users,
+  vipUsers,
+  adminUsers = [],
+  library,
+  onRefresh,
+}) => {
   const [waPhone, setWaPhone] = useState('');
   const [usernameOrId, setUsernameOrId] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [vipPhone, setVipPhone] = useState('');
   const [vipDays, setVipDays] = useState('0');
+  const [adminPhone, setAdminPhone] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [vipSubmitting, setVipSubmitting] = useState(false);
+  const [adminSubmitting, setAdminSubmitting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -94,6 +103,46 @@ export const UsersView: React.FC<UsersViewProps> = ({ users, vipUsers, library, 
       setError(err instanceof Error ? err.message : 'Failed to add VIP');
     } finally {
       setVipSubmitting(false);
+    }
+  };
+
+  const parsedAdminTokens = adminPhone
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const handleAddAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    setAdminSubmitting(true);
+    try {
+      const resp = await apiRequest<{
+        ok: boolean;
+        added: BotAdminRecord[];
+        invalid: string[];
+        skippedOverflow: number;
+      }>('/api/admins/batch', {
+        method: 'POST',
+        body: JSON.stringify({ phones: parsedAdminTokens }),
+      });
+      setMessage(`Added ${resp.added.length} Music Menu Admin(s).`);
+      setAdminPhone('');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add Admin');
+    } finally {
+      setAdminSubmitting(false);
+    }
+  };
+
+  const handleRemoveAdmin = async (phone: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/admins/${encodeURIComponent(phone)}`, { method: 'DELETE' });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove Admin');
     }
   };
 
@@ -337,6 +386,76 @@ export const UsersView: React.FC<UsersViewProps> = ({ users, vipUsers, library, 
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     Revoke VIP
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Music Menu Admins Manager */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <form onSubmit={(e) => void handleAddAdmin(e)} className="liquid-glass rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Shield className="w-4 h-4 text-[#8cfe00]" />
+              <h3 className="text-base font-semibold text-white">Add Admin (Menu Musik)</h3>
+            </div>
+            <span className="text-[11px] font-mono text-zinc-400">
+              {Math.min(100, parsedAdminTokens.length)}/100
+            </span>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs text-zinc-400">
+              WhatsApp Numbers (izin akses .music, .musicgc, .addmusic, .skip, .stopmusic)
+            </label>
+            <textarea
+              rows={3}
+              required
+              value={adminPhone}
+              onChange={(e) => setAdminPhone(e.target.value)}
+              placeholder={'6281234567890\n6289876543210'}
+              className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white placeholder:text-zinc-600 focus:outline-none focus:border-[#8cfe00]"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={adminSubmitting || parsedAdminTokens.length === 0}
+            className="w-full py-2.5 rounded-lg bg-[#8cfe00] text-black text-sm font-semibold hover:bg-[#a0ff33] disabled:opacity-50 transition-colors"
+          >
+            {adminSubmitting ? 'Saving Admin...' : 'Add Music Admin'}
+          </button>
+        </form>
+
+        <div className="liquid-glass rounded-2xl p-6 space-y-4 lg:col-span-2">
+          <h3 className="text-base font-semibold text-white">Music Menu Admins ({adminUsers.length})</h3>
+          {adminUsers.length === 0 ? (
+            <p className="text-sm text-zinc-500 py-8 text-center">
+              Only Owner can use Menu Musik right now. Add an admin here or send .addadmin &lt;number&gt; in WhatsApp.
+            </p>
+          ) : (
+            <div className="divide-y divide-white/10">
+              {adminUsers.map((a) => (
+                <div
+                  key={a.waPhone}
+                  className="py-3.5 flex items-center justify-between gap-4"
+                >
+                  <div>
+                    <div className="text-sm font-mono font-semibold text-[#8cfe00]">+{a.waPhone}</div>
+                    <div className="text-xs text-zinc-400">
+                      Added {new Date(a.createdAt).toLocaleString()} · Music Menu Access
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveAdmin(a.waPhone)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-500/30 bg-red-950/30 text-xs font-medium text-red-300 hover:bg-red-950/50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Revoke Admin
                   </button>
                 </div>
               ))}

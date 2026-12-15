@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type { Response } from 'express';
@@ -13,6 +14,7 @@ import {
 import { firestoreMirror } from './firestoreMirror.js';
 import type {
   AppSettings,
+  BotAdminRecord,
   BotLogEntry,
   BotMode,
   DailyQuotaUsage,
@@ -68,6 +70,7 @@ interface ProviderSecretsVault {
 interface PersistedVault {
   users: Record<string, WhatsappUserRecord>;
   vipUsers: Record<string, VipUserRecord>;
+  adminUsers?: Record<string, BotAdminRecord>;
   bannedPhones: string[];
   dailyUsage: Record<string, DailyQuotaUsage>;
   queues: UploadQueueItem[];
@@ -97,6 +100,7 @@ function createDefaultVault(): PersistedVault {
   return {
     users: {},
     vipUsers: {},
+    adminUsers: {},
     bannedPhones: [],
     dailyUsage: {},
     queues: [],
@@ -142,6 +146,8 @@ class BaxdevStore {
   private sseClients = new Set<Response>();
   private pendingBatches = new Map<string, PendingBatchSession>();
   private saveTimer: NodeJS.Timeout | null = null;
+  private persistQueue: Promise<void> = Promise.resolve();
+  private cloudSyncTimer: NodeJS.Timeout | null = null;
   private sessionInfo: WhatsappSessionInfo;
   private telegramSessionInfo: TelegramSessionInfo;
 
@@ -191,6 +197,7 @@ class BaxdevStore {
       ...parsed,
       users: parsed.users && typeof parsed.users === 'object' ? parsed.users : {},
       vipUsers: parsed.vipUsers && typeof parsed.vipUsers === 'object' ? parsed.vipUsers : {},
+      adminUsers: parsed.adminUsers && typeof parsed.adminUsers === 'object' ? parsed.adminUsers : {},
       bannedPhones: Array.isArray(parsed.bannedPhones) ? parsed.bannedPhones : [],
       dailyUsage: parsed.dailyUsage && typeof parsed.dailyUsage === 'object' ? parsed.dailyUsage : {},
       queues: Array.isArray(parsed.queues) ? parsed.queues : [],
@@ -262,12 +269,12 @@ class BaxdevStore {
     return createDefaultVault();
   }
 
-  private schedulePersist(): void {
+  private schedulePersist(delayMs = 750): void {
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      this.persistNow();
-    }, 50);
+      this.persistAsync();
+    }, Math.max(50, delayMs));
   }
 
   public flushPendingSave(): void {
@@ -275,7 +282,31 @@ class BaxdevStore {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
+    if (this.cloudSyncTimer) {
+      clearTimeout(this.cloudSyncTimer);
+      this.cloudSyncTimer = null;
+    }
     this.persistNow();
+  }
+
+  private persistAsync(): void {
+    this.persistQueue = this.persistQueue
+      .then(async () => {
+        await fsp.mkdir(STORE_DIR, { recursive: true });
+        this.vault.lastSavedAt = new Date().toISOString();
+        const encryptedPayload = encryptSecret(JSON.stringify(this.vault));
+
+        const tmp = `${VAULT_FILE}.tmp`;
+        await fsp.writeFile(tmp, encryptedPayload, { encoding: 'utf8', mode: 0o600 });
+        await fsp.rename(tmp, VAULT_FILE);
+
+        const bakTmp = `${VAULT_BACKUP_FILE}.tmp`;
+        await fsp.writeFile(bakTmp, encryptedPayload, { encoding: 'utf8', mode: 0o600 });
+        await fsp.rename(bakTmp, VAULT_BACKUP_FILE);
+      })
+      .catch((err) => {
+        console.error('Failed to persist vault async:', err instanceof Error ? err.message : err);
+      });
   }
 
   public persistNow(): void {
@@ -375,12 +406,14 @@ class BaxdevStore {
     } else {
       this.vault.baileysAuth[key] = value;
     }
-    if (key === 'creds.json') {
-      this.persistNow();
-    } else {
-      this.schedulePersist();
+    // Use non-blocking debounced persistence so incoming message decryption never stalls the event loop
+    this.schedulePersist(key === 'creds.json' ? 200 : 1200);
+    if (!this.cloudSyncTimer) {
+      this.cloudSyncTimer = setTimeout(() => {
+        this.cloudSyncTimer = null;
+        firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+      }, 4_000);
     }
-    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
   }
 
   public clearBaileysAuth(): void {
@@ -581,6 +614,7 @@ class BaxdevStore {
     return (
       Object.keys(this.vault.users).length === 0 &&
       Object.keys(this.vault.vipUsers).length === 0 &&
+      Object.keys(this.vault.adminUsers || {}).length === 0 &&
       this.vault.bannedPhones.length === 0 &&
       this.vault.history.length === 0 &&
       this.vault.library.length === 0 &&
@@ -627,6 +661,7 @@ class BaxdevStore {
       v: 1,
       baileysAuth: this.getCompactBaileysAuth(),
       dailyUsage: this.vault.dailyUsage,
+      adminUsers: this.vault.adminUsers || {},
       providerSecrets: this.vault.providerSecrets || {},
       telegramGroups: this.vault.telegramGroups || {},
       telegramUsers: this.vault.telegramUsers || {},
@@ -660,6 +695,7 @@ class BaxdevStore {
     const parsed = JSON.parse(jsonStr) as {
       baileysAuth?: Record<string, string>;
       dailyUsage?: Record<string, DailyQuotaUsage>;
+      adminUsers?: Record<string, BotAdminRecord>;
       providerSecrets?: PersistedVault['providerSecrets'];
       telegramGroups?: Record<string, TelegramKnownGroup>;
       telegramUsers?: Record<string, TelegramKnownUser>;
@@ -696,6 +732,20 @@ class BaxdevStore {
       for (const [k, v] of Object.entries(parsed.dailyUsage)) {
         if (v && !this.vault.dailyUsage[k]) {
           this.vault.dailyUsage[k] = v;
+          restored += 1;
+        }
+      }
+    }
+    if (parsed.adminUsers && typeof parsed.adminUsers === 'object') {
+      this.vault.adminUsers = this.vault.adminUsers || {};
+      for (const [k, v] of Object.entries(parsed.adminUsers)) {
+        const clean = normalizeWaPhone(k || v?.waPhone || '');
+        if (clean && v && !this.vault.adminUsers[clean]) {
+          this.vault.adminUsers[clean] = {
+            waPhone: clean,
+            addedBy: v.addedBy || OWNER_PHONE,
+            createdAt: v.createdAt || new Date().toISOString(),
+          };
           restored += 1;
         }
       }
@@ -789,6 +839,7 @@ class BaxdevStore {
     const payload: Partial<PersistedVault> = {
       users: this.vault.users,
       vipUsers: this.vault.vipUsers,
+      adminUsers: this.vault.adminUsers || {},
       bannedPhones: this.vault.bannedPhones,
       dailyUsage: this.vault.dailyUsage,
       queues: this.vault.queues.slice(0, 150),
@@ -863,6 +914,20 @@ class BaxdevStore {
       for (const [k, v] of Object.entries(parsed.dailyUsage)) {
         if (v && !this.vault.dailyUsage[k]) {
           this.vault.dailyUsage[k] = v;
+          count += 1;
+        }
+      }
+    }
+    if (parsed.adminUsers && typeof parsed.adminUsers === 'object') {
+      this.vault.adminUsers = this.vault.adminUsers || {};
+      for (const [k, v] of Object.entries(parsed.adminUsers)) {
+        const clean = normalizeWaPhone(k || v?.waPhone || '');
+        if (clean && v && !this.vault.adminUsers[clean]) {
+          this.vault.adminUsers[clean] = {
+            waPhone: clean,
+            addedBy: v.addedBy || OWNER_PHONE,
+            createdAt: v.createdAt || new Date().toISOString(),
+          };
           count += 1;
         }
       }
@@ -1284,6 +1349,7 @@ class BaxdevStore {
       counts: {
         usersWithApiKey,
         vipUsers: Object.keys(this.vault.vipUsers).length,
+        adminUsers: Object.keys(this.vault.adminUsers || {}).length,
         bannedPhones: this.vault.bannedPhones.length,
         baileysAuthKeys: Object.keys(this.vault.baileysAuth).length,
         baileysCredsSaved: this.hasBaileysCreds(),
@@ -1443,6 +1509,95 @@ class BaxdevStore {
     }
     if (changed) this.persistNow();
     return active;
+  }
+
+  public isBotAdmin(waPhone: string): boolean {
+    const clean = normalizeWaPhone(waPhone);
+    if (!clean) return false;
+    if (this.isOwner(clean)) return true;
+    return Boolean(this.vault.adminUsers?.[clean]);
+  }
+
+  public addBotAdmin(waPhone: string, addedBy = OWNER_PHONE): BotAdminRecord {
+    const clean = normalizeWaPhone(waPhone);
+    if (!clean || clean.length < 6) {
+      throw new Error('Nomor WhatsApp / ID target tidak valid');
+    }
+    this.vault.adminUsers = this.vault.adminUsers || {};
+    const rec: BotAdminRecord = {
+      waPhone: clean,
+      addedBy,
+      createdAt: this.vault.adminUsers[clean]?.createdAt || new Date().toISOString(),
+    };
+    this.vault.adminUsers[clean] = rec;
+    this.persistNow();
+    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+    this.broadcast('state', this.getDashboardSnapshot());
+    return rec;
+  }
+
+  public addBotAdminBatch(
+    rawPhones: string[],
+    addedBy = OWNER_PHONE,
+    maxBatch = 100,
+  ): {
+    added: BotAdminRecord[];
+    invalid: string[];
+    skippedOverflow: number;
+  } {
+    const cap = Math.min(100, Math.max(1, Math.trunc(maxBatch)));
+    const uniqueClean = new Set<string>();
+    const invalid: string[] = [];
+
+    for (const raw of rawPhones) {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) continue;
+      const clean = normalizeWaPhone(trimmed);
+      if (!clean || clean.length < 6 || clean.length > 20) {
+        invalid.push(trimmed);
+        continue;
+      }
+      uniqueClean.add(clean);
+    }
+
+    const allValid = Array.from(uniqueClean);
+    const skippedOverflow = Math.max(0, allValid.length - cap);
+    const targetPhones = allValid.slice(0, cap);
+    if (targetPhones.length === 0) {
+      throw new Error('Tidak ada nomor / ID valid untuk ditambahkan sebagai Admin.');
+    }
+
+    this.vault.adminUsers = this.vault.adminUsers || {};
+    const nowIso = new Date().toISOString();
+    const added: BotAdminRecord[] = [];
+    for (const clean of targetPhones) {
+      const rec: BotAdminRecord = {
+        waPhone: clean,
+        addedBy,
+        createdAt: this.vault.adminUsers[clean]?.createdAt || nowIso,
+      };
+      this.vault.adminUsers[clean] = rec;
+      added.push(rec);
+    }
+
+    this.persistNow();
+    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+    this.broadcast('state', this.getDashboardSnapshot());
+    return { added, invalid, skippedOverflow };
+  }
+
+  public removeBotAdmin(waPhone: string): boolean {
+    const clean = normalizeWaPhone(waPhone);
+    if (!this.vault.adminUsers?.[clean]) return false;
+    delete this.vault.adminUsers[clean];
+    this.persistNow();
+    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+    this.broadcast('state', this.getDashboardSnapshot());
+    return true;
+  }
+
+  public listBotAdmins(): BotAdminRecord[] {
+    return Object.values(this.vault.adminUsers || {});
   }
 
   public isBanned(waPhone: string): boolean {
@@ -1735,6 +1890,7 @@ class BaxdevStore {
       },
       users: this.listUsers(),
       vipUsers: this.listVips(),
+      adminUsers: this.listBotAdmins(),
       bannedPhones: this.listBanned(),
       queues: this.vault.queues.slice(0, 100),
       history: this.vault.history.slice(0, 100),

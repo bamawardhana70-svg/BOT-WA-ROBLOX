@@ -144,6 +144,78 @@ export async function downloadToTempFile(params: {
   const browserUa =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+  let isGoogleVideoHost = false;
+  try {
+    isGoogleVideoHost = new URL(params.url).hostname.toLowerCase().endsWith('googlevideo.com');
+  } catch {
+    isGoogleVideoHost = false;
+  }
+
+  if (isGoogleVideoHost) {
+    const chunkSize = 1024 * 1024;
+    const chunks: Buffer[] = [];
+    let offset = 0;
+    let totalSize = 0;
+
+    while (offset < maxBytes + 1) {
+      if (totalSize > 0 && offset >= totalSize) break;
+      const end: number = totalSize > 0 ? Math.min(totalSize - 1, offset + chunkSize - 1) : offset + chunkSize - 1;
+      const chunkController = new AbortController();
+      const chunkTimer = setTimeout(() => chunkController.abort(), 15_000);
+      try {
+        const resp: Response = await fetch(params.url, {
+          method: 'GET',
+          headers: {
+            'user-agent': browserUa,
+            accept: '*/*',
+            range: `bytes=${offset}-${end}`,
+          },
+          signal: chunkController.signal,
+        });
+        if (resp.status === 416) break;
+        if (!resp.ok) {
+          throw new Error(`Failed to download audio stream (HTTP ${resp.status})`);
+        }
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html') || ct.includes('text/plain')) {
+          throw new Error('Download URL returned HTML/text page instead of audio stream');
+        }
+        const contentRange: string = resp.headers.get('content-range') || '';
+        const rangeMatch = contentRange.match(/bytes\s+\d+-\d+\/(\d+)/i);
+        if (rangeMatch) {
+          const parsedTotal = Number(rangeMatch[1]);
+          if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
+            if (parsedTotal > maxBytes) {
+              throw new Error(
+                `Remote audio file (${Math.round(parsedTotal / 1048576)} MB) exceeds limit (${params.maxSizeMb} MB)`,
+              );
+            }
+            totalSize = parsedTotal;
+          }
+        }
+        const chunkBuf = Buffer.from(await resp.arrayBuffer());
+        if (chunkBuf.length === 0) break;
+        chunks.push(chunkBuf);
+        offset += chunkBuf.length;
+        if (offset > maxBytes) {
+          throw new Error(`Downloaded audio exceeds max size limit (${params.maxSizeMb} MB)`);
+        }
+        if (resp.status === 200 || (totalSize === 0 && chunkBuf.length < chunkSize)) {
+          break;
+        }
+      } finally {
+        clearTimeout(chunkTimer);
+      }
+    }
+
+    const fullBuf = Buffer.concat(chunks);
+    if (fullBuf.length < 1024) {
+      throw new Error('Downloaded audio file is empty or corrupt');
+    }
+    fs.writeFileSync(inputPath, fullBuf);
+    return inputPath;
+  }
+
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 45_000);

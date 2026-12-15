@@ -137,6 +137,12 @@ export interface VipUserRecord {
   createdAt: string;
 }
 
+export interface BotAdminRecord {
+  waPhone: string;
+  addedBy: string;
+  createdAt: string;
+}
+
 export interface AppSettings {
   ownerId: string;
   maxLinksPerBatch: number;
@@ -184,6 +190,7 @@ export interface ServerStorageStatus {
   counts: {
     usersWithApiKey: number;
     vipUsers: number;
+    adminUsers?: number;
     bannedPhones: number;
     baileysAuthKeys: number;
     baileysCredsSaved: boolean;
@@ -221,6 +228,7 @@ export interface DashboardStateResponse {
   };
   users: WhatsappUserRecord[];
   vipUsers?: VipUserRecord[];
+  adminUsers?: BotAdminRecord[];
   bannedPhones?: string[];
   queues: UploadQueueItem[];
   history: UploadHistoryItem[];

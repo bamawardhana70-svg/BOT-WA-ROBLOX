@@ -297,6 +297,37 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  app.post('/api/admins/batch', requireAdminAuth, (req, res) => {
+    try {
+      const rawPhones = req.body?.phones;
+      const phoneList: string[] = Array.isArray(rawPhones)
+        ? rawPhones.map((v: unknown) => String(v))
+        : String(rawPhones || '')
+            .split(/[\s,;]+/)
+            .filter(Boolean);
+      const result = store.addBotAdminBatch(phoneList, 'dashboard-admin', 100);
+      store.addLog(
+        'INFO',
+        'BOT_ADMIN_BATCH',
+        `Dashboard added ${result.added.length} Music Admin(s)`,
+      );
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to add Admin batch' });
+    }
+  });
+
+  app.delete('/api/admins/:waPhone', requireAdminAuth, (req, res) => {
+    const waPhone = String(req.params.waPhone || '').replace(/\D/g, '');
+    const removed = store.removeBotAdmin(waPhone);
+    if (!removed) {
+      res.status(404).json({ error: 'Admin record not found' });
+      return;
+    }
+    store.addLog('INFO', 'BOT_ADMIN', `Dashboard removed Music Admin +${waPhone}`);
+    res.json({ ok: true });
+  });
+
   // WhatsApp Pairing Code & Connection Controls (NO QR CODE)
   app.post(
     '/api/whatsapp/connect',
@@ -957,12 +988,16 @@ async function startServer(): Promise<void> {
 
   // 24/7 Keep-alive heartbeat (local + optional external URL) so bot timers & socket stay active without browser open
   const selfKeepAliveTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [t, exp] of sseTickets.entries()) {
+      if (exp < now) sseTickets.delete(t);
+    }
     void fetch(`http://127.0.0.1:${PORT}/api/health`).catch(() => {});
     const externalUrl = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
     if (externalUrl && /^https?:\/\//i.test(externalUrl)) {
       void fetch(`${externalUrl}/api/health`).catch(() => {});
     }
-  }, 2 * 60_000);
+  }, 45_000);
 
   const gracefulShutdown = async (signal: string) => {
     clearInterval(selfKeepAliveTimer);

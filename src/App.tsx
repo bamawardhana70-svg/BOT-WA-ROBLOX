@@ -736,6 +736,7 @@ function DashboardShell() {
                 <UsersView
                   users={state.users}
                   vipUsers={state.vipUsers || []}
+                  adminUsers={state.adminUsers || []}
                   library={state.library}
                   onRefresh={fetchState}
                 />

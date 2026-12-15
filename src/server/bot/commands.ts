@@ -19,12 +19,14 @@ import {
 import { downloadUcCloudMedia, parseUcShareUrl } from '../downloader/uccloud.js';
 import {
   resolveYoutubeAudio,
+  resolveYoutubeVideo,
   searchYoutubeCandidatesUnderMaxDuration,
   searchYoutubeMetadata,
   searchYoutubeMetadataCandidates,
   verifyYoutubeWorkingLinks,
 } from '../downloader/youtube.js';
 import { enhanceImageToHd } from '../media/hd.js';
+import { buildFotoLivePayload, type FotoLivePayload } from '../media/fotolive.js';
 import {
   convertImageToMesh,
   convertObjTextToRobloxMesh,
@@ -77,9 +79,124 @@ import type {
 } from '../types.js';
 import type {
   ActiveMusicCallInfo,
+  ClearMusicQueueResult,
+  EnqueueMusicTrackParams,
+  EnqueueMusicTrackResult,
+  SkipMusicTrackResult,
   StartGroupMusicCallParams,
   StartMusicCallParams,
 } from './voipCaller.js';
+import {
+  applyExtraImageEffect,
+  calculateAgeInfo,
+  calculateBmiInfo,
+  checkDomainDnsAndHttp,
+  compressImageBuffer,
+  compressVideoBuffer,
+  convertCurrency,
+  convertEpochTimestamp,
+  convertUnit,
+  decodeJwtToken,
+  decodeQrFromImageBuffer,
+  editImageBuffer,
+  fetchBmkgEarthquake,
+  fetchCryptoPrice,
+  fetchDictionaryDefinition,
+  fetchGithubInfo,
+  fetchNpmPackage,
+  fetchRandomFactOrQuote,
+  fetchWeatherForecast,
+  fetchWebpageMetadata,
+  fetchWikipediaSummary,
+  generateQrPngBuffer,
+  generateSecurePassword,
+  hashText,
+  inspectMediaBuffer,
+  inspectTlsCertificate,
+  lookupIpGeo,
+  muteVideoBuffer,
+  parseDurationMs,
+  renderColorSwatchPng,
+  synthesizeTtsMp3,
+  traceShortLink,
+} from '../tools/utilities.js';
+import {
+  claimDailyCoins,
+  createSuitDuel,
+  getActiveQuizHint,
+  getLeaderboard,
+  getOrCreatePlayer,
+  giveUpActiveGame,
+  handleBlackjackAction,
+  makeTttMove,
+  playCoinflip,
+  playSlot,
+  playSuitBot,
+  startBlackjack,
+  startCakLontong,
+  startFamily100,
+  startHangman,
+  startMathQuiz,
+  startSusunKata,
+  startTebakAngka,
+  startTebakBendera,
+  startTebakEmoji,
+  startTebakKata,
+  startTriviaQuiz,
+  startTttGame,
+  submitGameReply,
+  transferPlayerCoins,
+} from './games.js';
+import {
+  getRvoListenerStatus,
+  logoutRvoListener,
+  startRvoAndroidSocket,
+} from './rvoListener.js';
+import {
+  answerApakah,
+  answerKapankah,
+  checkJodoh,
+  checkKhodam,
+  checkTraitMeter,
+  createAttpStickerBuffer,
+  createTtpStickerBuffer,
+  fetchRandomAnimalPhoto,
+  fetchRandomAnimeSfw,
+  fetchRandomMeme,
+  gachaCharacter,
+  getRandomGalau,
+  getRandomGombal,
+  getRandomJoke,
+  getRandomMotivasiAbsurd,
+  getRandomPantun,
+  getRandomRoast,
+  getRandomTruthOrDare,
+  rateAnything,
+  renderKtpGabutPng,
+  renderSertifikatLucuPng,
+  renderTulisBukuPng,
+  transformAlayText,
+  transformEmojifyText,
+  transformHalahText,
+  transformReverseText,
+  transformSpongebobText,
+  type TraitMeterKind,
+} from './fun.js';
+import {
+  captureWebsiteMedia,
+  getBrowserEnvironmentStatus,
+  installBrowserEngine,
+  lookupWhoisDomain,
+  readWebPageContent,
+  RENDER_JS_DEMOS,
+  renderCodeCardImage,
+  renderHtmlToPdf,
+  renderJsToMedia,
+  renderWebPageToPdf,
+  type InstallableBrowserTarget,
+  type RenderJsFormat,
+  type SsWebMode,
+} from './webRender.js';
 
 export interface QuickReplyButton {
   id: string;
@@ -166,6 +283,12 @@ export type SendWaVideo = (
   caption?: string,
   opts?: BotSendOptions,
 ) => Promise<WaMessageKeyLike | null | void>;
+export type SendWaLivePhoto = (
+  jid: string,
+  payload: FotoLivePayload,
+  caption?: string,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
 export type SendWaAudio = (
   jid: string,
   audioBuffer: Buffer,
@@ -196,15 +319,22 @@ export interface JoinedGroupInfo {
 }
 export type ListJoinedGroups = () => Promise<JoinedGroupInfo[]>;
 export interface ViewOnceMediaResult {
-  kind: 'image' | 'video' | 'audio' | 'document';
+  kind: 'image' | 'video' | 'audio' | 'sticker' | 'document' | 'text';
   buffer: Buffer;
   mimetype: string;
   caption?: string;
   fileName?: string;
+  textContent?: string;
   isViewOnce: boolean;
   ptt?: boolean;
 }
 export type GetViewOnceMedia = () => Promise<ViewOnceMediaResult | null>;
+export type SendWaPoll = (
+  jid: string,
+  question: string,
+  options: string[],
+  selectableCount?: number,
+) => Promise<WaMessageKeyLike | null | void>;
 export type SendWaDocument = (
   jid: string,
   buffer: Buffer,
@@ -236,6 +366,9 @@ export const OWNER_COMMANDS = new Set([
   '.addvip',
   '.delvip',
   '.listvip',
+  '.addadmin',
+  '.deladmin',
+  '.listadmin',
   '.setlimit',
   '.resetlimit',
   '.ban',
@@ -251,6 +384,13 @@ export const OWNER_COMMANDS = new Set([
   '.setdesc',
   '.mode',
   '.reconnect',
+  '.installchrome',
+  '.installbrowser',
+  '.cekbrowser',
+  '.browser',
+  '.rvopair',
+  '.rvostatus',
+  '.rvologout',
 ]);
 
 export const DOT_COMMANDS = new Set([
@@ -309,6 +449,9 @@ export const DOT_COMMANDS = new Set([
   '.tiktokmp3',
   '.yt',
   '.ytmp3',
+  '.ytmp4',
+  '.ytvid',
+  '.ytvideo',
   '.ytdl',
   '.ytmeta',
   '.meta',
@@ -316,9 +459,26 @@ export const DOT_COMMANDS = new Set([
   '.ytsearch',
   '.yts',
   '.ytterbaru',
+  '.menumusic',
+  '.musicmenu',
   '.music',
   '.musicgc',
   '.playgc',
+  '.addmusic',
+  '.qadd',
+  '.antri',
+  '.qmusic',
+  '.antrian',
+  '.musicqueue',
+  '.mq',
+  '.listmusic',
+  '.skip',
+  '.skipmusic',
+  '.next',
+  '.nextmusic',
+  '.clearmusic',
+  '.hapusantrian',
+  '.clearmq',
   '.stopmusic',
   '.endcall',
   '.mutecall',
@@ -356,6 +516,225 @@ export const DOT_COMMANDS = new Set([
   '.id',
   '.myid',
   '.cekid',
+  '.qr',
+  '.qrcode',
+  '.cuaca',
+  '.weather',
+  '.gempa',
+  '.infogempa',
+  '.kurs',
+  '.currency',
+  '.kripto',
+  '.crypto',
+  '.convert',
+  '.konversi',
+  '.wiki',
+  '.wikipedia',
+  '.unshort',
+  '.ceklink',
+  '.cekweb',
+  '.dns',
+  '.kompres',
+  '.compress',
+  '.kompresvid',
+  '.compressvid',
+  '.mutevid',
+  '.nosound',
+  '.mediainfo',
+  '.imginfo',
+  '.blur',
+  '.bw',
+  '.grayscale',
+  '.rotate',
+  '.putar',
+  '.flip',
+  '.remind',
+  '.ingatkan',
+  '.listremind',
+  '.delremind',
+  '.pass',
+  '.password',
+  '.base64',
+  '.hash',
+  '.pilih',
+  '.choose',
+  '.roll',
+  '.dadu',
+  '.rvo2',
+  '.vv',
+  '.readviewonce',
+  '.upscale',
+  '.game',
+  '.games',
+  '.susunkata',
+  '.tebakkata',
+  '.caklontong',
+  '.tekateki',
+  '.tebakbendera',
+  '.tebakemoji',
+  '.family100',
+  '.f100',
+  '.math',
+  '.hitungcepat',
+  '.trivia',
+  '.hangman',
+  '.huruf',
+  '.tebakangka',
+  '.suit',
+  '.rps',
+  '.ttt',
+  '.tictactoe',
+  '.bj',
+  '.blackjack',
+  '.hit',
+  '.stand',
+  '.double',
+  '.slot',
+  '.cf',
+  '.coinflip',
+  '.jawab',
+  '.hint',
+  '.clue',
+  '.nyerah',
+  '.skipgame',
+  '.daily',
+  '.claim',
+  '.dompet',
+  '.saldo',
+  '.transfer',
+  '.topgame',
+  '.lb',
+  '.leaderboard',
+  '.tts',
+  '.readqr',
+  '.scanqr',
+  '.cekssl',
+  '.ssl',
+  '.cekip',
+  '.ip',
+  '.kbbi',
+  '.kamus',
+  '.github',
+  '.gh',
+  '.npm',
+  '.webmeta',
+  '.preview',
+  '.jwt',
+  '.epoch',
+  '.waktu',
+  '.color',
+  '.warna',
+  '.invert',
+  '.sepia',
+  '.pixelate',
+  '.circle',
+  '.bulat',
+  '.resize',
+  '.bmi',
+  '.diskon',
+  '.splitbill',
+  '.umur',
+  '.uuid',
+  '.regex',
+  '.json',
+  '.fakta',
+  '.quotes',
+  '.poll',
+  '.fun',
+  '.hiburan',
+  '.lucu',
+  '.jokes',
+  '.joke',
+  '.lawak',
+  '.gombal',
+  '.bucin',
+  '.pantun',
+  '.roast',
+  '.roasting',
+  '.truth',
+  '.dare',
+  '.tod',
+  '.galau',
+  '.baper',
+  '.motivasi',
+  '.bijak',
+  '.alay',
+  '.halah',
+  '.hilih',
+  '.huluh',
+  '.heleh',
+  '.holoh',
+  '.balik',
+  '.reverse',
+  '.kocak',
+  '.spongebob',
+  '.emojify',
+  '.khodam',
+  '.cekkhodam',
+  '.cekjodoh',
+  '.jodoh',
+  '.cekganteng',
+  '.cekcantik',
+  '.cekbucin',
+  '.cekwibu',
+  '.cekgabut',
+  '.cekpintar',
+  '.cekalay',
+  '.ceksabar',
+  '.cekhoki',
+  '.kapankah',
+  '.kapan',
+  '.apakah',
+  '.siapa',
+  '.siapakah',
+  '.rate',
+  '.nilai',
+  '.gacha',
+  '.karakter',
+  '.meme',
+  '.memelucu',
+  '.kucing',
+  '.cat',
+  '.anjing',
+  '.dog',
+  '.waifu',
+  '.neko',
+  '.tulis',
+  '.nulis',
+  '.sertifikat',
+  '.ktp',
+  '.ttp',
+  '.attp',
+  '.fotolive',
+  '.livephoto',
+  '.livepic',
+  '.tofotolive',
+  '.ssweb',
+  '.ss',
+  '.ssmobile',
+  '.ssfull',
+  '.ssvid',
+  '.ssmp4',
+  '.renderjs',
+  '.remotion',
+  '.remotionimg',
+  '.remotionmp4',
+  '.runjs',
+  '.jsimg',
+  '.jsmp4',
+  '.html2img',
+  '.html2mp4',
+  '.web2img',
+  '.web2mp4',
+  '.codeimg',
+  '.carbon',
+  '.readweb',
+  '.scrape',
+  '.whois',
+  '.rdap',
+  '.web2pdf',
+  '.pdfweb',
+  '.html2pdf',
   ...OWNER_COMMANDS,
 ]);
 
@@ -528,12 +907,21 @@ function buildPerTrackSpeedOptions(
 
 function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp'): SendButtonsOptions {
   const isOwner = store.isOwner(waPhone);
+  const isAdmin = store.isBotAdmin(waPhone);
   const quota = store.getQuotaStatus(waPhone);
   const user = store.getUserByPhone(waPhone);
   const settings = store.getSettings();
   const modeLabel = (settings.botMode || 'public').toUpperCase();
 
-  const planLabel = isOwner ? 'OWNER' : quota.isVip ? 'VIP UNLIMITED' : 'FREE PLAN';
+  const planLabel = isOwner
+    ? 'OWNER'
+    : isAdmin
+      ? quota.isVip
+        ? 'ADMIN + VIP'
+        : 'ADMIN BOT'
+      : quota.isVip
+        ? 'VIP UNLIMITED'
+        : 'FREE PLAN';
   const quotaText = quota.unlimited
     ? 'Unlimited'
     : `${quota.used}/${quota.limit} (${quota.remaining} tersisa)`;
@@ -577,21 +965,47 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '╰────────────────────',
     '',
     '╭─「 *STIKER, HD & VIEW ONCE* 」',
-    '│ ▸ *.hd* · *.hd doc* — Tingkatkan foto jadi HD (foto/dokumen)',
+    '│ ▸ *.hd* `[2x|4x] [doc]` · *.upscale* — Tingkatkan foto jadi HD (iLoveIMG HD)',
     '│ ▸ *.s* · *.smeme* `<atas|bawah>` — Stiker & meme',
     '│ ▸ *.sa* `[full|30] [link tiktok]` — Stiker bersuara',
     '│ ▸ *.qc* `<teks>` · *.brat* `<teks>` — Stiker quote & brat',
     '│ ▸ *.toimg* · *.tomp4* — Ubah stiker ke PNG / MP4',
-    '│ ▸ *.rvo* · *.vo* — Buka media 1x lihat (View Once)',
+    '│ ▸ *.rvo* · *.rvo2* · *.vv* · *.vo* — Buka media View Once (Android Listener)',
+    '╰────────────────────',
+    '',
+    '╭─「 *GAME HUB & KOIN* 」',
+    '│ ▸ *.game* — Daftar semua game seru & hadiah Koin',
+    '│ ▸ *.susunkata* · *.tebakkata* · *.caklontong* · *.tekateki*',
+    '│ ▸ *.tebakbendera* · *.tebakemoji* · *.family100* · *.trivia*',
+    '│ ▸ *.math* · *.hangman* · *.tebakangka* · *.ttt* `[@tag]`',
+    '│ ▸ *.suit* `<batu|gunting|kertas>` · *.bj* · *.slot* · *.cf*',
+    '│ ▸ *.daily* · *.dompet* · *.topgame* · *.hint* · *.nyerah*',
+    '╰────────────────────',
+    '',
+    '╭─「 *SS WEB, RENDER JS & DEVELOPER* 」',
+    '│ ▸ *.ssweb* `<url>` `[mobile|full|mp4]` — Screenshot website / video scroll MP4',
+    '│ ▸ *.ssmobile* · *.ssfull* · *.ssvid* `<url>` — SS HP, Full Page, atau Video',
+    '│ ▸ *.renderjs* `[img|mp4]` `<kode>` — Render JS / Remotion / JSX / HTML ke IMG atau MP4',
+    '│ ▸ *.remotion* · *.jsimg* · *.jsmp4* · *.html2img* · *.html2mp4* — Shortcut IMG/MP4',
+    '│ ▸ *.codeimg* `<kode>` / *.carbon* — Render kode jadi gambar estetik',
+    '│ ▸ *.web2pdf* `<url>` · *.html2pdf* `<html/teks>` — Simpan web/HTML ke PDF A4',
+    '│ ▸ *.readweb* `<url>` · *.whois* `<domain>` — Baca isi web & cek WHOIS domain',
+    '╰────────────────────',
+    '',
+    '╭─「 *FITUR LUCU & HIBURAN* 」',
+    '│ ▸ *.fun* — Menu lengkap fitur lucu, meme & hiburan',
+    '│ ▸ *.cekkhodam* · *.cekjodoh* · *.cekganteng* · *.cekcantik* · *.cekwibu*',
+    '│ ▸ *.jokes* · *.gombal* · *.pantun* · *.roast* · *.truth* · *.dare* · *.galau*',
+    '│ ▸ *.apakah* · *.kapankah* · *.siapa* · *.rate* · *.gacha*',
+    '│ ▸ *.meme* · *.kucing* · *.anjing* · *.waifu* · *.neko*',
+    '│ ▸ *.sertifikat* · *.ktp* · *.tulis* · *.ttp* · *.attp* · *.hilih* · *.alay*',
     '╰────────────────────',
     '',
     '╭─「 *DOWNLOADER & AUDIO FX* 」',
     '│ ▸ *.uc* `<link uc>` — Download UC Cloud *(Khusus Private Chat)*',
     '│ ▸ *.tt* `<link>` · *.ttmp3* `<link>` — Video/MP3 TikTok',
     '│ ▸ *.ytmp3* `<link/judul>` — Download MP3 YouTube (bisa multi)',
-    '│ ▸ *.music* `<@tag/no> <judul>` — Telepon target & putar lagu',
-    '│ ▸ *.musicgc* `<judul>` — Putar musik di grup via panggilan suara',
-    '│ ▸ *.stopmusic* · *.mutecall* — Hentikan / mute panggilan musik',
+    '│ ▸ *.ytmp4* `<link/judul>` — Download Video MP4 YouTube',
     '│ ▸ *.ytmeta* `<link/judul>` — Cek metadata terbaru & link aktif YT/TT',
     '│ ▸ *.ytsearch* / *.ytterbaru* `<judul>` — Cari 5 video YouTube terbaru',
     '│ ▸ *.cut* `<awal> [akhir]` — Potong audio/video jadi MP3',
@@ -599,27 +1013,46 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '│ ▸ *.bass* · *.nightcore* · *.slow* — Efek audio FFmpeg',
     '╰────────────────────',
     '',
-    '╭─「 *GRUP & UTILITAS* 」',
+    '╭─「 *GRUP & TOOLS BERGUNA* 」',
     '│ ▸ *.id* / *.myid* — Cek ID akun & ID chat/grup Anda',
     '│ ▸ *.sholat* `[kota]` — Jadwal sholat hari ini & auto pengingat',
-    '│ ▸ *.lyrics* `<judul>` — Cari lirik lagu lengkap',
-    '│ ▸ *.short* `<url>` — Persingkat link menjadi TinyURL',
-    '│ ▸ *.tr* `[kode] <teks>` — Terjemahkan teks / pesan reply',
-    '│ ▸ *.afk* `[alasan]` — Mode AFK (auto balas saat di-tag)',
-    '│ ▸ *.infogc* · *.linkgc* · *.revoke* — Info & link grup',
-    '│ ▸ *.pushkontak* `<pesan> delay <detik>` — Kirim PM ke semua member grup',
-    '│ ▸ *.tagall* · *.hidetag* `<teks>` — Mention member',
-    '│ ▸ *.group* `<open|close>` — Buka / kunci chat grup',
-    '│ ▸ *.add* · *.kick* · *.promote* · *.demote* — Kelola member',
-    '│ ▸ *.calc* `<rumus>` — Kalkulator cepat',
-    '│ ▸ *.ping* · *.server* · *.owner* — Status 24/7 & kontak',
+    '│ ▸ *.tts* `[kode] <teks>` — Ubah teks jadi suara (VN/MP3)',
+    '│ ▸ *.qr* `<teks>` · *.readqr* — Buat & scan QR Code dari foto',
+    '│ ▸ *.cuaca* `<kota>` · *.gempa* — Prakiraan cuaca & info gempa BMKG',
+    '│ ▸ *.kurs* `<jml> <dari> <ke>` · *.kripto* `<koin>` — Kurs & kripto',
+    '│ ▸ *.convert* `<nilai> <dari> <ke>` · *.kbbi* `<kata>` · *.wiki*',
+    '│ ▸ *.fotolive* · *.kompres* · *.kompresvid* · *.mutevid* · *.mediainfo*',
+    '│ ▸ *.blur* · *.bw* · *.rotate* · *.flip* · *.invert* · *.sepia* · *.pixelate* · *.circle* · *.resize*',
+    '│ ▸ *.unshort* · *.cekweb* · *.cekssl* · *.cekip* · *.webmeta*',
+    '│ ▸ *.github* · *.npm* · *.jwt* · *.epoch* · *.json* · *.regex* · *.uuid*',
+    '│ ▸ *.color* `<#hex|random>` · *.bmi* · *.diskon* · *.splitbill* · *.umur*',
+    '│ ▸ *.fakta* · *.quotes* · *.poll* `<tanya|opsi1|opsi2>`',
+    '│ ▸ *.remind* `<durasi> <pesan>` · *.pass* · *.base64* · *.hash*',
+    '│ ▸ *.pilih* `<a|b|c>` · *.dadu* · *.lyrics* · *.short* · *.tr* · *.calc*',
+    '│ ▸ *.afk* · *.infogc* · *.linkgc* · *.pushkontak* · *.tagall* · *.hidetag* · *.group*',
+    '│ ▸ *.add* · *.kick* · *.promote* · *.demote* · *.ping* · *.server* · *.owner*',
     '╰────────────────────',
   ];
+
+  if (isAdmin) {
+    bodyLines.push(
+      '',
+      '╭─「 *MENU MUSIK (OWNER / ADMIN)* 」',
+      '│ ▸ *.menumusic* — Panel kontrol cepat panggilan musik',
+      '│ ▸ *.music* `<@tag/no> <judul>` — Telepon target & putar lagu',
+      '│ ▸ *.musicgc* `<judul>` — Putar musik di Voice Chat Grup (+ antrean)',
+      '│ ▸ *.addmusic* · *.qmusic* · *.skip* — Tambah/cek/skip antrean lagu',
+      '│ ▸ *.clearmusic* · *.stopmusic* · *.mutecall* — Kontrol call musik',
+      '╰────────────────────',
+    );
+  }
 
   if (isOwner) {
     bodyLines.push(
       '',
       '╭─「 *OWNER PANEL* 」',
+      '│ ▸ *.addadmin* `<no/@tag>` · *.deladmin* · *.listadmin* — Admin Menu Musik',
+      '│ ▸ *.rvopair* `<nomor>` · *.rvostatus* · *.rvologout* — Dedicated RVO Android',
       '│ ▸ *.jpm* `[teks]` — Share pesan/foto reply ke *SEMUA GRUP*',
       '│ ▸ *.broadcast* `<pesan>` — Kirim ke semua user tertaut',
       '│ ▸ *.autosholat* `<on|off|kota|tz|test>` — Pengumuman sholat otomatis',
@@ -629,6 +1062,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
       '│ ▸ *.listuser* · *.deluser* · *.clearqueue* — Kelola data',
       '│ ▸ *.mode* `<public|vip|owner>` · *.setdesc* — Konfigurasi',
       '│ ▸ *.reconnect* · *.stats* · *.logs* `[jml]` — Reconnect 24/7 & log',
+      '│ ▸ *.cekbrowser* · *.installchrome* `[chromium|firefox]` — Kelola Chrome/Browser',
       '╰────────────────────',
     );
   } else {
@@ -674,6 +1108,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         { id: '.brat', title: 'Stiker Brat (.brat)', description: 'Ubah teks menjadi stiker brat' },
         { id: '.toimg', title: 'Stiker ke PNG (.toimg)', description: 'Ubah stiker kembali jadi gambar PNG' },
         { id: '.tomp4', title: 'Stiker ke Video (.tomp4)', description: 'Ubah stiker animasi menjadi video MP4' },
+        { id: '.fotolive', title: 'Video ke Foto Live (.fotolive)', description: 'Ubah video menjadi WhatsApp Motion Photo (Live Photo)' },
         { id: '.rvo', title: 'Buka View Once (.rvo)', description: 'Ambil foto, video, atau VN sekali lihat' },
       ],
     },
@@ -686,15 +1121,81 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         { id: '.tt', title: 'Download Video TikTok (.tt)', description: 'Unduh video TikTok tanpa watermark' },
         { id: '.ttmp3', title: 'Download Audio TikTok (.ttmp3)', description: 'Unduh audio/MP3 dari link TikTok' },
         { id: '.ytmp3', title: 'Download YouTube MP3 (.ytmp3)', description: 'Unduh 1 atau banyak audio/MP3 YouTube sekaligus' },
-        { id: '.music', title: 'Telepon & Putar Musik (.music)', description: 'Bot menelpon @tag/nomor lalu memutar lagu di call' },
-        { id: '.musicgc', title: 'Musik Call Grup (.musicgc)', description: 'Putar musik via voice call ke grup WhatsApp' },
-        { id: '.stopmusic', title: 'Stop Panggilan Musik (.stopmusic)', description: 'Akhiri panggilan suara musik yang sedang aktif' },
+        { id: '.ytmp4', title: 'Download YouTube MP4 (.ytmp4)', description: 'Unduh video YouTube MP4 (link atau judul)' },
         { id: '.cut', title: 'Potong Audio/Video (.cut)', description: 'Cut audio berdasarkan detik/menit ke MP3' },
         { id: '.tomp3', title: 'Video ke MP3 (.tomp3)', description: 'Ekstrak audio MP3 dari video atau VN' },
         { id: '.vn', title: 'Ubah ke Voice Note (.vn)', description: 'Konversi audio/video jadi Voice Note (PTT)' },
         { id: '.bass', title: 'Efek Bass Boost (.bass)', description: 'Tingkatkan bass pada audio/VN/video' },
         { id: '.nightcore', title: 'Efek Nightcore (.nightcore)', description: 'Percepat tempo & naikkan pitch audio' },
         { id: '.slow', title: 'Efek Slowed Reverb (.slow)', description: 'Perlambat audio + efek gema reverb' },
+      ],
+    },
+    {
+      title: 'GAMES & HIBURAN',
+      rows: [
+        { id: '.fun', title: 'Menu Fitur Lucu (.fun)', description: 'Khodam, meme, jokes, roast, sertifikat, KTP & stiker ATTP' },
+        { id: '.cekkhodam', title: 'Cek Khodam (.cekkhodam)', description: 'Lihat khodam absurd kamu atau temanmu hari ini!' },
+        { id: '.cekjodoh', title: 'Cek Jodoh (.cekjodoh)', description: 'Ukur kecocokan & ramalan cinta dua nama / @tag' },
+        { id: '.meme', title: 'Random Meme (.meme)', description: 'Kirim meme lucu segar langsung ke chat' },
+        { id: '.sertifikat', title: 'Buat Sertifikat Lucu (.sertifikat)', description: 'Cetak gambar sertifikat penghargaan kocak' },
+        { id: '.ktp', title: 'Buat KTP Gabut (.ktp)', description: 'Bikin kartu identitas parody KTP Gabut' },
+        { id: '.attp', title: 'Stiker Teks RGB (.attp)', description: 'Ubah teks menjadi stiker bergerak warna-warni!' },
+        { id: '.game', title: 'Menu Game Hub (.game)', description: 'Lihat semua mini game, kuis & saldo koin Anda' },
+        { id: '.susunkata', title: 'Susun Kata (.susunkata)', description: 'Susun huruf acak menjadi kata bermakna (+120 Koin)' },
+        { id: '.caklontong', title: 'Kuis Cak Lontong (.caklontong)', description: 'Teka-teki logika kocak berhadiah Koin' },
+        { id: '.tebakbendera', title: 'Tebak Bendera (.tebakbendera)', description: 'Tebak negara dari emoji bendera dunia' },
+        { id: '.family100', title: 'Family 100 (.family100)', description: 'Game survei multi-jawaban seru untuk grup' },
+        { id: '.trivia', title: 'Trivia Quiz (.trivia)', description: 'Kuis pilihan ganda pengetahuan umum' },
+        { id: '.ttt', title: 'Tic-Tac-Toe (.ttt)', description: 'Lawan Bot atau @tag teman di papan 3x3' },
+        { id: '.bj', title: 'Blackjack 21 (.bj)', description: 'Main kartu Blackjack melawan Dealer Bot' },
+        { id: '.slot', title: 'Slot Machine (.slot)', description: 'Putar mesin slot emoji berhadiah hingga 10x!' },
+        { id: '.daily', title: 'Klaim Koin Harian (.daily)', description: 'Ambil bonus koin harian + streak' },
+        { id: '.topgame', title: 'Leaderboard Game (.topgame)', description: 'Top 10 pemain terkaya & tersering menang' },
+      ],
+    },
+    {
+      title: 'SS WEB, RENDER JS & WEB TOOLS',
+      rows: [
+        { id: '.ssweb', title: 'Screenshot Web (.ssweb)', description: 'Tangkap layar website Desktop, Mobile, Full, atau Video MP4' },
+        { id: '.ssmobile', title: 'Screenshot Web HP (.ssmobile)', description: 'Capture tampilan website dalam mode layar smartphone' },
+        { id: '.ssvid', title: 'Video Scroll Web (.ssvid)', description: 'Rekam scroll halaman web langsung menjadi video MP4' },
+        { id: '.renderjs', title: 'Render JS / HTML (.renderjs)', description: 'Eksekusi kode JS/Canvas/HTML ke gambar PNG atau video MP4' },
+        { id: '.jsimg', title: 'Render JS ke IMG (.jsimg)', description: 'Render kode JS / HTML statis menjadi gambar PNG HD' },
+        { id: '.jsmp4', title: 'Render JS ke MP4 (.jsmp4)', description: 'Render animasi Canvas/JS/CSS menjadi video MP4 24fps' },
+        { id: '.codeimg', title: 'Kode ke Gambar (.codeimg)', description: 'Buat gambar snippet kode estetik bergaya macOS dark' },
+        { id: '.web2pdf', title: 'Website ke PDF (.web2pdf)', description: 'Konversi halaman web langsung menjadi dokumen PDF A4' },
+        { id: '.html2pdf', title: 'HTML / Teks ke PDF (.html2pdf)', description: 'Cetak HTML, catatan, atau kode menjadi file PDF A4' },
+        { id: '.readweb', title: 'Baca Teks Web (.readweb)', description: 'Ambil teks bersih artikel & jumlah link dari website mana saja' },
+        { id: '.whois', title: 'Cek WHOIS Domain (.whois)', description: 'Lihat registrar, tanggal terdaftar, kadaluarsa & NS domain' },
+      ],
+    },
+    {
+      title: 'TOOLS PINTAR & DEVELOPER',
+      rows: [
+        { id: '.tts', title: 'Text to Speech (.tts)', description: 'Ubah teks menjadi suara Voice Note / MP3' },
+        { id: '.qr', title: 'Buat QR Code (.qr)', description: 'Ubah URL, teks, atau Wi-Fi menjadi gambar QR Code PNG' },
+        { id: '.readqr', title: 'Scan QR Code (.readqr)', description: 'Baca isi teks/link dari gambar QR Code' },
+        { id: '.cuaca', title: 'Prakiraan Cuaca (.cuaca)', description: 'Cek cuaca saat ini & 3 hari ke depan di kota mana saja' },
+        { id: '.gempa', title: 'Info Gempa BMKG (.gempa)', description: 'Pantau gempa terkini resmi BMKG + peta guncangan' },
+        { id: '.kurs', title: 'Konversi Kurs (.kurs)', description: 'Hitung nilai tukar mata uang real-time (USD, IDR, dll)' },
+        { id: '.kripto', title: 'Harga Kripto (.kripto)', description: 'Cek harga BTC, ETH, SOL, dll dalam IDR & USD' },
+        { id: '.convert', title: 'Konverter Satuan (.convert)', description: 'Konversi panjang, berat, suhu, data, kecepatan & volume' },
+        { id: '.kbbi', title: 'Kamus KBBI / EN (.kbbi)', description: 'Cari arti kata Bahasa Indonesia & Bahasa Inggris' },
+        { id: '.wiki', title: 'Cari Wikipedia (.wiki)', description: 'Ringkasan ensiklopedia Wikipedia ID/EN cepat' },
+        { id: '.cekssl', title: 'Cek SSL & TLS (.cekssl)', description: 'Periksa masa berlaku sertifikat HTTPS domain' },
+        { id: '.cekip', title: 'Lacak IP & ISP (.cekip)', description: 'Cek lokasi, negara, ASN, dan provider IP/domain' },
+        { id: '.github', title: 'Info GitHub (.github)', description: 'Cek statistik repo atau profil developer GitHub' },
+        { id: '.npm', title: 'Info Paket NPM (.npm)', description: 'Cek versi terbaru & download mingguan paket npm' },
+        { id: '.color', title: 'Preview Warna (.color)', description: 'Render kartu warna HEX, RGB, HSL & komplementernya' },
+        { id: '.bmi', title: 'Kalkulator BMI (.bmi)', description: 'Hitung indeks massa tubuh & berat badan ideal' },
+        { id: '.kompres', title: 'Kompres Gambar (.kompres)', description: 'Perkecil ukuran file foto dengan kualitas terjaga' },
+        { id: '.kompresvid', title: 'Kompres Video (.kompresvid)', description: 'Perkecil ukuran video agar ringan dikirim' },
+        { id: '.mutevid', title: 'Bisukan Video (.mutevid)', description: 'Hapus suara/audio dari video secara instan' },
+        { id: '.mediainfo', title: 'Info Detail Media (.mediainfo)', description: 'Cek resolusi, codec, durasi & bitrate foto/video/audio' },
+        { id: '.unshort', title: 'Lacak Link Asli (.unshort)', description: 'Cek tujuan asli shortlink mencurigakan + judul situs' },
+        { id: '.cekweb', title: 'Cek DNS & Web (.cekweb)', description: 'Cek IP, MX, NS domain & status HTTPS' },
+        { id: '.remind', title: 'Pengingat Timer (.remind)', description: 'Pasang alarm pengingat di chat (misal .remind 15m ...)' },
+        { id: '.pass', title: 'Generator Password (.pass)', description: 'Buat kata sandi acak super kuat secara kriptografis' },
       ],
     },
     {
@@ -719,11 +1220,30 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     },
   ];
 
+  if (isAdmin) {
+    sections.push({
+      title: 'MENU MUSIK (OWNER / ADMIN)',
+      rows: [
+        { id: '.menumusic', title: 'Menu Musik (.menumusic)', description: 'Buka panduan & kontrol lengkap panggilan musik' },
+        { id: '.music', title: 'Telepon & Putar Musik (.music)', description: 'Bot menelpon @tag/nomor lalu memutar lagu di call' },
+        { id: '.musicgc', title: 'Voice Chat Grup (.musicgc)', description: 'Putar musik via Voice Chat di grup WhatsApp + antrean' },
+        { id: '.addmusic', title: 'Tambah Antrean (.addmusic)', description: 'Tambahkan lagu ke antrean panggilan yang sedang aktif' },
+        { id: '.qmusic', title: 'Antrean Musik (.qmusic)', description: 'Lihat daftar antrean lagu yang sedang diputar di call' },
+        { id: '.skip', title: 'Skip Lagu (.skip)', description: 'Lompat ke lagu berikutnya dalam antrean panggilan' },
+        { id: '.clearmusic', title: 'Hapus Antrean (.clearmusic)', description: 'Kosongkan seluruh antrean lagu panggilan musik' },
+        { id: '.stopmusic', title: 'Stop Panggilan Musik (.stopmusic)', description: 'Akhiri panggilan suara musik yang sedang aktif' },
+      ],
+    });
+  }
+
   if (isOwner) {
     sections.push(
       {
-        title: 'OWNER · SHARE GRUP & VIP',
+        title: 'OWNER · ADMIN, SHARE GRUP & VIP',
         rows: [
+          { id: '.addadmin', title: 'Tambah Admin Musik (.addadmin)', description: 'Beri akses Menu Musik (.music / .musicgc) ke user' },
+          { id: '.deladmin', title: 'Hapus Admin Musik (.deladmin)', description: 'Cabut akses Admin Menu Musik user' },
+          { id: '.listadmin', title: 'Daftar Admin Musik (.listadmin)', description: 'Lihat daftar Owner & Admin yang diizinkan' },
           { id: '.jpm', title: 'JPM Share Semua Grup (.jpm)', description: 'Share pesan/foto yang direply ke seluruh grup bot' },
           { id: '.broadcast', title: 'Broadcast User (.broadcast)', description: 'Kirim pengumuman ke semua user tertaut' },
           { id: '.stats', title: 'Statistik Server (.stats)', description: 'Ringkasan user, VIP, queue & library' },
@@ -746,6 +1266,8 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
           { id: '.clearqueue', title: 'Bersihkan Antrean (.clearqueue)', description: 'Batalkan antrean aktif' },
           { id: '.mode', title: 'Ubah Mode Bot (.mode)', description: 'Pilih PUBLIC / VIP Only / OWNER Only' },
           { id: '.logs', title: 'Lihat Log (.logs)', description: '10 log sistem terbaru' },
+          { id: '.cekbrowser', title: 'Cek Browser (.cekbrowser)', description: 'Cek Chrome/Chromium, FFmpeg & RAM server' },
+          { id: '.installchrome', title: 'Install Chrome/Chromium (.installchrome)', description: 'Pasang engine Chrome/Chromium/Firefox otomatis' },
           { id: '.setdesc', title: 'Deskripsi Roblox (.setdesc)', description: 'Ubah deskripsi default upload' },
         ],
       },
@@ -754,11 +1276,19 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
 
   return {
     title: 'BAXDEV BOT · MENU UTAMA',
-    subtitle: isOwner ? 'Owner Access · Full Features' : 'Roblox Studio & WhatsApp Tools',
+    subtitle: isOwner
+      ? 'Owner Access · Full Features'
+      : isAdmin
+        ? 'Admin Access · Music & Tools'
+        : 'Roblox Studio & WhatsApp Tools',
     body: bodyLines.join('\n'),
     footer: 'BAXDEV BOT · Ketik perintah atau pilih dari daftar',
     listButton: {
-      title: isOwner ? 'Buka Daftar Menu (+ Owner)' : 'Buka Daftar Menu Bot',
+      title: isOwner
+        ? 'Buka Daftar Menu (+ Owner)'
+        : isAdmin
+          ? 'Buka Daftar Menu (+ Admin)'
+          : 'Buka Daftar Menu Bot',
       sections,
     },
     buttons: isOwner
@@ -849,8 +1379,9 @@ function parseSpeedToken(raw: string): PlaybackSpeed | null {
 }
 
 export function normalizeBotCommandText(rawText: string, botUsername?: string): string {
-  const trimmed = String(rawText || '').trim();
+  let trimmed = String(rawText || '').trim();
   if (!trimmed) return '';
+
   const match = trimmed.match(/^\/([A-Za-z][A-Za-z0-9_]{0,31})(?:@([A-Za-z0-9_]{3,64}))?(?=[\s\r\n]|$)/);
   if (!match) return trimmed;
 
@@ -1512,6 +2043,7 @@ export async function handleIncomingWhatsappCommand(params: {
   sendAudioSticker?: SendWaAudioSticker;
   sendImage?: SendWaImage;
   sendVideo?: SendWaVideo;
+  sendLivePhoto?: SendWaLivePhoto;
   sendAudio?: SendWaAudio;
   getImageBuffer?: GetWaImageBuffer;
   getVideoBuffer?: GetWaVideoBuffer;
@@ -1528,6 +2060,7 @@ export async function handleIncomingWhatsappCommand(params: {
   getGroupInviteCode?: GetGroupInviteCode;
   revokeGroupInviteCode?: RevokeGroupInviteCode;
   sendHidetag?: SendHidetag;
+  sendPoll?: SendWaPoll;
   triggerPrayerAnnouncement?: (opts?: {
     prayerKey?: PrayerTimeKey;
     test?: boolean;
@@ -1543,6 +2076,9 @@ export async function handleIncomingWhatsappCommand(params: {
   triggerReconnect?: (reason?: string) => Promise<WhatsappSessionInfo | TelegramSessionInfo>;
   callMusic?: (params: StartMusicCallParams) => Promise<ActiveMusicCallInfo>;
   callMusicGroup?: (params: StartGroupMusicCallParams) => Promise<ActiveMusicCallInfo>;
+  enqueueMusicTrack?: (params: EnqueueMusicTrackParams) => EnqueueMusicTrackResult;
+  skipMusicTrack?: () => SkipMusicTrackResult;
+  clearMusicQueue?: () => ClearMusicQueueResult;
   stopMusicCall?: (reason?: string) => boolean;
   muteMusicCall?: (muted: boolean) => boolean;
   getMusicCallStatus?: () => ActiveMusicCallInfo | null;
@@ -1561,6 +2097,7 @@ export async function handleIncomingWhatsappCommand(params: {
     sendAudioSticker,
     sendImage,
     sendVideo,
+    sendLivePhoto,
     sendAudio,
     getImageBuffer,
     getVideoBuffer,
@@ -1587,10 +2124,14 @@ export async function handleIncomingWhatsappCommand(params: {
     getGroupInviteCode,
     revokeGroupInviteCode,
     sendHidetag,
+    sendPoll,
     triggerPrayerAnnouncement,
     triggerReconnect,
     callMusic,
     callMusicGroup,
+    enqueueMusicTrack,
+    skipMusicTrack,
+    clearMusicQueue,
     stopMusicCall,
     muteMusicCall,
     getMusicCallStatus,
@@ -1606,6 +2147,54 @@ export async function handleIncomingWhatsappCommand(params: {
   const formatUserId = (id: string) => (platform === 'telegram' ? id : `+${id}`);
   const platformLabel = platform === 'telegram' ? 'Telegram' : 'WhatsApp';
   const isOwner = store.isOwner(waPhone);
+  const isAdmin = store.isBotAdmin(waPhone);
+
+  let cachedShareMediaPromise: ReturnType<NonNullable<typeof getShareMedia>> | null = null;
+  const readSharedMediaOnce = async () => {
+    if (!getShareMedia) return null;
+    if (!cachedShareMediaPromise) {
+      cachedShareMediaPromise = getShareMedia().catch(() => null);
+    }
+    return cachedShareMediaPromise;
+  };
+
+  const resolveTextOrRepliedFile = async (
+    inlineText: string,
+    maxBytes = 100_000,
+  ): Promise<{ text: string; fileName?: string; binaryRejected?: string }> => {
+    const direct = inlineText.trim();
+    if (direct) return { text: direct };
+
+    const shared = await readSharedMediaOnce();
+    if (
+      shared &&
+      (shared.kind === 'document' ||
+        (shared.mimetype || '').toLowerCase() === 'image/svg+xml' ||
+        /\.svg$/i.test(shared.fileName || ''))
+    ) {
+      if (shared.buffer.length > maxBytes) {
+        return {
+          text: '',
+          fileName: shared.fileName,
+          binaryRejected: `Ukuran file terlalu besar (${Math.round(shared.buffer.length / 1024)} KB). Maksimal ${Math.round(maxBytes / 1024)} KB.`,
+        };
+      }
+      const sample = shared.buffer.subarray(0, Math.min(shared.buffer.length, 4096));
+      if (sample.includes(0)) {
+        return {
+          text: '',
+          fileName: shared.fileName,
+          binaryRejected: `File *${shared.fileName || 'lampiran'}* adalah file biner/media, bukan file teks/kode.`,
+        };
+      }
+      const decoded = shared.buffer.toString('utf8').trim();
+      if (decoded) {
+        return { text: decoded, fileName: shared.fileName };
+      }
+    }
+
+    return { text: quotedText?.trim() || '' };
+  };
 
   if (store.isBanned(waPhone)) {
     await sendText(
@@ -1620,7 +2209,7 @@ export async function handleIncomingWhatsappCommand(params: {
     await sendText(waJid, 'Bot sedang dalam mode Maintenance (Owner Only). Silakan coba lagi nanti.');
     return 'failed';
   }
-  if (botMode === 'vip' && !isOwner && !store.isVip(waPhone)) {
+  if (botMode === 'vip' && !isOwner && !isAdmin && !store.isVip(waPhone)) {
     await sendText(
       waJid,
       `Bot sedang dalam mode VIP Only. Hubungi Owner (+${OWNER_PHONE}) untuk mendapatkan akses VIP.`,
@@ -1827,6 +2416,14 @@ export async function handleIncomingWhatsappCommand(params: {
     }
   }
 
+  if (!rawText.startsWith('.')) {
+    const gameReply = submitGameReply(waJid, waPhone, senderName || formatUserId(waPhone), rawText);
+    if (gameReply.matched && gameReply.replyText) {
+      await sendText(waJid, gameReply.replyText);
+      return 'success';
+    }
+  }
+
   const [cmdRaw, ...restParts] = rawText.split(/\s+/);
   const cmd = cmdRaw.toLowerCase();
 
@@ -1845,7 +2442,7 @@ export async function handleIncomingWhatsappCommand(params: {
         `│ User ID   : ${waPhone}`,
         `│ Chat ID   : ${waJid}`,
         `│ Tipe Chat : ${isGroup ? 'Grup' : 'Private Chat (DM)'}`,
-        `│ Akses     : ${quota.isOwner ? 'OWNER BOT' : quota.isVip ? 'VIP UNLIMITED' : 'FREE PLAN'}`,
+        `│ Akses     : ${quota.isOwner ? 'OWNER BOT' : isAdmin ? (quota.isVip ? 'ADMIN + VIP' : 'ADMIN BOT') : quota.isVip ? 'VIP UNLIMITED' : 'FREE PLAN'}`,
         ...(platform === 'telegram' && !quota.isOwner
           ? ['│ Tip Owner : Masukkan User ID di pengaturan Telegram Owner IDs dashboard.']
           : []),
@@ -2099,6 +2696,158 @@ export async function handleIncomingWhatsappCommand(params: {
       return 'success';
     }
 
+    if (cmd === '.addadmin') {
+      const rawAfterAddAdmin = rawText.replace(/^\.addadmin\b/i, '').trim();
+      const tokens = rawAfterAddAdmin ? rawAfterAddAdmin.split(/[\s,;]+/).filter(Boolean) : [];
+      const phoneTokens: string[] = [];
+
+      for (const jid of mentionedJids) {
+        const bare = jidBareNumber(jid);
+        if (bare && bare.length >= 6) {
+          phoneTokens.push(bare);
+        }
+      }
+
+      for (const tok of tokens) {
+        const stripped = tok.replace(/^@/, '').trim();
+        if (!stripped) continue;
+        const digits = stripped.replace(/\D/g, '');
+        if (digits.length >= 6 && digits.length <= 20) {
+          phoneTokens.push(digits);
+        } else if (!tok.startsWith('@')) {
+          phoneTokens.push(tok);
+        }
+      }
+
+      const quotedTarget = quotedParticipant ? jidBareNumber(quotedParticipant) : '';
+      if (phoneTokens.length === 0 && quotedTarget && quotedTarget.length >= 6) {
+        phoneTokens.push(quotedTarget);
+      }
+
+      if (phoneTokens.length === 0) {
+        await sendButtons(waJid, {
+          title: 'TAMBAH ADMIN MENU MUSIK',
+          body: [
+            '┌─❖ TAMBAH ADMIN (.addadmin)',
+            '│ ▸ .addadmin <nomor/@tag/reply>',
+            '│ ▸ Bisa batch: .addadmin 6281111,6282222',
+            '│ ▸ Bisa reply pesan target atau @mention di grup',
+            '│ ▸ Akses Admin: Menu Musik (.music, .musicgc, .addmusic, .skip, .stopmusic)',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.listadmin', text: 'Daftar Admin' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      }
+
+      try {
+        const result = store.addBotAdminBatch(phoneTokens, waPhone, 100);
+        store.addLog(
+          'INFO',
+          'OWNER_ADMIN',
+          `Added ${result.added.length} bot admin(s) by owner +${waPhone}`,
+        );
+        const listLines = result.added.slice(0, 20).map((r, i) => `│ ${i + 1}. ${formatUserId(r.waPhone)}`);
+        if (result.added.length > 20) {
+          listLines.push(`│ ... dan ${result.added.length - 20} lainnya`);
+        }
+        const extraWarnings: string[] = [];
+        if (result.invalid.length > 0) {
+          extraWarnings.push(`│ ⚠️ ${result.invalid.length} format tidak valid dilewati`);
+        }
+        await sendButtons(waJid, {
+          title: `ADMIN MUSIK DITAMBAHKAN (${result.added.length})`,
+          body: [
+            '┌─❖ AKSES MENU MUSIK DIBERIKAN',
+            ...listLines,
+            ...extraWarnings,
+            '│ Hak Akses : *.menumusic*, *.music*, *.musicgc*, *.addmusic*, *.skip*, *.stopmusic*',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.listadmin', text: 'Daftar Admin' },
+            { id: '.menumusic', text: 'Menu Musik' },
+          ],
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          err instanceof Error
+            ? err.message
+            : 'Nomor target tidak valid. Contoh: .addadmin 6281234567890',
+        );
+        return 'failed';
+      }
+    }
+
+    if (cmd === '.deladmin') {
+      const mentionedTarget = mentionedJids[0] ? jidBareNumber(mentionedJids[0]) : '';
+      const quotedTarget = quotedParticipant ? jidBareNumber(quotedParticipant) : '';
+      const targetPhone = normalizeWaPhone(restParts[0] || mentionedTarget || quotedTarget || '');
+      if (!targetPhone) {
+        await sendButtons(waJid, {
+          title: 'HAPUS ADMIN MUSIK',
+          body: [
+            '┌─❖ HAPUS ADMIN (.deladmin)',
+            '│ ▸ .deladmin <nomor/@tag/reply>',
+            '│    ↳ Contoh: .deladmin 6281234567890',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.listadmin', text: 'Daftar Admin' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      }
+      if (store.isOwner(targetPhone)) {
+        await sendText(waJid, 'Owner utama tidak dapat dihapus dari akses admin.');
+        return 'failed';
+      }
+      const removed = store.removeBotAdmin(targetPhone);
+      store.addLog('INFO', 'OWNER_ADMIN', `Removed bot admin ${targetPhone}: ${removed}`);
+      await sendButtons(waJid, {
+        title: 'STATUS ADMIN DIPERBARUI',
+        body: removed
+          ? `Akses Admin Menu Musik untuk ${formatUserId(targetPhone)} telah dicabut.`
+          : `Nomor ${formatUserId(targetPhone)} tidak terdaftar sebagai Admin.`,
+        buttons: [
+          { id: '.listadmin', text: 'Daftar Admin' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return removed ? 'success' : 'failed';
+    }
+
+    if (cmd === '.listadmin') {
+      const admins = store.listBotAdmins();
+      const lines = [
+        `┌─❖ OWNER & ADMIN MENU MUSIK (${admins.length + 1})`,
+        `│ 👑 Owner : +${OWNER_PHONE} (Full Akses)`,
+        ...(admins.length > 0
+          ? admins.map(
+              (a, i) =>
+                `│ ${i + 1}. ${formatUserId(a.waPhone)} · Admin (Menu Musik)`,
+            )
+          : ['│ _(Belum ada admin tambahan — pakai .addadmin <nomor/@tag>)_']),
+        '└─────────────────────',
+      ];
+      await sendButtons(waJid, {
+        title: `DAFTAR ADMIN MUSIK (${admins.length})`,
+        body: lines.join('\n'),
+        buttons: [
+          { id: '.addadmin', text: 'Tambah Admin' },
+          { id: '.deladmin', text: 'Hapus Admin' },
+          { id: '.menumusic', text: 'Menu Musik' },
+        ],
+      });
+      return 'success';
+    }
+
     if (cmd === '.setlimit') {
       const val = Number.parseInt(restParts[0] || '', 10);
       if (!Number.isFinite(val) || val < 1 || val > 500) {
@@ -2245,7 +2994,13 @@ export async function handleIncomingWhatsappCommand(params: {
           `┌─❖ USER TERDAFTAR (${users.length})`,
           ...users.slice(0, 25).map((u, i) => {
             const q = store.getQuotaStatus(u.waPhone);
-            const tag = q.isOwner ? 'OWNER' : q.isVip ? 'VIP' : `${q.used}/${q.limit}`;
+            const tag = q.isOwner
+              ? 'OWNER'
+              : store.isBotAdmin(u.waPhone)
+                ? 'ADMIN'
+                : q.isVip
+                  ? 'VIP'
+                  : `${q.used}/${q.limit}`;
             const idBadge = u.platform === 'telegram' ? `TG:${u.waPhone}` : `+${u.waPhone}`;
             return `│ ${i + 1}. ${idBadge} (@${u.robloxUsername}) [${tag}]`;
           }),
@@ -2321,6 +3076,7 @@ export async function handleIncomingWhatsappCommand(params: {
     if (cmd === '.stats') {
       const snap = store.getDashboardSnapshot();
       const vips = store.listVips().length;
+      const admins = store.listBotAdmins().length;
       const banned = store.listBanned().length;
       const settings = store.getSettings();
       await sendButtons(waJid, {
@@ -2335,7 +3091,7 @@ export async function handleIncomingWhatsappCommand(params: {
           `│ Limit Free     : ${settings.freeDailyLimit ?? 10} musik/hari`,
           `│ Total User     : ${snap.stats.totalUsers}`,
           `│ Grup Telegram  : ${snap.telegram.knownGroupsCount} grup · ${snap.telegram.knownUsersCount} user`,
-          `│ User VIP       : ${vips}`,
+          `│ Admin Musik    : ${admins} · User VIP: ${vips}`,
           `│ Diblokir       : ${banned}`,
           `│ Antrean        : ${snap.stats.activeQueueCount} aktif`,
           `│ Upload OK      : ${snap.stats.successUploads} / ${snap.stats.totalUploads}`,
@@ -2368,7 +3124,7 @@ export async function handleIncomingWhatsappCommand(params: {
           body: [
             '┌─❖ STATUS RECONNECT BOT',
             `│ Status         : ${nextSession.status}`,
-            '│ Auto-Reconnect : Aktif setiap 30 menit',
+            '│ Auto-Reconnect : Aktif setiap 30 menit (Uptime terjaga)',
             accountLine,
             '└─────────────────────',
           ].join('\n'),
@@ -2384,6 +3140,83 @@ export async function handleIncomingWhatsappCommand(params: {
           `Gagal melakukan reconnect ${platformLabel}: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
         );
         return 'failed';
+      }
+    }
+
+    if (cmd === '.cekbrowser' || cmd === '.browser') {
+      const status = getBrowserEnvironmentStatus();
+      const browserListText = status.installedBrowsers.length
+        ? status.installedBrowsers.map((b, i) => `│ ${i + 1}. \`${b}\``).join('\n')
+        : '│ (Belum ada Chrome/Chromium terdeteksi — akan otomatis terinstall saat dipakai)';
+
+      await sendButtons(waJid, {
+        title: 'STATUS BROWSER & RENDER ENGINE',
+        body: [
+          '┌─❖ LINGKUNGAN SERVER',
+          `│ OS / Arch   : ${status.platform} (${status.arch})`,
+          `│ RAM Bebas   : ${status.freeMemMb} MB / ${status.totalMemMb} MB`,
+          `│ FFmpeg      : ${status.ffmpegReady ? '✅ Siap' : '❌ Belum ada'} (\`${status.ffmpegPath}\`)`,
+          `│ Browser Aktif: ${status.activeBrowser ? '✅ Terpasang' : '⚠️ Belum terpasang'}`,
+          '└─────────────────────',
+          '',
+          '╭─「 *BINARY BROWSER TERDETEKSI* 」',
+          browserListText,
+          '╰────────────────────',
+          '',
+          '💡 *Perintah Install:*',
+          '• *.installchrome* — Pasang Chromium Headless (ringan & cepat)',
+          '• *.installchrome full* — Pasang full Chromium Browser',
+          '• *.installchrome firefox* — Pasang Mozilla Firefox Playwright',
+        ].join('\n'),
+        buttons: [
+          { id: '.installchrome', text: 'Install Chromium' },
+          { id: '.installchrome full', text: 'Install Chrome Full' },
+          { id: '.ssweb https://github.com', text: 'Tes SS Web' },
+        ],
+      });
+      return 'success';
+    }
+
+    if (cmd === '.installchrome' || cmd === '.installbrowser') {
+      const arg = rawText.replace(/^\.(installchrome|installbrowser)\b/i, '').trim().toLowerCase();
+      let target: InstallableBrowserTarget = 'chromium-headless-shell';
+      if (arg.includes('full') || arg === 'chrome' || arg === 'chromium') {
+        target = 'chromium';
+      } else if (arg.includes('firefox')) {
+        target = 'firefox';
+      }
+      const withDeps = arg.includes('deps');
+
+      const waitKey = await sendText(
+        waJid,
+        `⬇️ Sedang mengunduh & memasang *${target}*${withDeps ? ' (+ system deps)' : ''}...\nMohon tunggu 30–120 detik.`,
+      );
+      try {
+        const res = await installBrowserEngine(target, { withDeps });
+        await sendButtons(waJid, {
+          title: 'INSTALASI BROWSER SELESAI',
+          body: [
+            `✅ Target   : *${res.target}*`,
+            `📁 Cache    : \`${res.cacheDir}\``,
+            `🧭 Binary   : ${res.executablePath ? `\`${res.executablePath}\`` : 'Terpasang di cache Playwright'}`,
+            `⏱️ Waktu    : ${(res.elapsedMs / 1000).toFixed(1)}s`,
+          ].join('\n'),
+          buttons: [
+            { id: '.cekbrowser', text: 'Cek Browser' },
+            { id: '.ssweb https://github.com', text: 'Tes SS Web' },
+            { id: '.renderjs demo galaxy', text: 'Tes Render JS' },
+          ],
+        });
+        store.addLog('INFO', 'OWNER_INSTALL_BROWSER', `[${platformLabel}] Installed ${res.target} in ${res.elapsedMs}ms`);
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          `❌ Gagal menginstall *${target}*: ${err instanceof Error ? err.message : 'kesalahan sistem'}`,
+        );
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
       }
     }
 
@@ -2460,6 +3293,72 @@ export async function handleIncomingWhatsappCommand(params: {
         body: `Deskripsi upload Roblox baru:\n${desc.slice(0, 256)}`,
         buttons: [{ id: '.menu', text: 'Menu Utama' }],
       });
+      return 'success';
+    }
+
+    if (cmd === '.rvopair') {
+      const targetPhone = normalizeWaPhone(restParts[0] || '');
+      try {
+        const res = await startRvoAndroidSocket(targetPhone || undefined, {
+          forceFresh: Boolean(targetPhone),
+        });
+        await sendButtons(waJid, {
+          title: 'RVO ANDROID LISTENER (.rvopair)',
+          body: [
+            '┌─❖ DEDICATED ANDROID RVO',
+            `│ Status : ${res.alreadyRegistered ? 'Sudah Terdaftar' : 'Menunggu Pairing'}`,
+            res.pairingCode ? `│ Kode   : *${res.pairingCode}*` : '',
+            res.phoneNumber ? `│ Nomor  : +${res.phoneNumber}` : '',
+            res.connectedJid ? `│ JID    : ${res.connectedJid}` : '',
+            '│',
+            `│ 💬 ${res.message}`,
+            '└─────────────────────',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          buttons: [
+            { id: '.rvostatus', text: 'Cek Status RVO' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          `Gagal memulai RVO Android Listener: ${err instanceof Error ? err.message : 'error'}`,
+        );
+        return 'failed';
+      }
+    }
+
+    if (cmd === '.rvostatus') {
+      const st = getRvoListenerStatus();
+      await sendButtons(waJid, {
+        title: 'STATUS RVO ANDROID LISTENER',
+        body: [
+          '┌─❖ RVO-ELAINA SNAPSHOT',
+          `│ Koneksi      : ${st.connected ? '🟢 TERHUBUNG' : st.starting ? '🟡 MENGHUBUNGKAN' : '⚪ STANDBY / BELUM PAIR'}`,
+          `│ Mode Browser : ${st.browserMode}`,
+          `│ Sesi Tersimpan: ${st.hasSavedSession ? 'Ya (session-rvo)' : 'Belum'}`,
+          `│ JID Tertaut  : ${st.connectedJid || '-'}`,
+          `│ Cache Pesan  : ${st.cachedMessages} (VO: ${st.cachedViewOnceCount} · Media: ${st.cachedMediaCount})`,
+          st.lastPairingCode ? `│ Kode Pairing : *${st.lastPairingCode}*` : '',
+          st.lastError ? `│ Error Terakhir: ${st.lastError}` : '',
+          '└─────────────────────',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        buttons: [
+          { id: '.rvopair', text: 'Pair / Reconnect' },
+          { id: '.rvologout', text: 'Logout RVO' },
+        ],
+      });
+      return 'success';
+    }
+
+    if (cmd === '.rvologout') {
+      await logoutRvoListener();
+      await sendText(waJid, '🔌 Sesi RVO Android Listener berhasil di-logout dan dihapus.');
       return 'success';
     }
 
@@ -3545,19 +4444,28 @@ export async function handleIncomingWhatsappCommand(params: {
     }
   }
 
-  if (cmd === '.rvo' || cmd === '.vo') {
+  if (
+    cmd === '.rvo' ||
+    cmd === '.rvo2' ||
+    cmd === '.vv' ||
+    cmd === '.vo' ||
+    cmd === '.readviewonce'
+  ) {
     try {
       const vo = getViewOnceMedia ? await getViewOnceMedia() : null;
       if (!vo || !vo.buffer || vo.buffer.length === 0) {
         await sendButtons(waJid, {
-          title: 'BUKA MEDIA VIEW ONCE (.rvo / .vo)',
+          title: 'BUKA MEDIA VIEW ONCE (.rvo / .vv)',
           body: [
-            '┌─❖ READ VIEW ONCE (.rvo / .vo)',
-            '│ ▸ Balas (reply) pesan View Once (foto, video, atau VN 1x lihat)',
-            '│   lalu ketik .rvo atau .vo',
-            '│ ▸ Bot akan mengunduh dan mengirim ulang media secara permanen.',
+            '┌─❖ READ VIEW ONCE (ANDROID LISTENER)',
+            '│ ▸ Balas (reply) pesan View Once (foto, video, stiker, atau VN 1x lihat)',
+            '│   lalu ketik *.rvo*, *.rvo2*, *.vv*, atau *.vo*',
+            '│ ▸ Bot menggunakan snapshot Android RVO + fallback stream dekripsi.',
+            isOwner ? '│ ▸ Owner: ketik *.rvopair <nomor>* untuk pair listener Android khusus.' : '',
             '└─────────────────────',
-          ].join('\n'),
+          ]
+            .filter(Boolean)
+            .join('\n'),
           buttons: [{ id: '.menu', text: 'Menu Utama' }],
         });
         return 'failed';
@@ -3566,7 +4474,17 @@ export async function handleIncomingWhatsappCommand(params: {
       const tagLabel = vo.isViewOnce ? 'VIEW ONCE DIBUKA' : 'MEDIA DARI BALASAN';
       const formattedCaption = vo.caption ? `[${tagLabel}]\n${vo.caption}` : `[${tagLabel}]`;
 
-      if (vo.kind === 'image') {
+      if (vo.kind === 'text') {
+        await sendText(waJid, `[${tagLabel}]\n\n${vo.textContent || vo.buffer.toString('utf8')}`);
+      } else if (vo.kind === 'sticker') {
+        if (sendSticker) {
+          await sendSticker(waJid, vo.buffer, false);
+        } else if (sendImage) {
+          await sendImage(waJid, vo.buffer, formattedCaption);
+        } else {
+          await sendDocument(waJid, vo.buffer, 'viewonce.webp', vo.mimetype || 'image/webp', formattedCaption);
+        }
+      } else if (vo.kind === 'image') {
         if (sendImage) {
           await sendImage(waJid, vo.buffer, formattedCaption);
         } else {
@@ -3691,7 +4609,7 @@ export async function handleIncomingWhatsappCommand(params: {
         `│ Speed          : ${procMs} ms (server) · ${msgLagMs} ms (pesan)`,
         `│ WhatsApp       : ${session.status}`,
         `│ Telegram       : ${tgSession.status}${tgSession.botUsername ? ` (@${tgSession.botUsername})` : ''}`,
-        `│ Auto-Reconnect : Tiap 30 menit (${formatReconnectEta(activeNextReconnect)})`,
+        `│ Auto-Reconnect : Tiap 30m (${formatReconnectEta(activeNextReconnect)} · Uptime terjaga)`,
         `│ Memori         : ${memMb} MB RSS`,
         `│ Uptime         : ${formatDurationLong(process.uptime())}`,
         '└─────────────────────',
@@ -3730,7 +4648,7 @@ export async function handleIncomingWhatsappCommand(params: {
         `│ Bot WA Aktif   : ${botSessionUptime} (${session.status})`,
         `│ Bot TG Aktif   : ${tgSessionUptime} (${tgSession.status}${tgSession.botUsername ? ` · @${tgSession.botUsername}` : ''})`,
         `│ Mode 24/7      : Aktif (Tanpa perlu buka web)`,
-        `│ Auto-Reconnect : Tiap 30 menit (${formatReconnectEta(activeNextReconnect)})`,
+        `│ Auto-Reconnect : Tiap 30m (${formatReconnectEta(activeNextReconnect)} · Tanpa reset uptime)`,
         `│ Mode Bot       : ${(snap.settings.botMode || 'public').toUpperCase()}`,
         `│ Node.js        : ${process.version} (${os.platform()}/${os.arch()})`,
         `│ Memori App     : ${rssMb} MB RSS · ${heapMb} MB Heap`,
@@ -4717,22 +5635,25 @@ export async function handleIncomingWhatsappCommand(params: {
     const errors: string[] = [];
     let sentCount = 0;
 
-    await runWithConcurrency(parsedYtInputs, 8, async (entry, idx) => {
+    await runWithConcurrency(parsedYtInputs, 4, async (entry, idx) => {
       const label = entry.rawUrl || entry.titleQuery || `Track #${idx + 1}`;
       let tempPath = '';
       try {
         let resolved: Awaited<ReturnType<typeof resolveYoutubeAudio>> | null = null;
+        let resolvedWatchUrl = '';
         if (entry.kind === 'url' && entry.rawUrl) {
           const validated = validatePlatformMediaUrl(entry.rawUrl);
           if (!validated.valid || validated.platform !== 'youtube') {
             throw new Error('Link bukan YouTube yang valid');
           }
+          resolvedWatchUrl = validated.url;
           resolved = await resolveYoutubeAudio(validated.url);
         } else {
           const candidates = await searchYoutubeMetadataCandidates(entry.titleQuery || '', 5);
           let lastErr: unknown = null;
           for (const cand of candidates) {
             try {
+              resolvedWatchUrl = cand.youtubeUrl;
               resolved = await resolveYoutubeAudio(cand.youtubeUrl);
               if (!resolved.title || resolved.title === 'YouTube Audio') {
                 resolved = { ...resolved, title: cand.title };
@@ -4751,10 +5672,19 @@ export async function handleIncomingWhatsappCommand(params: {
           resolved.title.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 42) ||
           `youtube_audio_${idx + 1}`;
 
-        tempPath = await downloadToTempFile({
-          url: resolved.audioUrl,
-          maxSizeMb: maxInputDownloadMb,
-        });
+        try {
+          tempPath = await downloadToTempFile({
+            url: resolved.audioUrl,
+            maxSizeMb: maxInputDownloadMb,
+          });
+        } catch {
+          if (!resolvedWatchUrl) throw new Error('Gagal mengunduh stream audio YouTube');
+          resolved = await resolveYoutubeAudio(resolvedWatchUrl, { bypassCache: true });
+          tempPath = await downloadToTempFile({
+            url: resolved.audioUrl,
+            maxSizeMb: maxInputDownloadMb,
+          });
+        }
 
         const rawBuf = fsMod.readFileSync(tempPath);
         const isAlreadyMp3 =
@@ -4813,6 +5743,187 @@ export async function handleIncomingWhatsappCommand(params: {
     return 'success';
   }
 
+  if (cmd === '.ytmp4' || cmd === '.ytvid' || cmd === '.ytvideo') {
+    const rawCandidate = rawText.replace(/^\.(ytmp4|ytvid|ytvideo)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!rawCandidate) {
+      await sendButtons(waJid, {
+        title: 'DOWNLOAD VIDEO YOUTUBE (.ytmp4)',
+        body: [
+          '┌─❖ YOUTUBE VIDEO DOWNLOADER (MP4)',
+          '│ ▸ .ytmp4 <link/judul>',
+          '│    ↳ Contoh: .ytmp4 https://youtu.be/...',
+          '│    ↳ Bisa juga mencari lewat judul: .ytmp4 Alan Walker Faded',
+          '│    ↳ Opsional kualitas: .ytmp4 360p <link> / .ytmp4 720p <link>',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    const qualityMatch = rawCandidate.match(/^(1080p|720p|480p|360p|240p|144p)\s+(.+)$/i);
+    const preferredQuality = qualityMatch ? qualityMatch[1].toUpperCase() : undefined;
+    const cleanTarget = (qualityMatch ? qualityMatch[2] : rawCandidate).trim();
+    const maxVideoMb = Math.min(60, Math.max(30, store.getSettings().maxFileSizeMb || 45));
+
+    const waitKey = await sendText(waJid, `⏳ Mengunduh video YouTube (${preferredQuality || 'Auto'})...`).catch(
+      () => null,
+    );
+
+    const fsMod = await import('node:fs');
+    let tempPath = '';
+    try {
+      const urls = extractUrls(cleanTarget);
+      let resolved: Awaited<ReturnType<typeof resolveYoutubeVideo>> | null = null;
+
+      if (urls.length > 0) {
+        const validated = validatePlatformMediaUrl(urls[0]);
+        if (!validated.valid || validated.platform !== 'youtube') {
+          throw new Error('Link bukan URL YouTube yang valid.');
+        }
+        resolved = await resolveYoutubeVideo(validated.url, {
+          preferredQuality,
+          maxSizeMb: maxVideoMb,
+        });
+      } else {
+        const candidates = await searchYoutubeMetadataCandidates(cleanTarget, 4);
+        let lastErr: unknown = null;
+        for (const cand of candidates) {
+          try {
+            resolved = await resolveYoutubeVideo(cand.youtubeUrl, {
+              preferredQuality,
+              maxSizeMb: maxVideoMb,
+            });
+            if (!resolved.title || resolved.title === 'YouTube Video') {
+              resolved = { ...resolved, title: cand.title };
+            }
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (!resolved) {
+          throw lastErr instanceof Error ? lastErr : new Error('Gagal mengunduh video YouTube.');
+        }
+      }
+
+      tempPath = await downloadToTempFile({
+        url: resolved.videoUrl,
+        maxSizeMb: maxVideoMb,
+      });
+      const videoBuffer = fsMod.readFileSync(tempPath);
+      const sizeMbText = (videoBuffer.length / (1024 * 1024)).toFixed(1);
+      const caption = [
+        `🎬 *${resolved.title}*`,
+        `📺 Kualitas: *${resolved.quality || 'MP4'}* · ${sizeMbText} MB`,
+        `⚡ Sumber  : ${resolved.provider}`,
+      ].join('\n');
+
+      if (sendVideo && videoBuffer.length <= 50 * 1024 * 1024) {
+        await sendVideo(waJid, videoBuffer, caption);
+      } else {
+        const safeName =
+          resolved.title.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 42) || 'youtube_video';
+        await sendDocument(waJid, videoBuffer, `${safeName}.mp4`, 'video/mp4', caption);
+      }
+      store.addLog('INFO', 'WA_YOUTUBE_MP4', `Sent YouTube MP4 "${resolved.title.slice(0, 50)}" to +${waPhone}`);
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `Gagal mengunduh video YouTube: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
+      );
+      return 'failed';
+    } finally {
+      if (waitKey?.id) {
+        await deleteMessage?.(waitKey).catch(() => false);
+      }
+      if (tempPath) {
+        try {
+          if (fsMod.existsSync(tempPath)) fsMod.unlinkSync(tempPath);
+        } catch {
+          // ignore temp delete failure
+        }
+      }
+    }
+  }
+
+  const MUSIC_MENU_COMMANDS = new Set([
+    '.menumusic',
+    '.musicmenu',
+    '.music',
+    '.musicgc',
+    '.playgc',
+    '.addmusic',
+    '.qadd',
+    '.antri',
+    '.qmusic',
+    '.antrian',
+    '.musicqueue',
+    '.mq',
+    '.listmusic',
+    '.skip',
+    '.skipmusic',
+    '.next',
+    '.nextmusic',
+    '.clearmusic',
+    '.hapusantrian',
+    '.clearmq',
+    '.stopmusic',
+    '.endcall',
+    '.mutecall',
+    '.unmutecall',
+  ]);
+
+  if (MUSIC_MENU_COMMANDS.has(cmd) && !isAdmin) {
+    await sendText(
+      waJid,
+      `⛔ Akses ditolak. Menu Musik (${cmd}) hanya dapat digunakan oleh Owner Bot (+${OWNER_PHONE}) atau Admin yang sudah ditambahkan oleh Owner (.addadmin).`,
+    );
+    return 'failed';
+  }
+
+  if (cmd === '.menumusic' || cmd === '.musicmenu') {
+    const active = getMusicCallStatus?.();
+    await sendButtons(waJid, {
+      title: 'MENU MUSIK (OWNER / ADMIN)',
+      body: [
+        '┌─❖ PANEL MUSIK CALL & VOICE CHAT',
+        `│ Status Akses : ${isOwner ? 'OWNER BOT' : 'ADMIN MUSIK'}`,
+        ...(active
+          ? [
+              `│ Sedang Aktif : *${active.trackTitle}* (${active.phase.toUpperCase()})`,
+              `│ Target       : ${active.targetLabel} · Antrean: ${active.queue.length}`,
+            ]
+          : ['│ Status Call  : Tidak ada panggilan musik aktif']),
+        '│',
+        '│ ▸ *.music* `<@tag/no> <judul>` — Telepon target & putar lagu',
+        '│ ▸ *.musicgc* `<judul>` — Putar musik di Voice Chat Grup',
+        '│ ▸ *.addmusic* `<judul>` — Tambah lagu ke antrean call aktif',
+        '│ ▸ *.qmusic* — Cek daftar antrean musik',
+        '│ ▸ *.skip* — Lompat ke lagu berikutnya',
+        '│ ▸ *.clearmusic* — Kosongkan antrean lagu',
+        '│ ▸ *.mutecall* / *.unmutecall* — Mute/Unmute audio call',
+        '│ ▸ *.stopmusic* — Hentikan panggilan musik',
+        ...(isOwner
+          ? ['│ ▸ *.addadmin* / *.deladmin* / *.listadmin* — Kelola admin musik']
+          : []),
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: active
+        ? [
+            { id: '.qmusic', text: 'Antrean' },
+            { id: '.skip', text: 'Skip Lagu' },
+            { id: '.stopmusic', text: 'Stop Call' },
+          ]
+        : [
+            ...(isOwner ? [{ id: '.listadmin', text: 'Daftar Admin' }] : []),
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+    });
+    return 'success';
+  }
+
   if (cmd === '.stopmusic' || cmd === '.endcall') {
     if (platform !== 'whatsapp' || !stopMusicCall) {
       await sendText(waJid, 'Fitur panggilan suara musik hanya tersedia di WhatsApp.');
@@ -4849,95 +5960,117 @@ export async function handleIncomingWhatsappCommand(params: {
     return 'success';
   }
 
-  if (cmd === '.music' || cmd === '.musicgc' || cmd === '.playgc') {
+  if (cmd === '.qmusic' || cmd === '.antrian' || cmd === '.musicqueue' || cmd === '.mq' || cmd === '.listmusic') {
+    if (platform !== 'whatsapp' || !getMusicCallStatus) {
+      await sendText(waJid, 'Fitur antrean panggilan musik hanya tersedia di WhatsApp.');
+      return 'failed';
+    }
+    const active = getMusicCallStatus();
+    if (!active) {
+      await sendButtons(waJid, {
+        title: 'ANTREAN MUSIK CALL (.qmusic)',
+        body: [
+          '┌─❖ BELUM ADA PANGGILAN AKTIF',
+          '│ ▸ Mulai di grup : *.musicgc <judul / link YT>*',
+          '│ ▸ Telepon 1:1   : *.music <@tag/nomor> <judul>*',
+          '│ ▸ Tambah lagu   : *.addmusic <judul / link YT>*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    const queueLines =
+      active.queue.length > 0
+        ? active.queue.map(
+            (q, idx) =>
+              `│ ${idx + 1}. *${q.title.slice(0, 52)}* (${q.durationSec}s)${q.requestedBy ? ` · _${q.requestedBy}_` : ''}`,
+          )
+        : ['│ _(Belum ada lagu dalam antrean)_'];
+
+    await sendButtons(waJid, {
+      title: 'ANTREAN MUSIK CALL',
+      body: [
+        `┌─❖ ${active.isGroup ? 'VOICE CHAT GRUP' : 'PANGGILAN 1:1'}: ${active.targetLabel}`,
+        `│ ▸ Diputar : *${active.trackTitle}* (${active.durationSec}s)`,
+        `│ ▸ Status  : ${active.phase.toUpperCase()}${active.muted ? ' · MUTED' : ''}`,
+        `│ ▸ Antrean : ${active.queue.length} lagu`,
+        ...queueLines,
+        '│',
+        '│ ▸ Tambah lagu: *.addmusic <judul>* atau *.musicgc <judul>*',
+        '└─────────────────────',
+      ].join('\n'),
+      buttons:
+        active.queue.length > 0
+          ? [
+              { id: '.skip', text: 'Skip Lagu' },
+              { id: '.clearmusic', text: 'Hapus Antrean' },
+              { id: '.stopmusic', text: 'Stop Call' },
+            ]
+          : [
+              { id: '.stopmusic', text: 'Stop Call' },
+              { id: '.menu', text: 'Menu Utama' },
+            ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.skip' || cmd === '.skipmusic' || cmd === '.next' || cmd === '.nextmusic') {
+    if (platform !== 'whatsapp' || !skipMusicTrack) {
+      await sendText(waJid, 'Fitur skip musik panggilan hanya tersedia di WhatsApp.');
+      return 'failed';
+    }
+    const result = skipMusicTrack();
+    if (!result.ok) {
+      if (result.reason === 'no_active_call') {
+        await sendText(waJid, 'Tidak ada panggilan musik yang sedang aktif saat ini.');
+      } else {
+        await sendText(
+          waJid,
+          `⚠️ Antrean lagu kosong (sedang memutar *${result.currentTitle || 'lagu'}*). Ketik *.addmusic <judul>* untuk menambah lagu atau *.stopmusic* untuk berhenti.`,
+        );
+      }
+      return 'failed';
+    }
+    await sendText(
+      waJid,
+      `⏭️ Melewati *${result.skippedTitle}*\n🎵 Sekarang memutar: *${result.nextTitle}* (${result.nextDurationSec}s)\n📋 Sisa antrean: ${result.remainingQueue} lagu.`,
+    );
+    return 'success';
+  }
+
+  if (cmd === '.clearmusic' || cmd === '.hapusantrian' || cmd === '.clearmq') {
+    if (platform !== 'whatsapp' || !clearMusicQueue) {
+      await sendText(waJid, 'Fitur antrean musik panggilan hanya tersedia di WhatsApp.');
+      return 'failed';
+    }
+    const result = clearMusicQueue();
+    if (!result.ok) {
+      await sendText(waJid, 'Tidak ada panggilan musik yang sedang aktif.');
+      return 'failed';
+    }
+    await sendText(
+      waJid,
+      result.clearedCount > 0
+        ? `🗑️ Berhasil menghapus *${result.clearedCount}* lagu dari antrean. Lagu aktif (*${result.currentTitle}*) tetap berjalan.`
+        : `Antrean lagu sudah kosong. Lagu aktif (*${result.currentTitle}*) tetap berjalan.`,
+    );
+    return 'success';
+  }
+
+  if (
+    cmd === '.music' ||
+    cmd === '.musicgc' ||
+    cmd === '.playgc' ||
+    cmd === '.addmusic' ||
+    cmd === '.qadd' ||
+    cmd === '.antri'
+  ) {
     if (platform !== 'whatsapp' || !callMusic || !callMusicGroup) {
       await sendText(waJid, 'Fitur panggilan musik WhatsApp (.music / .musicgc) hanya tersedia di WhatsApp.');
       return 'failed';
     }
-
-    const resolveAndDownloadMusicTrack = async (
-      query: string,
-    ): Promise<{ title: string; provider: string; filePath: string; durationSec: number }> => {
-      const fsMod = await import('node:fs');
-      const maxSizeMb = Math.max(25, store.getSettings().maxFileSizeMb || 45);
-      const urls = extractUrls(query);
-
-      const tryDownloadCandidate = async (
-        youtubeUrl: string,
-        fallbackTitle?: string,
-        fallbackDurationSec?: number,
-      ): Promise<{ title: string; provider: string; filePath: string; durationSec: number }> => {
-        let resolved = await resolveYoutubeAudio(youtubeUrl, { skipProbe: true });
-        let filePath: string;
-        try {
-          filePath = await downloadToTempFile({
-            url: resolved.audioUrl,
-            maxSizeMb,
-          });
-        } catch {
-          resolved = await resolveYoutubeAudio(youtubeUrl, { skipProbe: false, bypassCache: true });
-          filePath = await downloadToTempFile({
-            url: resolved.audioUrl,
-            maxSizeMb,
-          });
-        }
-
-        const title =
-          resolved.title && resolved.title !== 'YouTube Audio'
-            ? resolved.title
-            : fallbackTitle || 'YouTube Audio';
-
-        let durationSec = resolved.durationSec || fallbackDurationSec || 0;
-        if (!durationSec || durationSec <= 0) {
-          try {
-            const probed = await probeAudioFile(filePath);
-            if (Number.isFinite(probed.durationSec) && probed.durationSec > 0) {
-              durationSec = Math.ceil(probed.durationSec);
-            }
-          } catch {
-            // fallback below if ffprobe cannot inspect
-          }
-        }
-        if (!durationSec || durationSec <= 0) {
-          durationSec = 180;
-        }
-
-        if (!fsMod.existsSync(filePath) || fsMod.statSync(filePath).size < 1024) {
-          try {
-            if (fsMod.existsSync(filePath)) fsMod.unlinkSync(filePath);
-          } catch {
-            // ignore
-          }
-          throw new Error('File audio hasil unduhan kosong atau korup.');
-        }
-
-        return {
-          title,
-          provider: resolved.provider,
-          filePath,
-          durationSec,
-        };
-      };
-
-      if (urls.length > 0) {
-        const validated = validatePlatformMediaUrl(urls[0]);
-        if (!validated.valid || validated.platform !== 'youtube') {
-          throw new Error('Link harus berupa URL YouTube yang valid.');
-        }
-        return tryDownloadCandidate(validated.url);
-      }
-
-      const candidates = await searchYoutubeMetadataCandidates(query, 3);
-      let lastErr: unknown = null;
-      for (const cand of candidates) {
-        try {
-          return await tryDownloadCandidate(cand.youtubeUrl, cand.title, cand.durationSec);
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      throw lastErr instanceof Error ? lastErr : new Error('Lagu tidak ditemukan atau gagal diunduh.');
-    };
 
     const cleanupTempAudio = async (filePath: string) => {
       try {
@@ -4950,12 +6083,172 @@ export async function handleIncomingWhatsappCommand(params: {
       }
     };
 
+    const resolveAndDownloadMusicTrack = async (
+      query: string,
+    ): Promise<{ title: string; provider: string; filePath: string; durationSec: number }> => {
+      const fsMod = await import('node:fs');
+      const maxSizeMb = Math.max(25, store.getSettings().maxFileSizeMb || 45);
+      const urls = extractUrls(query);
+
+      const downloadAndValidate = async (
+        audioUrl: string,
+        fallbackDurationSec?: number,
+      ): Promise<{ filePath: string; durationSec: number }> => {
+        const filePath = await downloadToTempFile({
+          url: audioUrl,
+          maxSizeMb,
+        });
+        if (!fsMod.existsSync(filePath) || fsMod.statSync(filePath).size < 1024) {
+          await cleanupTempAudio(filePath);
+          throw new Error('File audio hasil unduhan kosong atau terlalu kecil.');
+        }
+        try {
+          const probed = await probeAudioFile(filePath);
+          const probedDuration =
+            Number.isFinite(probed.durationSec) && probed.durationSec > 0 ? Math.ceil(probed.durationSec) : 0;
+          if (!probedDuration && (!fallbackDurationSec || fallbackDurationSec <= 0)) {
+            throw new Error('Audio stream tidak memiliki durasi yang valid.');
+          }
+          return {
+            filePath,
+            durationSec: probedDuration || fallbackDurationSec || 180,
+          };
+        } catch (probeErr) {
+          await cleanupTempAudio(filePath);
+          throw probeErr instanceof Error ? probeErr : new Error('File audio korup atau tidak terbaca FFmpeg.');
+        }
+      };
+
+      const tryDownloadCandidate = async (
+        youtubeUrl: string,
+        fallbackTitle?: string,
+        fallbackDurationSec?: number,
+      ): Promise<{ title: string; provider: string; filePath: string; durationSec: number }> => {
+        let resolved = await resolveYoutubeAudio(youtubeUrl, { skipProbe: true });
+        let verified: { filePath: string; durationSec: number };
+        try {
+          verified = await downloadAndValidate(resolved.audioUrl, resolved.durationSec || fallbackDurationSec);
+        } catch {
+          resolved = await resolveYoutubeAudio(youtubeUrl, { skipProbe: false, bypassCache: true });
+          verified = await downloadAndValidate(resolved.audioUrl, resolved.durationSec || fallbackDurationSec);
+        }
+
+        const title =
+          resolved.title && resolved.title !== 'YouTube Audio'
+            ? resolved.title
+            : fallbackTitle || 'YouTube Audio';
+
+        return {
+          title,
+          provider: resolved.provider,
+          filePath: verified.filePath,
+          durationSec: verified.durationSec,
+        };
+      };
+
+      if (urls.length > 0) {
+        const validated = validatePlatformMediaUrl(urls[0]);
+        if (!validated.valid || validated.platform !== 'youtube') {
+          throw new Error('Link harus berupa URL YouTube yang valid.');
+        }
+        return tryDownloadCandidate(validated.url);
+      }
+
+      const candidates = await searchYoutubeMetadataCandidates(query, 4);
+      let lastErr: unknown = null;
+      for (const cand of candidates) {
+        try {
+          return await tryDownloadCandidate(cand.youtubeUrl, cand.title, cand.durationSec);
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error('Lagu tidak ditemukan atau gagal diunduh.');
+    };
+
+    const enqueueIntoActiveCall = async (songQuery: string): Promise<CommandOutcome> => {
+      if (!enqueueMusicTrack) {
+        await sendText(waJid, 'Fitur antrean musik belum siap.');
+        return 'failed';
+      }
+      const existingCall = getMusicCallStatus?.();
+      if (!existingCall) {
+        await sendText(
+          waJid,
+          'Tidak ada panggilan musik aktif saat ini. Gunakan *.musicgc <judul>* (di grup) atau *.music <@tag/no> <judul>* terlebih dahulu.',
+        );
+        return 'failed';
+      }
+      const prepPromise = sendText(
+        waJid,
+        `🔍 Mengunduh *${songQuery.slice(0, 60)}* untuk ditambahkan ke antrean...`,
+      ).catch(() => null);
+      let downloaded: { title: string; provider: string; filePath: string; durationSec: number } | null = null;
+      try {
+        downloaded = await resolveAndDownloadMusicTrack(songQuery);
+        const queued = enqueueMusicTrack({
+          title: downloaded.title,
+          audioFilePath: downloaded.filePath,
+          durationSec: downloaded.durationSec,
+          requestedBy: senderName || `+${waPhone}`,
+          onCleanup: () => {
+            if (downloaded?.filePath) {
+              void cleanupTempAudio(downloaded.filePath);
+            }
+          },
+        });
+        void prepPromise.then((k) => {
+          if (k?.id) void deleteMessage?.(k).catch(() => false);
+        });
+        await sendButtons(waJid, {
+          title: 'DITAMBAHKAN KE ANTREAN MUSIK',
+          body: [
+            `┌─❖ ANTREAN #${queued.position}`,
+            `│ 🎵 Lagu    : *${downloaded.title}* (${downloaded.durationSec}s · ${downloaded.provider})`,
+            `│ ▶️ Diputar : *${queued.call.trackTitle}*`,
+            `│ 📋 Total   : ${queued.call.queue.length} lagu menunggu`,
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.qmusic', text: 'Lihat Antrean' },
+            { id: '.skip', text: 'Skip Lagu' },
+            { id: '.stopmusic', text: 'Stop Call' },
+          ],
+        });
+        return 'success';
+      } catch (err) {
+        if (downloaded?.filePath) {
+          await cleanupTempAudio(downloaded.filePath);
+        }
+        void prepPromise.then((k) => {
+          if (k?.id) void deleteMessage?.(k).catch(() => false);
+        });
+        await sendText(
+          waJid,
+          `❌ Gagal menambah antrean musik: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+        );
+        return 'failed';
+      }
+    };
+
+    if (cmd === '.addmusic' || cmd === '.qadd' || cmd === '.antri') {
+      const songQuery = rawText.replace(/^\.(addmusic|qadd|antri)\b/i, '').trim() || quotedText?.trim() || '';
+      if (!songQuery) {
+        await sendText(
+          waJid,
+          'Format: *.addmusic <judul lagu / link YouTube>*\nContoh: *.addmusic Tulus Monokrom*\nCek antrean: *.qmusic* · Skip: *.skip*',
+        );
+        return 'failed';
+      }
+      return enqueueIntoActiveCall(songQuery);
+    }
+
     if (cmd === '.musicgc' || cmd === '.playgc') {
       if (!isGroup || !getGroupMetadata) {
         await sendButtons(waJid, {
           title: 'KHUSUS GRUP WHATSAPP (.musicgc)',
           body: [
-            '┌─❖ PLAY MUSIC VIA GROUP CALL',
+            '┌─❖ PLAY MUSIC VIA VOICE CHAT GRUP',
             '│ ▸ Perintah *.musicgc <judul>* hanya bisa dijalankan di dalam *Grup WhatsApp*.',
             '│ ▸ Di private chat atau untuk menelpon nomor tertentu, gunakan:',
             '│   *.music <nomer/@tag> <judul>*',
@@ -4970,25 +6263,26 @@ export async function handleIncomingWhatsappCommand(params: {
       if (!songQuery) {
         const active = getMusicCallStatus?.();
         await sendButtons(waJid, {
-          title: 'MUSIC GROUP CALL (.musicgc)',
+          title: 'VOICE CHAT GRUP (.musicgc)',
           body: [
-            '┌─❖ PUTAR MUSIK DI GRUP VIA CALL',
+            '┌─❖ PUTAR MUSIK DI VOICE CHAT GRUP',
             '│ ▸ *.musicgc* `<judul lagu / link YouTube>`',
             '│ ▸ Contoh: *.musicgc Alan Walker Faded*',
-            '│ ▸ Contoh link: *.musicgc https://youtu.be/...*',
-            '│ ▸ Kontrol: *.stopmusic* · *.mutecall* · *.unmutecall*',
+            '│ ▸ Tambah antrean saat call aktif: *.musicgc <judul>* / *.addmusic <judul>*',
+            '│ ▸ Kontrol: *.qmusic* · *.skip* · *.mutecall* · *.stopmusic*',
             ...(active
               ? [
                   '│',
-                  `│ 🔊 Aktif: *${active.trackTitle}* (${active.phase.toUpperCase()})`,
+                  `│ 🔊 Aktif: *${active.trackTitle}* (${active.phase.toUpperCase()} · Antrean: ${active.queue.length})`,
                 ]
               : []),
             '└─────────────────────',
           ].join('\n'),
           buttons: active
             ? [
+                { id: '.qmusic', text: 'Antrean' },
+                { id: '.skip', text: 'Skip Lagu' },
                 { id: '.stopmusic', text: 'Stop Call' },
-                { id: '.menu', text: 'Menu Utama' },
               ]
             : [{ id: '.menu', text: 'Menu Utama' }],
         });
@@ -4997,6 +6291,9 @@ export async function handleIncomingWhatsappCommand(params: {
 
       const existingCall = getMusicCallStatus?.();
       if (existingCall) {
+        if (existingCall.isGroup && existingCall.targetJid === waJid && enqueueMusicTrack) {
+          return enqueueIntoActiveCall(songQuery);
+        }
         await sendText(
           waJid,
           `⚠️ Masih ada panggilan aktif (*${existingCall.trackTitle}* ke ${existingCall.targetLabel}). Ketik *.stopmusic* terlebih dahulu.`,
@@ -5006,7 +6303,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
       const prepPromise = sendText(
         waJid,
-        `🔍 Mencari *${songQuery.slice(0, 60)}* & menyiapkan panggilan grup...`,
+        `🔍 Mencari *${songQuery.slice(0, 60)}* & membuat Voice Chat Grup...`,
       ).catch(() => null);
       let downloaded: { title: string; provider: string; filePath: string; durationSec: number } | null = null;
       try {
@@ -5037,21 +6334,28 @@ export async function handleIncomingWhatsappCommand(params: {
               void cleanupTempAudio(downloaded.filePath);
             }
           },
+          onTrackChanged: async (ev) => {
+            await sendText(
+              waJid,
+              `${ev.reason === 'skip' ? '⏭️' : '🎶'} Memutar lagu berikutnya dari antrean: *${ev.title}* (${ev.durationSec}s)${ev.remainingQueue > 0 ? `\n📋 Sisa antrean: ${ev.remainingQueue} lagu.` : ''}`,
+            );
+          },
           onStatus: async (phase, detail) => {
             if (phase === 'connected') {
               reachedConnected = true;
+              const live = getMusicCallStatus?.();
               await sendText(
                 waJid,
-                `🔊 Call grup terhubung! Sedang memutar *${downloaded?.title || songQuery}* (${downloaded?.durationSec || 0}s).\nKetik *.stopmusic* untuk berhenti.`,
+                `🔊 Voice Chat Grup terhubung! Sedang memutar *${live?.trackTitle || downloaded?.title || songQuery}* (${live?.durationSec || downloaded?.durationSec || 0}s).\nKetik *.addmusic <judul>* untuk antrean · *.skip* untuk lompat · *.stopmusic* untuk berhenti.`,
               );
             } else if (phase === 'ended') {
               if (!reachedConnected && detail !== 'stopped_by_user') {
                 await sendText(
                   waJid,
-                  `📵 Call grup ditutup (${detail || 'ended'}) sebelum tersambung.`,
+                  `📵 Voice Chat Grup ditutup (${detail || 'ended'}) sebelum ada peserta bergabung.`,
                 );
               } else {
-                await sendText(waJid, `📵 Pemutaran musik di call grup selesai (${detail || 'ended'}).`);
+                await sendText(waJid, `📵 Pemutaran musik di Voice Chat Grup selesai (${detail || 'ended'}).`);
               }
             }
           },
@@ -5060,10 +6364,20 @@ export async function handleIncomingWhatsappCommand(params: {
         void prepPromise.then((k) => {
           if (k?.id) void deleteMessage?.(k).catch(() => false);
         });
-        await sendText(
-          waJid,
-          `📞 Memulai panggilan grup *${meta.subject || 'Grup'}* (${meta.participants.length} anggota)\n🎵 Lagu: *${callInfo.trackTitle}* (${downloaded.durationSec}s · ${downloaded.provider})\n⏳ Angkat panggilan grup untuk mendengarkan musik. Ketik *.stopmusic* untuk berhenti.`,
-        );
+        await sendButtons(waJid, {
+          title: 'VOICE CHAT GRUP DIMULAI',
+          body: [
+            `🎙️ Voice Chat *${meta.subject || 'Grup'}* (${meta.participants.length} anggota)`,
+            `🎵 Lagu: *${callInfo.trackTitle}* (${downloaded.durationSec}s · ${downloaded.provider})`,
+            '⏳ Ketuk banner *Voice Chat* di atas chat grup untuk bergabung & mendengarkan musik.',
+            '➕ Tambah antrean lagu: *.addmusic <judul>* atau *.musicgc <judul>*',
+          ].join('\n'),
+          buttons: [
+            { id: '.qmusic', text: 'Antrean' },
+            { id: '.skip', text: 'Skip Lagu' },
+            { id: '.stopmusic', text: 'Stop Call' },
+          ],
+        });
         return 'success';
       } catch (err) {
         if (downloaded?.filePath) {
@@ -5074,7 +6388,7 @@ export async function handleIncomingWhatsappCommand(params: {
         });
         await sendText(
           waJid,
-          `❌ Gagal memutar musik di call grup: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+          `❌ Gagal memulai Voice Chat Grup: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
         );
         return 'failed';
       }
@@ -5082,6 +6396,7 @@ export async function handleIncomingWhatsappCommand(params: {
 
     // cmd === '.music'
     const rawMusicBody = rawText.replace(/^\.music\b/i, '').trim();
+    const existingCall = getMusicCallStatus?.();
     let targetRaw = '';
     let targetPnHint = '';
     let targetLidHint = '';
@@ -5111,6 +6426,20 @@ export async function handleIncomingWhatsappCommand(params: {
       }
     }
 
+    // If a call is already active and user ran `.music <judul>` without targeting someone else, add to queue!
+    if (existingCall && enqueueMusicTrack) {
+      const bareExistingTarget = jidBareNumber(existingCall.targetJid);
+      const bareInputTarget = targetRaw ? jidBareNumber(targetRaw) : '';
+      const sameTarget =
+        !targetRaw ||
+        existingCall.targetJid === waJid ||
+        (bareExistingTarget && bareInputTarget && bareExistingTarget === bareInputTarget);
+      const candidateQuery = (songQuery || quotedText?.trim() || '').trim();
+      if (sameTarget && candidateQuery) {
+        return enqueueIntoActiveCall(candidateQuery);
+      }
+    }
+
     if (!targetRaw && quotedParticipant) {
       targetRaw = quotedParticipant;
       targetDisplayLabel = quotedSenderName || `+${jidBareNumber(quotedParticipant)}`;
@@ -5133,31 +6462,32 @@ export async function handleIncomingWhatsappCommand(params: {
           '│ ▸ Contoh nomor : *.music 081234567890 Alan Walker Faded*',
           '│ ▸ Contoh tag   : *.music @user Tulus Monokrom*',
           '│ ▸ Bisa reply pesan target: *.music Judul Lagu*',
-          '│ ▸ Call grup    : *.musicgc <judul lagu>*',
-          '│ ▸ Kontrol call : *.stopmusic* · *.mutecall* · *.unmutecall*',
+          '│ ▸ Voice Chat grup : *.musicgc <judul lagu>*',
+          '│ ▸ Antrean lagu    : *.addmusic <judul>* · *.qmusic* · *.skip*',
+          '│ ▸ Kontrol call    : *.stopmusic* · *.mutecall* · *.unmutecall*',
           ...(active
             ? [
                 '│',
-                `│ 🔊 Aktif: *${active.trackTitle}* ➔ ${active.targetLabel} (${active.phase.toUpperCase()})`,
+                `│ 🔊 Aktif: *${active.trackTitle}* ➔ ${active.targetLabel} (${active.phase.toUpperCase()} · Antrean: ${active.queue.length})`,
               ]
             : []),
           '└─────────────────────',
         ].join('\n'),
         buttons: active
           ? [
+              { id: '.qmusic', text: 'Antrean' },
+              { id: '.skip', text: 'Skip Lagu' },
               { id: '.stopmusic', text: 'Stop Call' },
-              { id: '.menu', text: 'Menu Utama' },
             ]
           : [{ id: '.menu', text: 'Menu Utama' }],
       });
       return 'success';
     }
 
-    const existingCall = getMusicCallStatus?.();
     if (existingCall) {
       await sendText(
         waJid,
-        `⚠️ Masih ada panggilan aktif (*${existingCall.trackTitle}* ke ${existingCall.targetLabel}). Ketik *.stopmusic* terlebih dahulu.`,
+        `⚠️ Masih ada panggilan aktif (*${existingCall.trackTitle}* ke ${existingCall.targetLabel}). Ketik *.addmusic <judul>* untuk antrean atau *.stopmusic* terlebih dahulu.`,
       );
       return 'failed';
     }
@@ -5202,13 +6532,20 @@ export async function handleIncomingWhatsappCommand(params: {
             void cleanupTempAudio(downloaded.filePath);
           }
         },
+        onTrackChanged: async (ev) => {
+          await sendText(
+            waJid,
+            `${ev.reason === 'skip' ? '⏭️' : '🎶'} Memutar lagu berikutnya dari antrean: *${ev.title}* (${ev.durationSec}s)${ev.remainingQueue > 0 ? `\n📋 Sisa antrean: ${ev.remainingQueue} lagu.` : ''}`,
+          );
+        },
         onStatus: async (phase, detail) => {
           if (phase === 'ringing') {
             store.addLog('INFO', 'WA_MUSIC_CALL', `Ringing ${targetDisplayLabel} (${downloaded?.title || songQuery})`);
           } else if (phase === 'connected') {
+            const live = getMusicCallStatus?.();
             await sendText(
               waJid,
-              `🔊 Panggilan ke *${targetDisplayLabel}* tersambung! Sedang memutar *${downloaded?.title || songQuery}* (${downloaded?.durationSec || 0}s).\nKetik *.stopmusic* untuk mengakhiri panggilan.`,
+              `🔊 Panggilan ke *${targetDisplayLabel}* tersambung! Sedang memutar *${live?.trackTitle || downloaded?.title || songQuery}* (${live?.durationSec || downloaded?.durationSec || 0}s).\nKetik *.addmusic <judul>* untuk antrean · *.skip* untuk lompat · *.stopmusic* untuk berhenti.`,
             );
           } else if (phase === 'ended') {
             const reasonText =
@@ -5229,10 +6566,20 @@ export async function handleIncomingWhatsappCommand(params: {
       void prepPromise.then((k) => {
         if (k?.id) void deleteMessage?.(k).catch(() => false);
       });
-      await sendText(
-        waJid,
-        `📞 Sedang menelpon *${callInfo.targetLabel}*...\n🎵 Lagu: *${callInfo.trackTitle}* (${downloaded.durationSec}s · ${downloaded.provider})\n⏳ Musik otomatis diputar begitu panggilan diangkat. Ketik *.stopmusic* untuk membatalkan.`,
-      );
+      await sendButtons(waJid, {
+        title: 'MEMULAI PANGGILAN MUSIK',
+        body: [
+          `📞 Sedang menelpon *${callInfo.targetLabel}*...`,
+          `🎵 Lagu: *${callInfo.trackTitle}* (${downloaded.durationSec}s · ${downloaded.provider})`,
+          '⏳ Musik otomatis diputar begitu panggilan diangkat.',
+          '➕ Tambah antrean lagu: *.addmusic <judul>*',
+        ].join('\n'),
+        buttons: [
+          { id: '.qmusic', text: 'Antrean' },
+          { id: '.skip', text: 'Skip Lagu' },
+          { id: '.stopmusic', text: 'Stop Call' },
+        ],
+      });
       return 'success';
     } catch (err) {
       if (downloaded?.filePath) {
@@ -5577,21 +6924,26 @@ export async function handleIncomingWhatsappCommand(params: {
     return 'failed';
   }
 
-  if (cmd === '.hd' || cmd === '.hddoc') {
-    const rawArgs = rawText.replace(/^\.(hd|hddoc)\b/i, '').trim();
+  if (cmd === '.hd' || cmd === '.hddoc' || cmd === '.upscale') {
+    const rawArgs = rawText.replace(/^\.(hd|hddoc|upscale)\b/i, '').trim();
     const sendAsDoc =
       cmd === '.hddoc' || /\b(doc|dokumen|document|--doc)\b/i.test(rawArgs);
+    const requestedScale: 2 | 4 | undefined = /\b4x?\b/i.test(rawArgs)
+      ? 4
+      : /\b2x?\b/i.test(rawArgs)
+        ? 2
+        : undefined;
 
     try {
       const imgBuf = getImageBuffer ? await getImageBuffer() : null;
       if (!imgBuf || imgBuf.length === 0) {
         await sendButtons(waJid, {
-          title: 'ENHANCE GAMBAR HD (.hd)',
+          title: 'ENHANCE GAMBAR HD (.hd / .upscale)',
           body: [
-            '┌─❖ TINGKATKAN KUALITAS GAMBAR (HD)',
-            '│ ▸ Kirim foto dengan caption *.hd* (hasil foto)',
-            '│ ▸ Kirim foto dengan caption *.hd doc* (hasil dokumen PNG)',
-            '│ ▸ Bisa juga balas (reply) foto orang lain maupun foto sendiri',
+            '┌─❖ AI IMAGE UPSCALER HD',
+            '│ ▸ Kirim / reply foto dengan *.hd* (AI 2x/4x otomatis)',
+            '│ ▸ *.hd 4x* — Upscale resolusi 4x lipat',
+            '│ ▸ *.hd doc* / *.hddoc 4x* — Hasil dokumen tanpa kompresi WA',
             '└─────────────────────',
           ].join('\n'),
           buttons: [{ id: '.menu', text: 'Menu Utama' }],
@@ -5599,12 +6951,23 @@ export async function handleIncomingWhatsappCommand(params: {
         return 'success';
       }
 
-      const hd = await enhanceImageToHd(imgBuf);
+      const waitKey = await sendText(
+        waJid,
+        `✨ Meningkatkan resolusi gambar ke HD${requestedScale ? ` (${requestedScale}x)` : ''}...`,
+      );
+      const hd = await enhanceImageToHd(imgBuf, { scale: requestedScale });
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+
+      const engineLabel =
+        hd.provider === 'iloveimg'
+          ? `iLoveIMG AI${hd.server ? ` (${hd.server})` : ''}`
+          : 'Local Sharp HD';
       const caption = [
         '┌─❖ BAXDEV HD IMAGE',
+        `│ ▸ Mesin         : ${engineLabel}`,
         `│ ▸ Resolusi Awal : ${hd.originalWidth} × ${hd.originalHeight} px`,
         `│ ▸ Resolusi HD   : ${hd.hdWidth} × ${hd.hdHeight} px (${hd.scaleFactor}x)`,
-        `│ ▸ Format Kirim  : ${sendAsDoc ? 'Dokumen PNG (Tanpa Kompresi)' : 'Foto HD'}`,
+        `│ ▸ Format Kirim  : ${sendAsDoc ? `Dokumen ${hd.documentExt.toUpperCase()} (Tanpa Kompresi)` : 'Foto HD'}`,
         '└─────────────────────',
       ].join('\n');
 
@@ -5612,8 +6975,8 @@ export async function handleIncomingWhatsappCommand(params: {
         await sendDocument(
           waJid,
           hd.documentBuffer,
-          `baxdev-hd-${hd.hdWidth}x${hd.hdHeight}.png`,
-          'image/png',
+          `baxdev-hd-${hd.hdWidth}x${hd.hdHeight}.${hd.documentExt}`,
+          hd.documentMimeType,
           caption,
         );
       } else if (sendImage) {
@@ -5622,8 +6985,8 @@ export async function handleIncomingWhatsappCommand(params: {
         await sendDocument(
           waJid,
           hd.documentBuffer,
-          `baxdev-hd-${hd.hdWidth}x${hd.hdHeight}.png`,
-          'image/png',
+          `baxdev-hd-${hd.hdWidth}x${hd.hdHeight}.${hd.documentExt}`,
+          hd.documentMimeType,
           caption,
         );
       }
@@ -5631,7 +6994,7 @@ export async function handleIncomingWhatsappCommand(params: {
       store.addLog(
         'INFO',
         'WA_HD',
-        `Enhanced image ${hd.originalWidth}x${hd.originalHeight} -> ${hd.hdWidth}x${hd.hdHeight} (doc=${sendAsDoc}) for +${waPhone}`,
+        `Enhanced image (${hd.provider}) ${hd.originalWidth}x${hd.originalHeight} -> ${hd.hdWidth}x${hd.hdHeight} (doc=${sendAsDoc}) for +${waPhone}`,
       );
       return 'success';
     } catch (err) {
@@ -6520,8 +7883,8 @@ export async function handleIncomingWhatsappCommand(params: {
         imageBuffer: thumbBuf,
         buttons: [
           { id: `.ytmp3 ${meta.youtubeUrl}`, text: 'Download MP3' },
+          { id: `.ytmp4 ${meta.youtubeUrl}`, text: 'Download MP4' },
           { id: `.upload ${meta.youtubeUrl}`, text: 'Upload Roblox' },
-          { id: '.menu', text: 'Menu Utama' },
         ],
       });
       return 'success';
@@ -6579,7 +7942,7 @@ export async function handleIncomingWhatsappCommand(params: {
         buttons: results[0]
           ? [
               { id: `.ytmp3 ${results[0].youtubeUrl}`, text: 'Download #1 MP3' },
-              { id: `.ytmeta ${results[0].youtubeUrl}`, text: 'Cek Meta #1' },
+              { id: `.ytmp4 ${results[0].youtubeUrl}`, text: 'Download #1 MP4' },
               { id: `.upload ${results[0].youtubeUrl}`, text: 'Upload #1' },
             ]
           : [{ id: '.menu', text: 'Menu Utama' }],
@@ -6860,6 +8223,2893 @@ export async function handleIncomingWhatsappCommand(params: {
         `Gagal memotong audio: ${err instanceof Error ? err.message : 'kesalahan FFmpeg'}`,
       );
       return 'failed';
+    }
+  }
+
+  if (cmd === '.qr' || cmd === '.qrcode') {
+    const resolvedQr = await resolveTextOrRepliedFile(rawText.replace(/^\.(qr|qrcode)\b/i, ''), 8_000);
+    if (resolvedQr.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedQr.binaryRejected}`);
+      return 'failed';
+    }
+    const qrContent = resolvedQr.text;
+    if (!qrContent) {
+      await sendButtons(waJid, {
+        title: 'GENERATOR QR CODE (.qr)',
+        body: [
+          '┌─❖ UBAH TEKS / LINK JADI QR CODE',
+          '│ ▸ *.qr* `<link atau teks>`',
+          '│ ▸ Contoh: *.qr https://create.roblox.com*',
+          '│ ▸ Contoh Wi-Fi: *.qr WIFI:S:NamaWifi;T:WPA;P:katasandi;;*',
+          '│ ▸ Bisa juga reply pesan teks dengan *.qr*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+    try {
+      const pngBuf = await generateQrPngBuffer(qrContent);
+      const caption = `✅ *QR Code Berhasil Dibuat*\nIsi: ${qrContent.slice(0, 120)}${qrContent.length > 120 ? '...' : ''}`;
+      if (sendImage) {
+        await sendImage(waJid, pngBuf, caption);
+      } else {
+        await sendDocument(waJid, pngBuf, 'qrcode.png', 'image/png', caption);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membuat QR Code: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.cuaca' || cmd === '.weather') {
+    const city = rawText.replace(/^\.(cuaca|weather)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!city) {
+      await sendButtons(waJid, {
+        title: 'PRAKIRAAN CUACA (.cuaca)',
+        body: [
+          '┌─❖ CEK CUACA REAL-TIME & 3 HARI',
+          '│ ▸ *.cuaca* `<nama kota>`',
+          '│ ▸ Contoh: *.cuaca Jakarta* · *.cuaca Surabaya* · *.cuaca Tokyo*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.cuaca Jakarta', text: 'Cuaca Jakarta' },
+          { id: '.cuaca Bandung', text: 'Cuaca Bandung' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    }
+    try {
+      const wx = await fetchWeatherForecast(city);
+      const dailyLines = wx.daily.map(
+        (d) => `│ • ${d.date}: ${d.conditionLabel} (${d.minC.toFixed(0)}°–${d.maxC.toFixed(0)}°C · Hujan ${d.rainProbPct}%)`,
+      );
+      await sendButtons(waJid, {
+        title: `CUACA · ${wx.locationName.toUpperCase()}`,
+        subtitle: `${wx.country} (${wx.timezone})`,
+        body: [
+          `┌─❖ SAAT INI: ${wx.conditionLabel}`,
+          `│ 🌡️ Suhu       : *${wx.temperatureC.toFixed(1)}°C* (Terasa ${wx.feelsLikeC.toFixed(1)}°C)`,
+          `│ 💧 Kelembapan : ${wx.humidityPct}%`,
+          `│ 💨 Angin      : ${wx.windKmh.toFixed(1)} km/j`,
+          `│ 🌧️ Curah Hujan: ${wx.precipitationMm} mm`,
+          '│',
+          '│ 📅 *Prakiraan Harian:*',
+          ...dailyLines,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengambil data cuaca: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.gempa' || cmd === '.infogempa') {
+    try {
+      const g = await fetchBmkgEarthquake();
+      const body = [
+        '┌─❖ INFO GEMPA TERKINI (BMKG)',
+        `│ 📅 Waktu      : ${g.tanggal} · ${g.jam}`,
+        `│ 💥 Magnitudo  : *${g.magnitude}*`,
+        `│ 📏 Kedalaman  : ${g.kedalaman}`,
+        `│ 📍 Wilayah    : *${g.wilayah}*`,
+        `│ 🧭 Koordinat  : ${g.coordinates} (${g.lintang}, ${g.bujur})`,
+        `│ 🌊 Potensi    : ${g.potensi}`,
+        `│ 📳 Dirasakan  : ${g.dirasakan}`,
+        '└─────────────────────',
+      ].join('\n');
+      if (g.shakemapBuffer && sendImage) {
+        await sendImage(waJid, g.shakemapBuffer, body);
+      } else {
+        await sendButtons(waJid, {
+          title: 'BMKG INFO GEMPA',
+          body,
+          buttons: [{ id: '.menu', text: 'Menu Utama' }],
+        });
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengambil info gempa BMKG: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.kurs' || cmd === '.currency') {
+    const tokens = restParts.map((t) => t.trim()).filter(Boolean);
+    if (tokens.length < 2) {
+      await sendButtons(waJid, {
+        title: 'KONVERSI KURS MATA UANG (.kurs)',
+        body: [
+          '┌─❖ NILAI TUKAR REAL-TIME',
+          '│ ▸ *.kurs* `<jumlah> <dari> <ke>`',
+          '│ ▸ Contoh: *.kurs 100 usd idr*',
+          '│ ▸ Contoh: *.kurs 500000 idr jpy*',
+          '│ ▸ Tanpa jumlah (1 unit): *.kurs usd idr*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.kurs 1 usd idr', text: '1 USD → IDR' },
+          { id: '.kurs 1 sgd idr', text: '1 SGD → IDR' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    }
+
+    let amount = 1;
+    let from = tokens[0];
+    let to = tokens[1] || 'IDR';
+    const parsedNum = Number(tokens[0].replace(/,/g, '.'));
+    if (Number.isFinite(parsedNum) && tokens.length >= 3) {
+      amount = parsedNum;
+      from = tokens[1];
+      to = tokens[2];
+    } else if (Number.isFinite(parsedNum) && tokens.length === 2) {
+      amount = parsedNum;
+      from = tokens[1];
+      to = from.toUpperCase() === 'IDR' ? 'USD' : 'IDR';
+    }
+
+    try {
+      const res = await convertCurrency(amount, from, to);
+      const formattedIn = res.amount.toLocaleString('id-ID', { maximumFractionDigits: 4 });
+      const formattedOut = res.converted.toLocaleString('id-ID', { maximumFractionDigits: 2 });
+      const formattedRate = res.rate.toLocaleString('id-ID', { maximumFractionDigits: 6 });
+      await sendButtons(waJid, {
+        title: `KURS ${res.from} → ${res.to}`,
+        body: [
+          '┌─❖ HASIL KONVERSI MATA UANG',
+          `│ 💰 Input : *${formattedIn} ${res.from}*`,
+          `│ 💵 Hasil : *${formattedOut} ${res.to}*`,
+          `│ 📊 Kurs  : 1 ${res.from} = ${formattedRate} ${res.to}`,
+          `│ 🕒 Update: ${res.updatedAt}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengonversi kurs: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.kripto' || cmd === '.crypto') {
+    const coinQuery = restParts.join(' ').trim();
+    if (!coinQuery) {
+      await sendButtons(waJid, {
+        title: 'CEK HARGA KRIPTO (.kripto)',
+        body: [
+          '┌─❖ HARGA CRYPTO REAL-TIME',
+          '│ ▸ *.kripto* `<simbol atau nama koin>`',
+          '│ ▸ Contoh: *.kripto btc* · *.kripto eth* · *.kripto sol*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.kripto btc', text: 'Bitcoin (BTC)' },
+          { id: '.kripto eth', text: 'Ethereum (ETH)' },
+          { id: '.kripto sol', text: 'Solana (SOL)' },
+        ],
+      });
+      return 'success';
+    }
+    try {
+      const c = await fetchCryptoPrice(coinQuery);
+      const chg =
+        c.change24hPct === null
+          ? '-'
+          : `${c.change24hPct >= 0 ? '📈 +' : '📉 '}${c.change24hPct.toFixed(2)}%`;
+      await sendButtons(waJid, {
+        title: `${c.name.toUpperCase()} (${c.symbol})`,
+        body: [
+          '┌─❖ HARGA KRIPTO TERKINI',
+          `│ 🪙 Aset   : *${c.name}* (${c.symbol})`,
+          `│ 🇮🇩 IDR    : *Rp ${c.priceIdr.toLocaleString('id-ID', { maximumFractionDigits: 2 })}*`,
+          `│ 🇺🇸 USD    : *$${c.priceUsd.toLocaleString('en-US', { maximumFractionDigits: 6 })}*`,
+          `│ ⏱️ 24 Jam : ${chg}`,
+          ...(c.marketCapUsd
+            ? [`│ 🏦 M.Cap  : $${Math.round(c.marketCapUsd).toLocaleString('en-US')}`]
+            : []),
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengecek harga kripto: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.convert' || cmd === '.konversi') {
+    const cleanArgs = restParts.filter((t) => t.toLowerCase() !== 'ke' && t.toLowerCase() !== 'to');
+    if (cleanArgs.length < 3) {
+      await sendButtons(waJid, {
+        title: 'KONVERTER SATUAN (.convert)',
+        body: [
+          '┌─❖ KONVERSI SATUAN LENGKAP',
+          '│ ▸ *.convert* `<angka> <dari> <ke>`',
+          '│ ▸ Panjang : km, m, cm, mm, mi, yd, ft, in',
+          '│ ▸ Berat   : ton, kg, ons, g, mg, lb, oz',
+          '│ ▸ Suhu    : c, f, k',
+          '│ ▸ Data    : tb, gb, mb, kb, b',
+          '│ ▸ Lainnya : kmh/mph/ms/knot · l/ml/gal · jam/menit/detik',
+          '│ ▸ Contoh  : *.convert 36.5 c f* · *.convert 5 gb mb*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+    const num = Number(cleanArgs[0].replace(/,/g, '.'));
+    try {
+      const res = convertUnit(num, cleanArgs[1], cleanArgs[2]);
+      const formattedResult = Number.isInteger(res.result)
+        ? String(res.result)
+        : res.result.toLocaleString('id-ID', { maximumFractionDigits: 6 });
+      await sendButtons(waJid, {
+        title: `KONVERSI ${res.category.toUpperCase()}`,
+        body: [
+          '┌─❖ HASIL KONVERSI SATUAN',
+          `│ Kategori : ${res.category}`,
+          `│ Hasil    : *${res.value} ${res.from}* = *${formattedResult} ${res.to}*`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Konversi gagal: ${err instanceof Error ? err.message : 'satuan tidak cocok'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.wiki' || cmd === '.wikipedia') {
+    const query = rawText.replace(/^\.(wiki|wikipedia)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!query) {
+      await sendButtons(waJid, {
+        title: 'WIKIPEDIA CEPAT (.wiki)',
+        body: [
+          '┌─❖ CARI RINGKASAN WIKIPEDIA',
+          '│ ▸ *.wiki* `<topik / tokoh / istilah>`',
+          '│ ▸ Contoh: *.wiki Borobudur* · *.wiki Fotosintesis*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+    try {
+      const wiki = await fetchWikipediaSummary(query);
+      await sendButtons(waJid, {
+        title: `WIKIPEDIA (${wiki.lang.toUpperCase()})`,
+        subtitle: wiki.title,
+        body: [
+          `📚 *${wiki.title}*${wiki.description ? ` — _${wiki.description}_` : ''}`,
+          '',
+          wiki.extract.slice(0, 2600),
+          '',
+          `🔗 ${wiki.url}`,
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Pencarian Wikipedia gagal: ${err instanceof Error ? err.message : 'tidak ditemukan'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.unshort' || cmd === '.ceklink') {
+    const candidate = rawText.replace(/^\.(unshort|ceklink)\b/i, '').trim() || quotedText?.trim() || '';
+    const targetUrl = extractUrls(candidate)[0] || candidate;
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+      await sendButtons(waJid, {
+        title: 'LACAK TUJUAN LINK (.unshort)',
+        body: [
+          '┌─❖ INSPEKTUR REDIRECT SHORTLINK',
+          '│ ▸ *.unshort* `<https://bit.ly/...>`',
+          '│ ▸ Bisa juga reply pesan berisi link mencurigakan.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+    try {
+      const traced = await traceShortLink(targetUrl);
+      const hopLines = traced.hops.map((h, i) => `│ ${i + 1}. [${h.status}] ${h.url}`);
+      await sendButtons(waJid, {
+        title: 'HASIL PELACAKAN LINK',
+        body: [
+          '┌─❖ INSPEKSI URL AMAN',
+          `│ Tujuan Akhir : *${traced.finalUrl}*`,
+          `│ Status HTTP  : ${traced.finalStatus}`,
+          ...(traced.title ? [`│ Judul Situs  : ${traced.title}`] : []),
+          `│ Rute (${traced.hops.length} hop):`,
+          ...hopLines,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal melacak link: ${err instanceof Error ? err.message : 'URL ditolak/timeout'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.cekweb' || cmd === '.dns') {
+    const domainInput = rawText.replace(/^\.(cekweb|dns)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!domainInput) {
+      await sendButtons(waJid, {
+        title: 'CEK DNS & STATUS WEB (.cekweb)',
+        body: [
+          '┌─❖ DIAGNOSTIK DOMAIN & HTTPS',
+          '│ ▸ *.cekweb* `<domain>`',
+          '│ ▸ Contoh: *.cekweb google.com* · *.cekweb roblox.com*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+    try {
+      const info = await checkDomainDnsAndHttp(domainInput);
+      await sendButtons(waJid, {
+        title: `DNS & WEB · ${info.domain.toUpperCase()}`,
+        body: [
+          '┌─❖ HASIL PEMERIKSAAN DOMAIN',
+          `│ 🌐 Domain  : *${info.domain}*`,
+          `│ 🔒 HTTPS   : ${info.httpStatus !== null ? `Online (HTTP ${info.httpStatus} · ${info.latencyMs}ms)` : 'Tidak merespons / Timeout'}`,
+          `│ 🔢 IPv4    : ${info.ipv4.length ? info.ipv4.join(', ') : '-'}`,
+          `│ 🧬 IPv6    : ${info.ipv6.length ? info.ipv6.join(', ') : '-'}`,
+          `│ 📧 MX Mail : ${info.mx.length ? info.mx.join(', ') : '-'}`,
+          `│ 🧭 NS      : ${info.ns.length ? info.ns.join(', ') : '-'}`,
+          `│ 📝 TXT Rec : ${info.txtCount} record`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memeriksa domain: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.kompres' || cmd === '.compress') {
+    let imgBuf: Buffer | null = getImageBuffer ? await getImageBuffer() : null;
+    if (!imgBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared && (shared.kind === 'image' || shared.kind === 'document')) imgBuf = shared.buffer;
+    }
+    if (!imgBuf) {
+      await sendText(
+        waJid,
+        'Kirim atau reply foto dengan caption *.kompres* [kualitas 10-95 atau target KB, misal: *.kompres 100kb*].',
+      );
+      return 'failed';
+    }
+    try {
+      const res = await compressImageBuffer(imgBuf, restParts[0]);
+      const savedPct = Math.max(0, Math.round((1 - res.afterBytes / res.beforeBytes) * 100));
+      const caption = `✅ *Foto Dikompres*\nSebelum: ${(res.beforeBytes / 1024).toFixed(1)} KB → Sesudah: *${(res.afterBytes / 1024).toFixed(1)} KB* (Hemat ${savedPct}% · Q${res.qualityUsed})`;
+      if (sendImage) {
+        await sendImage(waJid, res.buffer, caption);
+      } else {
+        await sendDocument(waJid, res.buffer, 'compressed.jpg', 'image/jpeg', caption);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengompres gambar: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.blur' || cmd === '.bw' || cmd === '.grayscale' || cmd === '.rotate' || cmd === '.putar' || cmd === '.flip') {
+    let imgBuf: Buffer | null = getImageBuffer ? await getImageBuffer() : null;
+    if (!imgBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared && (shared.kind === 'image' || shared.kind === 'document')) imgBuf = shared.buffer;
+    }
+    if (!imgBuf) {
+      await sendText(
+        waJid,
+        `Kirim atau reply foto dengan *${cmd}*${cmd === '.blur' ? ' [tingkat 2-40]' : cmd === '.rotate' || cmd === '.putar' ? ' [90|180|270]' : cmd === '.flip' ? ' [h|v]' : ''}.`,
+      );
+      return 'failed';
+    }
+    const op =
+      cmd === '.blur'
+        ? 'blur'
+        : cmd === '.bw' || cmd === '.grayscale'
+          ? 'bw'
+          : cmd === '.rotate' || cmd === '.putar'
+            ? 'rotate'
+            : 'flip';
+    try {
+      const out = await editImageBuffer(imgBuf, op, restParts[0]);
+      const labelMap = {
+        blur: 'Efek Blur',
+        bw: 'Hitam Putih (Grayscale)',
+        rotate: `Diputar ${[90, 180, 270, -90].includes(Number(restParts[0])) ? restParts[0] : '90'}°`,
+        flip: /^(v|vertikal|vertical|atas|bawah)$/i.test(restParts[0] || '') ? 'Flip Vertikal' : 'Mirror Horizontal',
+      };
+      if (sendImage) {
+        await sendImage(waJid, out, `✅ *${labelMap[op]}*`);
+      } else {
+        await sendDocument(waJid, out, `edited_${op}.png`, 'image/png', `✅ ${labelMap[op]}`);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memproses gambar: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.kompresvid' || cmd === '.compressvid') {
+    let vidBuf: Buffer | null = getVideoBuffer ? await getVideoBuffer() : null;
+    if (!vidBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared && (shared.kind === 'video' || shared.kind === 'document')) vidBuf = shared.buffer;
+    }
+    if (!vidBuf) {
+      await sendText(waJid, 'Kirim atau reply video dengan caption *.kompresvid* untuk memperkecil ukuran file.');
+      return 'failed';
+    }
+    const waitKey = await sendText(waJid, '⏳ Mengompres video dengan FFmpeg (maks 720p)...');
+    try {
+      const crf = restParts[0] ? Number.parseInt(restParts[0], 10) || 30 : 30;
+      const res = await compressVideoBuffer(vidBuf, crf);
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      const savedPct = Math.max(0, Math.round((1 - res.afterBytes / res.beforeBytes) * 100));
+      const caption = `✅ *Video Dikompres*\nSebelum: ${(res.beforeBytes / (1024 * 1024)).toFixed(2)} MB → Sesudah: *${(res.afterBytes / (1024 * 1024)).toFixed(2)} MB* (Hemat ${savedPct}%)`;
+      if (sendVideo) {
+        await sendVideo(waJid, res.buffer, caption);
+      } else {
+        await sendDocument(waJid, res.buffer, 'compressed.mp4', 'video/mp4', caption);
+      }
+      return 'success';
+    } catch (err) {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      await sendText(waJid, `Gagal mengompres video: ${err instanceof Error ? err.message : 'error FFmpeg'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.mutevid' || cmd === '.nosound') {
+    let vidBuf: Buffer | null = getVideoBuffer ? await getVideoBuffer() : null;
+    if (!vidBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared && (shared.kind === 'video' || shared.kind === 'document')) vidBuf = shared.buffer;
+    }
+    if (!vidBuf) {
+      await sendText(waJid, 'Kirim atau reply video dengan caption *.mutevid* untuk menghapus suaranya.');
+      return 'failed';
+    }
+    try {
+      const mutedBuf = await muteVideoBuffer(vidBuf);
+      if (sendVideo) {
+        await sendVideo(waJid, mutedBuf, '🔇 Audio video berhasil dihapus.');
+      } else {
+        await sendDocument(waJid, mutedBuf, 'muted.mp4', 'video/mp4', '🔇 Audio video berhasil dihapus.');
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membisukan video: ${err instanceof Error ? err.message : 'error FFmpeg'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.fotolive' || cmd === '.livephoto' || cmd === '.livepic' || cmd === '.tofotolive') {
+    if (!sendLivePhoto) {
+      await sendText(
+        waJid,
+        '⚠️ Fitur *Foto Live (.fotolive)* menggunakan format Motion Photo native WhatsApp dan hanya tersedia di bot WhatsApp.',
+      );
+      return 'failed';
+    }
+
+    let vidBuf: Buffer | null = getVideoBuffer ? await getVideoBuffer() : null;
+    if (!vidBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared && (shared.kind === 'video' || shared.kind === 'document')) {
+        vidBuf = shared.buffer;
+      }
+    }
+
+    if (!vidBuf || vidBuf.length === 0) {
+      await sendText(
+        waJid,
+        `⚠️ Kirim atau balas video dengan caption *${cmd}*`,
+      );
+      return 'failed';
+    }
+
+    const waitKey = await sendText(waJid, '⏳ Memproses video menjadi Foto Live...');
+    try {
+      const payload = await buildFotoLivePayload(vidBuf);
+      const optionalCaption = restParts.join(' ').trim() || undefined;
+      await sendLivePhoto(waJid, payload, optionalCaption);
+      store.addLog(
+        'INFO',
+        'WA_FOTOLIVE',
+        `Sent Foto Live (${payload.width || '?'}x${payload.height || '?'}, ${payload.durationSec.toFixed(1)}s) to +${waPhone}`,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `❌ Terjadi kesalahan saat memproses Foto Live:\n\n_${err instanceof Error ? err.message : 'error FFmpeg'}_`,
+      );
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.mediainfo' || cmd === '.imginfo') {
+    let targetBuf: Buffer | null = null;
+    let kind: 'image' | 'video' | 'audio' | 'sticker' | 'document' = 'document';
+
+    if (getImageBuffer) {
+      targetBuf = await getImageBuffer();
+      if (targetBuf) kind = 'image';
+    }
+    if (!targetBuf && getVideoBuffer) {
+      targetBuf = await getVideoBuffer();
+      if (targetBuf) kind = 'video';
+    }
+    if (!targetBuf && getAudioBuffer) {
+      targetBuf = await getAudioBuffer();
+      if (targetBuf) kind = 'audio';
+    }
+    if (!targetBuf && getStickerBuffer) {
+      targetBuf = await getStickerBuffer();
+      if (targetBuf) kind = 'sticker';
+    }
+    if (!targetBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared) {
+        targetBuf = shared.buffer;
+        kind = shared.kind;
+      }
+    }
+
+    if (!targetBuf) {
+      await sendText(waJid, 'Reply foto, video, audio, stiker, atau dokumen lalu ketik *.mediainfo*.');
+      return 'failed';
+    }
+
+    try {
+      const detailLines = await inspectMediaBuffer(targetBuf, kind);
+      await sendButtons(waJid, {
+        title: 'DETAIL MEDIA (.mediainfo)',
+        body: ['┌─❖ INFORMASI FILE MEDIA', ...detailLines, '└─────────────────────'].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membaca info media: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.remind' || cmd === '.ingatkan' || cmd === '.listremind' || cmd === '.delremind') {
+    const remindStore = ((globalThis as Record<string, unknown>).__baxdevReminders ??= new Map<
+      string,
+      Array<{
+        id: string;
+        waPhone: string;
+        waJid: string;
+        message: string;
+        dueAt: number;
+        timer: NodeJS.Timeout;
+      }>
+    >()) as Map<
+      string,
+      Array<{
+        id: string;
+        waPhone: string;
+        waJid: string;
+        message: string;
+        dueAt: number;
+        timer: NodeJS.Timeout;
+      }>
+    >;
+
+    const userReminders = remindStore.get(waPhone) || [];
+
+    if (cmd === '.listremind') {
+      if (userReminders.length === 0) {
+        await sendText(waJid, 'Anda tidak memiliki pengingat aktif saat ini. Buat dengan: *.remind 15m Cek cucian*');
+        return 'success';
+      }
+      const lines = userReminders.map((r, i) => {
+        const leftMin = Math.max(1, Math.ceil((r.dueAt - Date.now()) / 60_000));
+        return `│ ${i + 1}. [${r.id}] *${r.message}* (~${leftMin} menit lagi)`;
+      });
+      await sendButtons(waJid, {
+        title: 'DAFTAR PENGINGAT AKTIF',
+        body: [
+          '┌─❖ PENGINGAT ANDA',
+          ...lines,
+          '│',
+          '│ ▸ Hapus pengingat: *.delremind <id/all>*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.delremind all', text: 'Hapus Semua' }],
+      });
+      return 'success';
+    }
+
+    if (cmd === '.delremind') {
+      const targetId = (restParts[0] || '').trim().toLowerCase();
+      if (!targetId) {
+        await sendText(waJid, 'Format: *.delremind <id>* atau *.delremind all* (lihat ID lewat *.listremind*).');
+        return 'failed';
+      }
+      if (targetId === 'all' || targetId === 'semua') {
+        const count = userReminders.length;
+        for (const r of userReminders) clearTimeout(r.timer);
+        remindStore.delete(waPhone);
+        await sendText(waJid, `🗑️ Menghapus *${count}* pengingat aktif Anda.`);
+        return 'success';
+      }
+      const idx = userReminders.findIndex((r) => r.id.toLowerCase() === targetId);
+      if (idx < 0) {
+        await sendText(waJid, `ID pengingat "${targetId}" tidak ditemukan. Cek *.listremind*.`);
+        return 'failed';
+      }
+      const [removed] = userReminders.splice(idx, 1);
+      clearTimeout(removed.timer);
+      if (userReminders.length === 0) remindStore.delete(waPhone);
+      await sendText(waJid, `🗑️ Pengingat *${removed.message}* (${removed.id}) dibatalkan.`);
+      return 'success';
+    }
+
+    const durationExpr = restParts[0] || '';
+    const msgBody = restParts.slice(1).join(' ').trim() || quotedText?.trim() || '';
+    const ms = parseDurationMs(durationExpr);
+    if (!ms || !msgBody) {
+      await sendButtons(waJid, {
+        title: 'PENGINGAT TIMER (.remind)',
+        body: [
+          '┌─❖ ATUR PENGINGAT OTOMATIS',
+          '│ ▸ *.remind* `<durasi> <pesan>`',
+          '│ ▸ Durasi : 30s (detik), 10m (menit), 2h (jam), 1h30m (maks 24 jam)',
+          '│ ▸ Contoh : *.remind 15m Angkat jemuran!*',
+          '│ ▸ Kelola : *.listremind* · *.delremind <id/all>*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.listremind', text: 'Daftar Pengingat' }],
+      });
+      return 'success';
+    }
+
+    if (userReminders.length >= 5) {
+      await sendText(waJid, 'Maksimal 5 pengingat aktif per user. Hapus dulu lewat *.delremind all*.');
+      return 'failed';
+    }
+
+    const remindId = crypto.randomBytes(2).toString('hex');
+    const dueAt = Date.now() + ms;
+    const mentionTag = senderJid || (platform === 'whatsapp' ? `${waPhone}@s.whatsapp.net` : '');
+    const displayUser = senderName || formatUserId(waPhone);
+
+    const timer = setTimeout(() => {
+      const list = remindStore.get(waPhone) || [];
+      const nextList = list.filter((r) => r.id !== remindId);
+      if (nextList.length > 0) remindStore.set(waPhone, nextList);
+      else remindStore.delete(waPhone);
+
+      const alertText = [
+        `⏰ *PENGINGAT WAKTU HABIS!*`,
+        `👤 Untuk : ${platform === 'whatsapp' && waPhone ? `@${waPhone}` : displayUser}`,
+        `📝 Pesan : *${msgBody}*`,
+      ].join('\n');
+
+      if (sendHidetag && isGroup && mentionTag) {
+        void sendHidetag(waJid, alertText, [mentionTag]).catch(() =>
+          sendText(waJid, alertText).catch(() => {}),
+        );
+      } else {
+        void sendText(waJid, alertText).catch(() => {});
+      }
+    }, ms);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    userReminders.push({
+      id: remindId,
+      waPhone,
+      waJid,
+      message: msgBody.slice(0, 300),
+      dueAt,
+      timer,
+    });
+    remindStore.set(waPhone, userReminders);
+
+    const mins = Math.floor(ms / 60_000);
+    const secs = Math.round((ms % 60_000) / 1000);
+    const label = mins >= 60 ? `${(ms / 3_600_000).toFixed(1)} jam` : mins > 0 ? `${mins} menit${secs ? ` ${secs} detik` : ''}` : `${secs} detik`;
+    await sendButtons(waJid, {
+      title: 'PENGINGAT DIJADWALKAN',
+      body: [
+        `⏰ Pengingat diset untuk *${label}* ke depan`,
+        `🆔 ID    : ${remindId}`,
+        `📝 Pesan : *${msgBody.slice(0, 300)}*`,
+      ].join('\n'),
+      buttons: [
+        { id: '.listremind', text: 'Lihat Pengingat' },
+        { id: `.delremind ${remindId}`, text: 'Batalkan' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.pass' || cmd === '.password') {
+    const reqLen = restParts[0] ? Number.parseInt(restParts[0], 10) : 16;
+    const len = Number.isFinite(reqLen) ? Math.min(64, Math.max(8, reqLen)) : 16;
+    const pw = generateSecurePassword(len);
+    await sendText(
+      waJid,
+      `🔐 *Password Acak (${len} karakter)*\n\n\`${pw}\`\n\n_Dibuat secara lokal menggunakan crypto.randomInt._`,
+    );
+    return 'success';
+  }
+
+  if (cmd === '.base64') {
+    const mode = (restParts[0] || '').toLowerCase();
+    const resolvedB64 = await resolveTextOrRepliedFile(rawText.replace(/^\.base64\s+\S+\s*/i, ''), 80_000);
+    if (resolvedB64.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedB64.binaryRejected}`);
+      return 'failed';
+    }
+    const payload = resolvedB64.text;
+    if (!['enc', 'encode', 'dec', 'decode'].includes(mode) || !payload) {
+      await sendButtons(waJid, {
+        title: 'BASE64 ENCODER / DECODER (.base64)',
+        body: [
+          '┌─❖ KONVERSI TEKS BASE64',
+          '│ ▸ *.base64 enc* `<teks>` — Encode ke Base64',
+          '│ ▸ *.base64 dec* `<base64>` — Decode ke teks asli',
+          '│ ▸ Bisa reply pesan teks atau file *.txt*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+    try {
+      const isEncode = mode === 'enc' || mode === 'encode';
+      const output = isEncode
+        ? Buffer.from(payload, 'utf8').toString('base64')
+        : Buffer.from(payload, 'base64').toString('utf8');
+      await sendText(
+        waJid,
+        `🧩 *Base64 ${isEncode ? 'Encode' : 'Decode'}*\n\n${output.slice(0, 3500)}`,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memproses Base64: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.hash') {
+    const rawAlg = (restParts[0] || '').toLowerCase();
+    const validAlgs = ['md5', 'sha1', 'sha256', 'sha512'] as const;
+    const hasAlg = (validAlgs as readonly string[]).includes(rawAlg);
+    const alg = (hasAlg ? rawAlg : 'sha256') as 'md5' | 'sha1' | 'sha256' | 'sha512';
+    const inlineHashText = hasAlg
+      ? rawText.replace(/^\.hash\s+\S+\s*/i, '').trim()
+      : rawText.replace(/^\.hash\b/i, '').trim();
+
+    if (!inlineHashText) {
+      const shared = await readSharedMediaOnce();
+      if (shared && shared.buffer.length > 0) {
+        const digest = crypto.createHash(alg).update(shared.buffer).digest('hex');
+        const sizeKb = (shared.buffer.length / 1024).toFixed(1);
+        await sendText(
+          waJid,
+          `🔑 *${alg.toUpperCase()} File Hash*\n📄 File: *${shared.fileName || shared.kind}* (${sizeKb} KB)\n\n\`${digest}\``,
+        );
+        return 'success';
+      }
+    }
+
+    const textInput = inlineHashText || quotedText?.trim() || '';
+    if (!textInput) {
+      await sendButtons(waJid, {
+        title: 'HASH GENERATOR (.hash)',
+        body: [
+          '┌─❖ HITUNG HASH TEKS / FILE',
+          '│ ▸ *.hash* `[md5|sha1|sha256|sha512] <teks>`',
+          '│ ▸ Reply file apa saja dengan *.hash [sha256]* untuk cek checksum!',
+          '│ ▸ Contoh: *.hash sha256 Halo Dunia*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+    const digest = hashText(alg, textInput);
+    await sendText(waJid, `🔑 *${alg.toUpperCase()} Hash*\n\n\`${digest}\``);
+    return 'success';
+  }
+
+  if (cmd === '.pilih' || cmd === '.choose') {
+    const body = rawText.replace(/^\.(pilih|choose)\b/i, '').trim();
+    const options = body
+      .split(/[|\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (options.length < 2) {
+      await sendText(
+        waJid,
+        'Format: *.pilih opsi1 | opsi2 | opsi3*\nContoh: *.pilih Bakso | Mie Ayam | Nasi Goreng*',
+      );
+      return 'failed';
+    }
+    const picked = options[crypto.randomInt(options.length)];
+    await sendButtons(waJid, {
+      title: 'PEMILIH ACAK (.pilih)',
+      body: `🎲 Dari *${options.length}* pilihan (${options.slice(0, 6).join(', ')}):\n\n✨ Pilihan jatuh pada: *${picked}*`,
+      buttons: [{ id: rawText, text: 'Acak Lagi' }],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.roll' || cmd === '.dadu') {
+    const sidesRaw = restParts[0] ? Number.parseInt(restParts[0], 10) : 6;
+    const sides = Number.isFinite(sidesRaw) && sidesRaw >= 2 && sidesRaw <= 10_000 ? sidesRaw : 6;
+    const result = crypto.randomInt(1, sides + 1);
+    await sendButtons(waJid, {
+      title: `LEMPAR DADU (1–${sides})`,
+      body: `🎲 Hasil lemparan Anda: *${result}*`,
+      buttons: [{ id: `${cmd} ${sides}`, text: 'Lempar Lagi' }],
+    });
+    return 'success';
+  }
+
+  // ==================== GAMES HUB ====================
+
+  if (cmd === '.game' || cmd === '.games') {
+    const profile = getOrCreatePlayer(waPhone, senderName || formatUserId(waPhone));
+    await sendButtons(waJid, {
+      title: 'BAXDEV GAME HUB',
+      subtitle: `Saldo: ${profile.coins} Koin · Menang: ${profile.wins}x`,
+      body: [
+        '╭─「 *KUIS & TEBAK-TEBAKAN* 」',
+        '│ ▸ *.susunkata* — Susun huruf acak (+120 Koin)',
+        '│ ▸ *.tebakkata* · *.tekateki* — Tebak kata & teka-teki',
+        '│ ▸ *.caklontong* — Kuis logika kocak (+150 Koin)',
+        '│ ▸ *.tebakbendera* · *.tebakemoji* — Tebak negara & emoji',
+        '│ ▸ *.family100* — Survei multi-jawaban bareng grup',
+        '│ ▸ *.math* `[easy|medium|hard]` — Hitung cepat',
+        '│ ▸ *.trivia* — Kuis pengetahuan pilihan ganda',
+        '│ ▸ *.hangman* — Tebak kata per huruf · *.tebakangka*',
+        '│ ▸ *.hint* / *.clue* · *.nyerah* — Bantuan / menyerah',
+        '╰────────────────────',
+        '',
+        '╭─「 *ARCADE, PVP & EKONOMI* 」',
+        '│ ▸ *.ttt* `[@tag]` — Tic-Tac-Toe 3x3 (vs Bot / PvP)',
+        '│ ▸ *.suit* `<batu|gunting|kertas>` atau `[@tag]`',
+        '│ ▸ *.bj* `[taruhan]` — Kartu Blackjack 21 (`.hit`/`.stand`)',
+        '│ ▸ *.slot* `[taruhan]` · *.cf* `<head|tail> [taruhan]`',
+        '│ ▸ *.daily* · *.dompet* · *.transfer @tag jml* · *.topgame*',
+        '╰────────────────────',
+      ].join('\n'),
+      listButton: {
+        title: 'Pilih Game Sekarang',
+        sections: [
+          {
+            title: 'MULAI GAME CEPAT',
+            rows: [
+              { id: '.susunkata', title: 'Susun Kata', description: 'Susun huruf acak jadi kata benar' },
+              { id: '.caklontong', title: 'Kuis Cak Lontong', description: 'Teka-teki kocak berhadiah 150 Koin' },
+              { id: '.tebakbendera', title: 'Tebak Bendera', description: 'Tebak negara dari bendera dunia' },
+              { id: '.family100', title: 'Family 100', description: 'Tebak 6 jawaban populer bersama' },
+              { id: '.trivia', title: 'Trivia Quiz', description: 'Kuis pilihan ganda A/B/C/D' },
+              { id: '.hangman', title: 'Hangman', description: 'Tebak kata huruf demi huruf' },
+              { id: '.ttt', title: 'Tic-Tac-Toe vs Bot', description: 'Main papan 3x3 lawan AI' },
+              { id: '.bj 100', title: 'Blackjack (100 Koin)', description: 'Main kartu 21 lawan dealer' },
+              { id: '.slot 50', title: 'Spin Slot (50 Koin)', description: 'Menangkan jackpot hingga 10x!' },
+              { id: '.daily', title: 'Klaim Daily Bonus', description: 'Ambil koin gratis harianmu' },
+            ],
+          },
+        ],
+      },
+      buttons: [
+        { id: '.daily', text: 'Klaim Daily' },
+        { id: '.dompet', text: 'Dompet Saya' },
+        { id: '.topgame', text: 'Leaderboard' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.susunkata') {
+    const s = startSusunKata(waJid);
+    await sendButtons(waJid, {
+      title: 'SUSUN KATA',
+      body: s.promptText,
+      buttons: [
+        { id: '.hint', text: 'Hint' },
+        { id: '.nyerah', text: 'Nyerah' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.tebakkata' || cmd === '.tekateki') {
+    const s = startTebakKata(waJid, cmd === '.tekateki' ? 'tekateki' : 'tebakkata');
+    await sendButtons(waJid, {
+      title: cmd === '.tekateki' ? 'TEKA-TEKI' : 'TEBAK KATA',
+      body: s.promptText,
+      buttons: [
+        { id: '.hint', text: 'Hint' },
+        { id: '.nyerah', text: 'Nyerah' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.caklontong') {
+    const s = startCakLontong(waJid);
+    await sendButtons(waJid, {
+      title: 'CAK LONTONG',
+      body: s.promptText,
+      buttons: [
+        { id: '.hint', text: 'Hint' },
+        { id: '.nyerah', text: 'Nyerah' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.tebakbendera') {
+    const s = startTebakBendera(waJid);
+    await sendButtons(waJid, {
+      title: 'TEBAK BENDERA',
+      body: s.promptText,
+      buttons: [
+        { id: '.hint', text: 'Hint' },
+        { id: '.nyerah', text: 'Nyerah' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.tebakemoji') {
+    const s = startTebakEmoji(waJid);
+    await sendButtons(waJid, {
+      title: 'TEBAK EMOJI',
+      body: s.promptText,
+      buttons: [
+        { id: '.hint', text: 'Hint' },
+        { id: '.nyerah', text: 'Nyerah' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.family100' || cmd === '.f100') {
+    const f = startFamily100(waJid);
+    await sendButtons(waJid, {
+      title: 'FAMILY 100',
+      body: f.message,
+      buttons: [
+        { id: '.hint', text: 'Hint' },
+        { id: '.nyerah', text: 'Nyerah' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.math' || cmd === '.hitungcepat') {
+    const s = startMathQuiz(waJid, restParts[0]);
+    await sendButtons(waJid, {
+      title: 'HITUNG CEPAT',
+      body: s.promptText,
+      buttons: [{ id: '.nyerah', text: 'Nyerah' }],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.trivia') {
+    const s = await startTriviaQuiz(waJid);
+    await sendButtons(waJid, {
+      title: 'TRIVIA QUIZ',
+      body: s.promptText,
+      buttons: [
+        { id: 'A', text: 'A' },
+        { id: 'B', text: 'B' },
+        { id: 'C', text: 'C' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.hangman') {
+    const h = startHangman(waJid);
+    await sendButtons(waJid, {
+      title: 'HANGMAN',
+      body: h.message,
+      buttons: [
+        { id: '.hint', text: 'Buka 1 Huruf' },
+        { id: '.nyerah', text: 'Nyerah' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.huruf') {
+    const ch = (restParts[0] || '').trim();
+    if (!ch) {
+      await sendText(waJid, 'Format: *.huruf <a-z>* atau langsung kirim 1 huruf di chat.');
+      return 'failed';
+    }
+    const r = submitGameReply(waJid, waPhone, senderName || formatUserId(waPhone), ch);
+    await sendText(
+      waJid,
+      r.matched && r.replyText
+        ? r.replyText
+        : 'Belum ada game Hangman aktif. Mulai lewat *.hangman*',
+    );
+    return r.matched ? 'success' : 'failed';
+  }
+
+  if (cmd === '.tebakangka') {
+    const s = startTebakAngka(waJid);
+    await sendButtons(waJid, {
+      title: 'TEBAK ANGKA (1–100)',
+      body: s.promptText,
+      buttons: [
+        { id: '.hint', text: 'Hint' },
+        { id: '.nyerah', text: 'Nyerah' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.jawab') {
+    const ans = rawText.replace(/^\.jawab\b/i, '').trim();
+    if (!ans) {
+      await sendText(waJid, 'Format: *.jawab <jawaban>* (atau ketik jawaban langsung di chat).');
+      return 'failed';
+    }
+    const res = submitGameReply(waJid, waPhone, senderName || formatUserId(waPhone), ans);
+    if (res.matched && res.replyText) {
+      await sendText(waJid, res.replyText);
+      return 'success';
+    }
+    await sendText(waJid, '❌ Jawaban kurang tepat atau belum ada game kuis yang aktif di chat ini.');
+    return 'failed';
+  }
+
+  if (cmd === '.hint' || cmd === '.clue') {
+    const hintText = getActiveQuizHint(waJid);
+    if (!hintText) {
+      await sendText(waJid, 'Tidak ada kuis aktif yang membutuhkan hint di chat ini.');
+      return 'failed';
+    }
+    await sendText(waJid, hintText);
+    return 'success';
+  }
+
+  if (cmd === '.nyerah' || cmd === '.skipgame') {
+    const gaveUp = giveUpActiveGame(waJid);
+    if (!gaveUp) {
+      await sendText(waJid, 'Tidak ada game kuis aktif di chat ini.');
+      return 'failed';
+    }
+    await sendText(waJid, gaveUp);
+    return 'success';
+  }
+
+  if (cmd === '.suit' || cmd === '.rps') {
+    const targetMention = mentionedJids[0];
+    if (targetMention) {
+      const targetNum = jidBareNumber(targetMention);
+      const betVal = Number.parseInt(restParts.find((x) => /^\d+$/.test(x)) || '50', 10) || 50;
+      const msgOut = createSuitDuel(
+        waJid,
+        waPhone,
+        senderName || formatUserId(waPhone),
+        targetNum,
+        betVal,
+      );
+      await sendButtons(waJid, {
+        title: 'DUEL SUIT PVP',
+        body: msgOut,
+        buttons: [
+          { id: 'batu', text: '🪨 Batu' },
+          { id: 'gunting', text: '✂️ Gunting' },
+          { id: 'kertas', text: '📄 Kertas' },
+        ],
+      });
+      return 'success';
+    }
+    const choice = restParts[0] || '';
+    const betVal = Number.parseInt(restParts[1] || '0', 10) || 0;
+    const out = playSuitBot(waPhone, senderName || formatUserId(waPhone), choice, betVal);
+    await sendButtons(waJid, {
+      title: 'SUIT vs BOT',
+      body: out,
+      buttons: [
+        { id: '.suit batu', text: '🪨 Batu' },
+        { id: '.suit gunting', text: '✂️ Gunting' },
+        { id: '.suit kertas', text: '📄 Kertas' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.ttt' || cmd === '.tictactoe') {
+    const arg0 = (restParts[0] || '').trim();
+    if (/^[1-9]$/.test(arg0)) {
+      const moveText = makeTttMove(waJid, waPhone, Number(arg0));
+      await sendText(waJid, moveText);
+      return 'success';
+    }
+    const opponentJid = mentionedJids[0] || quotedParticipant;
+    const opponentId = opponentJid ? jidBareNumber(opponentJid) : undefined;
+    const opponentName = quotedSenderName || (opponentId ? `+${opponentId}` : undefined);
+    const startText = startTttGame(
+      waJid,
+      waPhone,
+      senderName || formatUserId(waPhone),
+      opponentId,
+      opponentName,
+    );
+    await sendText(waJid, startText);
+    return 'success';
+  }
+
+  if (cmd === '.bj' || cmd === '.blackjack') {
+    const out = startBlackjack(waJid, waPhone, senderName || formatUserId(waPhone), restParts[0]);
+    await sendButtons(waJid, {
+      title: 'BLACKJACK 21',
+      body: out,
+      buttons: [
+        { id: '.hit', text: 'Hit (+Kartu)' },
+        { id: '.stand', text: 'Stand (Tahan)' },
+        { id: '.double', text: 'Double' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.hit' || cmd === '.stand' || cmd === '.double') {
+    const action = cmd.slice(1) as 'hit' | 'stand' | 'double';
+    const out = handleBlackjackAction(waJid, waPhone, senderName || formatUserId(waPhone), action);
+    await sendText(waJid, out);
+    return 'success';
+  }
+
+  if (cmd === '.slot') {
+    const out = playSlot(waPhone, senderName || formatUserId(waPhone), restParts[0]);
+    await sendButtons(waJid, {
+      title: 'SLOT MACHINE',
+      body: out,
+      buttons: [{ id: `.slot ${restParts[0] || '50'}`, text: 'Spin Lagi 🎰' }],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.cf' || cmd === '.coinflip') {
+    const out = playCoinflip(waPhone, senderName || formatUserId(waPhone), restParts[0], restParts[1]);
+    await sendButtons(waJid, {
+      title: 'COINFLIP',
+      body: out,
+      buttons: [
+        { id: `.cf head ${restParts[1] || '50'}`, text: 'Head 👑' },
+        { id: `.cf tail ${restParts[1] || '50'}`, text: 'Tail 🦅' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.daily' || cmd === '.claim') {
+    const res = claimDailyCoins(waPhone, senderName || formatUserId(waPhone));
+    if (!res.claimed) {
+      await sendText(
+        waJid,
+        `⏳ Kamu sudah mengklaim bonus harian hari ini! Kembali lagi besok.\n🪙 Saldo saat ini: *${res.profile.coins} Koin* (Streak: ${res.profile.dailyStreak} hari)`,
+      );
+      return 'failed';
+    }
+    await sendButtons(waJid, {
+      title: 'DAILY BONUS DIKLAIM!',
+      body: [
+        `🎁 Kamu mendapatkan *+${res.reward} Koin*!`,
+        `🔥 Daily Streak : *${res.profile.dailyStreak} hari*`,
+        `🪙 Total Saldo  : *${res.profile.coins} Koin*`,
+      ].join('\n'),
+      buttons: [
+        { id: '.game', text: 'Main Game' },
+        { id: '.topgame', text: 'Leaderboard' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.dompet' || cmd === '.saldo') {
+    const p = getOrCreatePlayer(waPhone, senderName || formatUserId(waPhone));
+    await sendButtons(waJid, {
+      title: 'DOMPET GAME ANDA',
+      body: [
+        '┌─❖ PROFIL PEMAIN',
+        `│ 👤 Nama         : *${p.name}*`,
+        `│ 🪙 Saldo Koin   : *${p.coins.toLocaleString('id-ID')} Koin*`,
+        `│ 🏆 Menang       : *${p.wins}x* (${p.gamesPlayed} game)`,
+        `│ 🔥 Win Streak   : *${p.streak}* (Terbaik: ${p.bestStreak})`,
+        `│ 📅 Daily Streak : *${p.dailyStreak} hari*`,
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [
+        { id: '.daily', text: 'Klaim Daily' },
+        { id: '.game', text: 'Daftar Game' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.transfer') {
+    const targetJid = mentionedJids[0] || quotedParticipant;
+    const rawTarget = targetJid ? jidBareNumber(targetJid) : restParts[0] || '';
+    const amountArg = targetJid ? restParts.find((x) => /^\d+$/.test(x)) : restParts[1];
+    const amount = Number.parseInt(amountArg || '0', 10);
+    const res = transferPlayerCoins(
+      waPhone,
+      senderName || formatUserId(waPhone),
+      rawTarget,
+      amount,
+    );
+    if (!res.ok) {
+      await sendText(
+        waJid,
+        `${res.error}\nFormat: *.transfer <@tag/nomor> <jumlah>*`,
+      );
+      return 'failed';
+    }
+    await sendText(
+      waJid,
+      `💸 Berhasil mentransfer *${amount} Koin* ke *+${res.receiver!.id}*!\n🪙 Sisa saldomu: *${res.sender.coins} Koin*`,
+    );
+    return 'success';
+  }
+
+  if (cmd === '.topgame' || cmd === '.lb' || cmd === '.leaderboard') {
+    const top = getLeaderboard(10);
+    if (top.length === 0) {
+      await sendText(waJid, 'Belum ada pemain di leaderboard. Mulai bermain lewat *.game*!');
+      return 'success';
+    }
+    const medals = ['🥇', '🥈', '🥉'];
+    const lines = top.map(
+      (p, idx) =>
+        `│ ${medals[idx] || `${idx + 1}.`} *${p.name.slice(0, 22)}* — 🪙 ${p.coins.toLocaleString('id-ID')} (${p.wins}W)`,
+    );
+    await sendButtons(waJid, {
+      title: 'TOP 10 LEADERBOARD GAME',
+      body: ['┌─❖ PERINGKAT KOIN TERTINGGI', ...lines, '└─────────────────────'].join('\n'),
+      buttons: [
+        { id: '.dompet', text: 'Dompet Saya' },
+        { id: '.game', text: 'Main Game' },
+      ],
+    });
+    return 'success';
+  }
+
+  // ==================== EXTRA USEFUL TOOLS ====================
+
+  if (cmd === '.tts') {
+    let lang = 'id';
+    let textBody = rawText.replace(/^\.tts\b/i, '').trim();
+    if (restParts.length >= 2 && /^[a-z]{2}(?:-[A-Z]{2})?$/i.test(restParts[0])) {
+      lang = restParts[0].toLowerCase();
+      textBody = rawText.replace(/^\.tts\s+\S+\s*/i, '').trim();
+    }
+    if (!textBody && quotedText?.trim()) {
+      textBody = quotedText.trim();
+    }
+    if (!textBody) {
+      await sendButtons(waJid, {
+        title: 'TEXT TO SPEECH (.tts)',
+        body: [
+          '┌─❖ UBAH TEKS MENJADI SUARA',
+          '│ ▸ *.tts* `<teks>` (Bahasa Indonesia)',
+          '│ ▸ *.tts en* `<teks>` (Bahasa Inggris, ja=Jepang, ar=Arab, ko=Korea, jv=Jawa)',
+          '│ ▸ Bisa juga reply pesan teks orang lain dengan *.tts*',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+    try {
+      const tts = await synthesizeTtsMp3(textBody, lang);
+      if (sendAudio) {
+        try {
+          const ogg = await convertBufferToVoiceNoteOgg(tts.buffer);
+          await sendAudio(waJid, ogg.buffer, 'audio/ogg; codecs=opus', `tts-${tts.lang}.ogg`, true);
+        } catch {
+          await sendAudio(waJid, tts.buffer, 'audio/mpeg', `tts-${tts.lang}.mp3`, false);
+        }
+      } else {
+        await sendDocument(waJid, tts.buffer, `tts-${tts.lang}.mp3`, 'audio/mpeg');
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membuat suara TTS: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.readqr' || cmd === '.scanqr') {
+    let imgBuf: Buffer | null = getImageBuffer ? await getImageBuffer() : null;
+    if (!imgBuf && getStickerBuffer) imgBuf = await getStickerBuffer();
+    if (!imgBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared && (shared.kind === 'image' || shared.kind === 'sticker' || shared.kind === 'document')) {
+        imgBuf = shared.buffer;
+      }
+    }
+    if (!imgBuf) {
+      await sendText(waJid, 'Kirim atau reply foto/stiker QR Code dengan caption *.readqr*.');
+      return 'failed';
+    }
+    try {
+      const decoded = await decodeQrFromImageBuffer(imgBuf);
+      await sendButtons(waJid, {
+        title: 'HASIL SCAN QR CODE (.readqr)',
+        body: `┌─❖ ISI QR CODE\n│ ${decoded.slice(0, 3500)}\n└─────────────────────`,
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membaca QR Code: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.cekssl' || cmd === '.ssl') {
+    const domain = restParts[0] || '';
+    if (!domain) {
+      await sendText(waJid, 'Format: *.cekssl <domain>*\nContoh: *.cekssl google.com*');
+      return 'failed';
+    }
+    try {
+      const ssl = await inspectTlsCertificate(domain);
+      await sendButtons(waJid, {
+        title: 'PEMERIKSAAN SERTIFIKAT SSL',
+        body: [
+          '┌─❖ DETAIL TLS/SSL DOMAIN',
+          `│ 🌐 Domain    : *${ssl.domain}*`,
+          `│ 🛡️ Status    : ${ssl.valid ? '✅ VALID & TERPERCAYA' : '⚠️ TIDAK VALID / EXPIRED'}`,
+          `│ 🏢 Penerbit  : ${ssl.issuer}`,
+          `│ 🔐 Protokol  : ${ssl.protocol}`,
+          `│ 📅 Berlaku   : ${ssl.validFrom} s/d ${ssl.validTo}`,
+          `│ ⏳ Sisa Hari : *${ssl.daysRemaining} hari*`,
+          ssl.sanList.length ? `│ 📋 SAN       : ${ssl.sanList.join(', ')}` : '',
+          '└─────────────────────',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memeriksa SSL: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.cekip' || cmd === '.ip') {
+    const target = restParts[0] || '';
+    if (!target) {
+      await sendText(waJid, 'Format: *.cekip <ip|domain>*\nContoh: *.cekip 1.1.1.1* atau *.cekip github.com*');
+      return 'failed';
+    }
+    try {
+      const info = await lookupIpGeo(target);
+      await sendButtons(waJid, {
+        title: 'IP GEOLOCATION (.cekip)',
+        body: [
+          '┌─❖ HASIL PELACAKAN IP',
+          `│ 🎯 Target   : ${info.query}`,
+          `│ 🔢 IP       : *${info.ip}*`,
+          `│ 🌍 Negara   : ${info.country} (${info.countryCode || '-'})`,
+          `│ 🏙️ Kota     : ${info.city}, ${info.region}`,
+          `│ 📡 ISP/Org  : ${info.isp} (${info.asn})`,
+          `│ 🕒 Timezone : ${info.timezone}`,
+          `│ 📍 Maps     : https://maps.google.com/?q=${info.lat},${info.lon}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal melacak IP: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.kbbi' || cmd === '.kamus') {
+    const lang: 'id' | 'en' =
+      restParts[0]?.toLowerCase() === 'en' && restParts.length > 1 ? 'en' : 'id';
+    const word =
+      lang === 'en'
+        ? rawText.replace(/^\.(kbbi|kamus)\s+en\s+/i, '').trim()
+        : rawText.replace(/^\.(kbbi|kamus)\b/i, '').trim();
+    if (!word) {
+      await sendText(
+        waJid,
+        'Format:\n• *.kbbi <kata Indonesia>*\n• *.kamus en <english word>*',
+      );
+      return 'failed';
+    }
+    try {
+      const def = await fetchDictionaryDefinition(word, lang);
+      await sendButtons(waJid, {
+        title: `KAMUS · ${def.word.toUpperCase()}`,
+        body: [
+          `┌─❖ ${def.word}${def.phonetic ? ` (${def.phonetic})` : ''}`,
+          ...def.definitions.map((d, i) => `│ ${i + 1}. ${d}`),
+          `│ 📚 Sumber: ${def.source}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Kata tidak ditemukan: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.github' || cmd === '.gh') {
+    const query = rawText.replace(/^\.(github|gh)\b/i, '').trim();
+    try {
+      const gh = await fetchGithubInfo(query);
+      await sendButtons(waJid, {
+        title: `GITHUB ${gh.kind.toUpperCase()}`,
+        body: [
+          `┌─❖ *${gh.title}*`,
+          `│ 📝 ${gh.description.slice(0, 300)}`,
+          ...gh.lines,
+          `│ 🔗 ${gh.url}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengambil info GitHub: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.npm') {
+    const pkg = rawText.replace(/^\.npm\b/i, '').trim();
+    try {
+      const info = await fetchNpmPackage(pkg);
+      await sendButtons(waJid, {
+        title: `NPM PACKAGE · ${info.name}`,
+        body: [
+          '┌─❖ INFORMASI PAKET NPM',
+          `│ 📦 Nama     : *${info.name}*`,
+          `│ 🏷️ Versi    : v${info.version}`,
+          `│ 📜 Lisensi  : ${info.license}`,
+          `│ ⬇️ Download : ${info.weeklyDownloads !== null ? `${info.weeklyDownloads.toLocaleString('id-ID')}/minggu` : '-'}`,
+          `│ 🔗 Deps     : ${info.depsCount} paket`,
+          `│ 📝 Deskripsi: ${info.description.slice(0, 300)}`,
+          `│ 🌐 Link     : ${info.homepage}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal cek npm: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.webmeta' || cmd === '.preview') {
+    const targetUrl = restParts[0] || extractUrls(quotedText || '')[0] || '';
+    if (!targetUrl) {
+      await sendText(waJid, 'Format: *.webmeta <url>*\nContoh: *.webmeta https://github.com*');
+      return 'failed';
+    }
+    try {
+      const meta = await fetchWebpageMetadata(targetUrl);
+      const thumb = meta.ogImage ? await fetchSafeImageBuffer(meta.ogImage) : undefined;
+      await sendButtons(waJid, {
+        title: 'WEB PREVIEW & METADATA',
+        imageBuffer: thumb,
+        body: [
+          '┌─❖ HASIL INSPEKSI LINK',
+          `│ 🌐 URL     : ${meta.finalUrl}`,
+          `│ 📶 Status  : HTTP ${meta.status}`,
+          `│ 🏷️ Judul   : *${meta.title.slice(0, 200)}*`,
+          `│ 📝 Deskripsi: ${meta.description.slice(0, 400)}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membaca metadata web: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.jwt') {
+    const resolvedJwt = await resolveTextOrRepliedFile(rawText.replace(/^\.jwt\b/i, ''), 32_000);
+    if (resolvedJwt.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedJwt.binaryRejected}`);
+      return 'failed';
+    }
+    const token = resolvedJwt.text;
+    if (!token) {
+      await sendText(waJid, 'Format: *.jwt <token>* (atau reply token JWT / file teks).');
+      return 'failed';
+    }
+    try {
+      const dec = decodeJwtToken(token);
+      await sendText(
+        waJid,
+        [
+          '🔐 *JWT DECODER*',
+          `⏳ Status: *${dec.expiryStatus}*`,
+          '',
+          '*Header:*',
+          '```json',
+          JSON.stringify(dec.header, null, 2).slice(0, 800),
+          '```',
+          '*Payload:*',
+          '```json',
+          JSON.stringify(dec.payload, null, 2).slice(0, 2200),
+          '```',
+        ].join('\n'),
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal decode JWT: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.epoch' || cmd === '.waktu') {
+    const arg = rawText.replace(/^\.(epoch|waktu)\b/i, '').trim();
+    try {
+      const res = convertEpochTimestamp(arg);
+      await sendButtons(waJid, {
+        title: 'KONVERTER WAKTU & UNIX EPOCH',
+        body: [
+          '┌─❖ DETAIL WAKTU',
+          `│ ⏱️ Unix (detik) : \`${res.unixSec}\``,
+          `│ ⏱️ Unix (ms)    : \`${res.unixMs}\``,
+          `│ 🌐 ISO 8601     : \`${res.iso}\``,
+          `│ 🇮🇩 WIB          : ${res.wib}`,
+          `│ 🇮🇩 WITA         : ${res.wita}`,
+          `│ 🇮🇩 WIT          : ${res.wit}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.epoch now', text: 'Waktu Sekarang' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Error waktu: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.color' || cmd === '.warna') {
+    const colorArg = rawText.replace(/^\.(color|warna)\b/i, '').trim() || 'random';
+    try {
+      const swatch = await renderColorSwatchPng(colorArg);
+      const caption = [
+        '🎨 *BAXDEV COLOR PICKER*',
+        `• HEX : *${swatch.hex}*`,
+        `• RGB : \`${swatch.rgb}\``,
+        `• HSL : \`${swatch.hsl}\``,
+        `• Komplementer : *${swatch.complementaryHex}*`,
+      ].join('\n');
+      if (sendImage) {
+        await sendImage(waJid, swatch.png, caption);
+      } else {
+        await sendDocument(waJid, swatch.png, `color-${swatch.hex.slice(1)}.png`, 'image/png', caption);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membuat warna: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (
+    cmd === '.invert' ||
+    cmd === '.sepia' ||
+    cmd === '.pixelate' ||
+    cmd === '.circle' ||
+    cmd === '.bulat' ||
+    cmd === '.resize'
+  ) {
+    let imgBuf: Buffer | null = getImageBuffer ? await getImageBuffer() : null;
+    if (!imgBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared && (shared.kind === 'image' || shared.kind === 'document')) imgBuf = shared.buffer;
+    }
+    if (!imgBuf) {
+      await sendText(
+        waJid,
+        `Kirim atau reply foto dengan *${cmd}*${cmd === '.resize' ? ' <lebar>x<tinggi>' : ''}.`,
+      );
+      return 'failed';
+    }
+    const op =
+      cmd === '.invert'
+        ? 'invert'
+        : cmd === '.sepia'
+          ? 'sepia'
+          : cmd === '.pixelate'
+            ? 'pixelate'
+            : cmd === '.resize'
+              ? 'resize'
+              : 'circle';
+    try {
+      const out = await applyExtraImageEffect(imgBuf, op, restParts[0]);
+      if (sendImage) {
+        await sendImage(waJid, out.buffer, `✅ *${out.label}*`);
+      } else {
+        await sendDocument(waJid, out.buffer, `edited_${op}.png`, 'image/png', `✅ ${out.label}`);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengedit gambar: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.bmi') {
+    const w = Number.parseFloat((restParts[0] || '').replace(',', '.'));
+    const h = Number.parseFloat((restParts[1] || '').replace(',', '.'));
+    try {
+      const res = calculateBmiInfo(w, h);
+      await sendButtons(waJid, {
+        title: 'KALKULATOR BMI IDEAL',
+        body: [
+          '┌─❖ HASIL PEMERIKSAAN BMI',
+          `│ ⚖️ Berat / Tinggi : ${w} kg / ${h} cm`,
+          `│ 📊 Skor BMI       : *${res.bmi}*`,
+          `│ 🏷️ Kategori       : *${res.category}*`,
+          `│ 💚 Berat Ideal    : ${res.idealMinKg} – ${res.idealMaxKg} kg`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, err instanceof Error ? err.message : 'Format: .bmi <berat_kg> <tinggi_cm>');
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.diskon') {
+    const price = Number.parseFloat((restParts[0] || '').replace(/[^\d.,]/g, '').replace(',', '.'));
+    const d1 = Number.parseFloat((restParts[1] || '').replace('%', '').replace(',', '.'));
+    const d2 = restParts[2]
+      ? Number.parseFloat(restParts[2].replace('%', '').replace(',', '.'))
+      : 0;
+    if (!Number.isFinite(price) || !Number.isFinite(d1) || price <= 0 || d1 < 0 || d1 > 100) {
+      await sendText(
+        waJid,
+        'Format: *.diskon <harga> <diskon%> [diskon_tambahan%]*\nContoh: *.diskon 250000 30 10*',
+      );
+      return 'failed';
+    }
+    const afterD1 = price * (1 - d1 / 100);
+    const finalPrice = d2 > 0 && d2 <= 100 ? afterD1 * (1 - d2 / 100) : afterD1;
+    const saved = price - finalPrice;
+    await sendButtons(waJid, {
+      title: 'KALKULATOR DISKON',
+      body: [
+        '┌─❖ RINCIAN HARGA DISKON',
+        `│ 🏷️ Harga Awal  : Rp ${Math.round(price).toLocaleString('id-ID')}`,
+        `│ ✂️ Diskon      : ${d1}%${d2 > 0 ? ` + ${d2}%` : ''}`,
+        `│ 💰 Hemat       : *Rp ${Math.round(saved).toLocaleString('id-ID')}*`,
+        `│ ✅ Harga Akhir : *Rp ${Math.round(finalPrice).toLocaleString('id-ID')}*`,
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [{ id: '.menu', text: 'Menu Utama' }],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.splitbill') {
+    const total = Number.parseFloat((restParts[0] || '').replace(/[^\d.,]/g, '').replace(',', '.'));
+    const people = Number.parseInt(restParts[1] || '0', 10);
+    const taxPct = restParts[2]
+      ? Number.parseFloat(restParts[2].replace('%', '').replace(',', '.'))
+      : 0;
+    if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(people) || people < 2) {
+      await sendText(
+        waJid,
+        'Format: *.splitbill <total_tagihan> <jumlah_orang> [pajak%]*\nContoh: *.splitbill 350000 5 11*',
+      );
+      return 'failed';
+    }
+    const grandTotal = taxPct > 0 && taxPct <= 100 ? total * (1 + taxPct / 100) : total;
+    const perPerson = Math.ceil(grandTotal / people);
+    await sendButtons(waJid, {
+      title: 'PATUNGAN / SPLIT BILL',
+      body: [
+        '┌─❖ PEMBAGIAN TAGIHAN',
+        `│ 🧾 Subtotal   : Rp ${Math.round(total).toLocaleString('id-ID')}`,
+        taxPct > 0 ? `│ 🏛️ Pajak/Tip  : ${taxPct}%` : '',
+        `│ 💵 Total Akhir: *Rp ${Math.round(grandTotal).toLocaleString('id-ID')}*`,
+        `│ 👥 Jumlah Org : ${people} orang`,
+        `│ 👉 Per Orang  : *Rp ${perPerson.toLocaleString('id-ID')}*`,
+        '└─────────────────────',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      buttons: [{ id: '.menu', text: 'Menu Utama' }],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.umur') {
+    const dateArg = restParts[0] || '';
+    if (!dateArg) {
+      await sendText(waJid, 'Format: *.umur <YYYY-MM-DD>* atau *<DD-MM-YYYY>*\nContoh: *.umur 2002-08-17*');
+      return 'failed';
+    }
+    try {
+      const res = calculateAgeInfo(dateArg);
+      await sendButtons(waJid, {
+        title: 'KALKULATOR UMUR DETAIL',
+        body: [
+          '┌─❖ INFORMASI USIA',
+          `│ 📅 Tanggal Lahir : ${res.birthDateFormatted} (${res.dayName})`,
+          `│ 🎂 Usia Sekarang : *${res.years} tahun, ${res.months} bulan, ${res.days} hari*`,
+          `│ 📆 Total Hidup   : ${res.totalDaysLived.toLocaleString('id-ID')} hari`,
+          `│ 🎉 Ultah Berikut : ${res.daysUntilNextBirthday === 0 ? 'HARI INI! Selamat Ulang Tahun! 🥳' : `${res.daysUntilNextBirthday} hari lagi`}`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, err instanceof Error ? err.message : 'Tanggal tidak valid');
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.uuid') {
+    const count = Math.min(10, Math.max(1, Number.parseInt(restParts[0] || '1', 10) || 1));
+    const list = Array.from({ length: count }, () => crypto.randomUUID());
+    await sendText(
+      waJid,
+      `🆔 *UUID v4 Generator (${count})*\n\n${list.map((u) => `\`${u}\``).join('\n')}`,
+    );
+    return 'success';
+  }
+
+  if (cmd === '.json') {
+    const resolvedJson = await resolveTextOrRepliedFile(rawText.replace(/^\.json\b/i, ''), 120_000);
+    if (resolvedJson.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedJson.binaryRejected}`);
+      return 'failed';
+    }
+    const body = resolvedJson.text;
+    if (!body) {
+      await sendText(waJid, 'Format: *.json <teks json>* (atau reply teks/file .json untuk dirapikan/validasi).');
+      return 'failed';
+    }
+    try {
+      const parsed = JSON.parse(body);
+      const pretty = JSON.stringify(parsed, null, 2);
+      await sendText(
+        waJid,
+        `✅ *JSON Valid*\n\`\`\`json\n${pretty.slice(0, 3500)}\n\`\`\``,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `❌ *JSON Tidak Valid:*\n${err instanceof Error ? err.message : 'Syntax error'}`,
+      );
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.regex') {
+    const body = rawText.replace(/^\.regex\b/i, '').trim();
+    const sepIdx = body.indexOf('|');
+    if (sepIdx <= 0) {
+      await sendText(
+        waJid,
+        'Format: *.regex <pola> | <teks uji>*\nContoh: *.regex \\d+ | Harga 25000 diskon 1000*',
+      );
+      return 'failed';
+    }
+    const patternRaw = body.slice(0, sepIdx).trim();
+    const testStr = body.slice(sepIdx + 1).trim();
+    if (patternRaw.length > 120 || testStr.length > 1500) {
+      await sendText(waJid, 'Pola atau teks uji terlalu panjang.');
+      return 'failed';
+    }
+    try {
+      const re = new RegExp(patternRaw, 'g');
+      const matches = [...testStr.matchAll(re)].slice(0, 20).map((m) => m[0]);
+      await sendButtons(waJid, {
+        title: 'REGEX TESTER (.regex)',
+        body: [
+          `🔍 Pola  : \`/${patternRaw}/g\``,
+          `📊 Cocok : *${matches.length} hasil*`,
+          matches.length > 0 ? `📋 Hasil : ${matches.map((x) => `\`${x}\``).join(', ')}` : '📋 Hasil : _(tidak ada yang cocok)_',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Regex error: ${err instanceof Error ? err.message : 'invalid pattern'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.fakta' || cmd === '.quotes') {
+    try {
+      const res = await fetchRandomFactOrQuote(cmd === '.fakta' ? 'fakta' : 'quotes');
+      const title = cmd === '.fakta' ? 'FAKTA UNIK DUNIA' : 'KATA BIJAK / QUOTES';
+      const body =
+        cmd === '.fakta'
+          ? `💡 *Tahukah Kamu?*\n\n${res.textId}`
+          : `✨ _"${res.textId}"_\n\n— *${res.author || 'Anonim'}*`;
+      await sendButtons(waJid, {
+        title,
+        body,
+        buttons: [{ id: cmd, text: cmd === '.fakta' ? 'Fakta Lainnya' : 'Quote Lainnya' }],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memuat konten: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.poll') {
+    const body = rawText.replace(/^\.poll\b/i, '').trim();
+    const parts = body
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length < 3 || parts.length > 13) {
+      await sendText(
+        waJid,
+        'Format: *.poll <pertanyaan> | <opsi1> | <opsi2> [| opsi3...]*\nContoh: *.poll Makan siang apa? | Bakso | Mie Ayam | Nasi Padang*',
+      );
+      return 'failed';
+    }
+    const [question, ...options] = parts;
+    try {
+      if (sendPoll) {
+        await sendPoll(waJid, question.slice(0, 255), options.slice(0, 12), 1);
+      } else {
+        const list = options.map((o, i) => `${i + 1}. ${o}`).join('\n');
+        await sendText(waJid, `📊 *POLLING: ${question}*\n\n${list}`);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membuat polling: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  // ====================================================================
+  // FITUR LUCU, MEME, KHODAM, RAMALAN & KREATOR KOCAK
+  // ====================================================================
+  if (cmd === '.fun' || cmd === '.hiburan' || cmd === '.lucu') {
+    await sendButtons(waJid, {
+      title: 'MENU FITUR LUCU & HIBURAN',
+      body: [
+        '┌─❖ KUMPULAN FITUR KOCAK BAXDEV',
+        '│ 🎭 *Teks & Candaan:*',
+        '│ ▸ *.jokes* — Jokes receh & tebak-tebakan bapak',
+        '│ ▸ *.gombal* `[@tag]` · *.pantun* · *.galau* · *.motivasi*',
+        '│ ▸ *.roast* `[@tag/nama]` — Roasting kocak & ramah',
+        '│ ▸ *.truth* · *.dare* · *.tod* — Truth or Dare seru di grup',
+        '│ ▸ *.hilih* / *.halah* / *.alay* / *.kocak* / *.balik* / *.emojify* `<teks>`',
+        '│',
+        '│ 🔮 *Meteran & Ramalan Absurd:*',
+        '│ ▸ *.cekkhodam* `[@tag/nama]` — Cek khodam penunggu kamu!',
+        '│ ▸ *.cekjodoh* `<nama1> & <nama2>` / `@tag1 @tag2`',
+        '│ ▸ *.cekganteng* · *.cekcantik* · *.cekbucin* · *.cekwibu*',
+        '│ ▸ *.cekgabut* · *.cekpintar* · *.cekalay* · *.ceksabar* · *.cekhoki*',
+        '│ ▸ *.apakah* `<tanya>` · *.kapankah* `<tanya>` · *.siapa* `<tanya>`',
+        '│ ▸ *.rate* `<sesuatu>` · *.gacha* — Gacha karakter kocak',
+        '│',
+        '│ 🖼️ *Meme, Hewan, Kartu & Stiker:*',
+        '│ ▸ *.meme* · *.kucing* · *.anjing* · *.waifu* · *.neko*',
+        '│ ▸ *.sertifikat* `<nama | judul>` — Cetak sertifikat parody',
+        '│ ▸ *.ktp* `<nama | kota | kerja>` — Bikin KTP Warga Gabut',
+        '│ ▸ *.tulis* `<teks>` — Tulis catatan di kertas buku',
+        '│ ▸ *.ttp* `<teks>` · *.attp* `<teks>` — Stiker teks RGB bergerak',
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [
+        { id: '.cekkhodam', text: 'Cek Khodam' },
+        { id: '.jokes', text: 'Jokes Receh' },
+        { id: '.meme', text: 'Random Meme' },
+      ],
+    });
+    return 'success';
+  }
+
+  const resolveFunTarget = (): { display: string; mentions: string[] } => {
+    const rawArg = rawText.replace(/^\.\S+\s*/, '').trim();
+    if (mentionedJids.length > 0) {
+      const bare = jidBareNumber(mentionedJids[0]);
+      const cleanExtra = rawArg.replace(/@\S+/g, '').trim();
+      return {
+        display: cleanExtra || (bare ? `@${bare}` : senderName || formatUserId(waPhone)),
+        mentions: [mentionedJids[0]],
+      };
+    }
+    if (rawArg) {
+      return { display: rawArg.slice(0, 48), mentions: [] };
+    }
+    if (quotedParticipant) {
+      const bare = jidBareNumber(quotedParticipant);
+      return {
+        display: quotedSenderName || (bare ? `@${bare}` : 'Kamu'),
+        mentions: [quotedParticipant],
+      };
+    }
+    return { display: senderName || formatUserId(waPhone), mentions: [] };
+  };
+
+  if (cmd === '.jokes' || cmd === '.joke' || cmd === '.lawak') {
+    const joke = await getRandomJoke();
+    await sendButtons(waJid, {
+      title: `JOKES RECEH (${joke.source.toUpperCase()})`,
+      body: `😂 ${joke.text}`,
+      buttons: [
+        { id: '.jokes', text: 'Jokes Lagi' },
+        { id: '.pantun', text: 'Pantun Kocak' },
+        { id: '.fun', text: 'Menu Lucu' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.gombal' || cmd === '.bucin') {
+    const arg = rawText.replace(/^\.(gombal|bucin)\b/i, '').trim();
+    const target = arg || mentionedJids.length > 0 || quotedParticipant ? resolveFunTarget() : null;
+    await sendButtons(waJid, {
+      title: 'GOMBALAN MAUT (.gombal)',
+      body: getRandomGombal(target?.display),
+      mentions: target?.mentions,
+      buttons: [
+        { id: '.gombal', text: 'Gombal Lagi' },
+        { id: '.pantun', text: 'Pantun' },
+        { id: '.galau', text: 'Mode Galau' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.pantun') {
+    await sendButtons(waJid, {
+      title: 'PANTUN JENAKA (.pantun)',
+      body: `🎋 _${getRandomPantun().split('\n').join('_\n_')}_`,
+      buttons: [
+        { id: '.pantun', text: 'Pantun Lagi' },
+        { id: '.jokes', text: 'Jokes Receh' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.roast' || cmd === '.roasting') {
+    const target = resolveFunTarget();
+    await sendButtons(waJid, {
+      title: 'ROASTING SANTAI (.roast)',
+      body: `🔥 ${getRandomRoast(target.display)}`,
+      mentions: target.mentions,
+      buttons: [
+        { id: '.roast', text: 'Roast Lagi' },
+        { id: '.gombal', text: 'Gombal Balik' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.truth' || cmd === '.dare' || cmd === '.tod') {
+    const kind: 'truth' | 'dare' =
+      cmd === '.truth'
+        ? 'truth'
+        : cmd === '.dare'
+          ? 'dare'
+          : crypto.randomInt(0, 2) === 0
+            ? 'truth'
+            : 'dare';
+    const prompt = getRandomTruthOrDare(kind);
+    await sendButtons(waJid, {
+      title: kind === 'truth' ? 'TRUTH · KEJUJURAN' : 'DARE · TANTANGAN',
+      body: `${kind === 'truth' ? '🤫 *TRUTH:*' : '⚡ *DARE:*'}\n${prompt}`,
+      buttons: [
+        { id: '.truth', text: 'Pilih Truth' },
+        { id: '.dare', text: 'Pilih Dare' },
+        { id: '.tod', text: 'Acak TOD' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.galau' || cmd === '.baper') {
+    await sendButtons(waJid, {
+      title: 'KATA GALAU (.galau)',
+      body: `🌧️ _"${getRandomGalau()}"_`,
+      buttons: [
+        { id: '.galau', text: 'Galau Lagi' },
+        { id: '.motivasi', text: 'Motivasi Kocak' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.motivasi' || cmd === '.bijak') {
+    await sendButtons(waJid, {
+      title: 'MOTIVASI ABSURD (.motivasi)',
+      body: `💡 ${getRandomMotivasiAbsurd()}`,
+      buttons: [
+        { id: '.motivasi', text: 'Motivasi Lagi' },
+        { id: '.jokes', text: 'Jokes' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (
+    cmd === '.alay' ||
+    cmd === '.halah' ||
+    cmd === '.hilih' ||
+    cmd === '.huluh' ||
+    cmd === '.heleh' ||
+    cmd === '.holoh' ||
+    cmd === '.balik' ||
+    cmd === '.reverse' ||
+    cmd === '.kocak' ||
+    cmd === '.spongebob' ||
+    cmd === '.emojify'
+  ) {
+    const inputText = rawText.replace(/^\.\S+\b/i, '').trim() || quotedText?.trim() || '';
+    if (!inputText) {
+      await sendText(waJid, `Format: *${cmd} <teks>* (atau reply pesan teks).\nContoh: *${cmd} Aku lagi gabut banget hari ini*`);
+      return 'failed';
+    }
+    let out = '';
+    if (cmd === '.alay') out = transformAlayText(inputText);
+    else if (cmd === '.hilih') out = transformHalahText(inputText, 'i');
+    else if (cmd === '.huluh') out = transformHalahText(inputText, 'u');
+    else if (cmd === '.heleh') out = transformHalahText(inputText, 'e');
+    else if (cmd === '.holoh') out = transformHalahText(inputText, 'o');
+    else if (cmd === '.halah') {
+      const first = restParts[0]?.toLowerCase() || '';
+      if (['a', 'i', 'u', 'e', 'o'].includes(first) && restParts.length > 1) {
+        out = transformHalahText(inputText.slice(first.length).trim(), first);
+      } else {
+        out = transformHalahText(inputText, 'i');
+      }
+    } else if (cmd === '.balik' || cmd === '.reverse') out = transformReverseText(inputText);
+    else if (cmd === '.kocak' || cmd === '.spongebob') out = transformSpongebobText(inputText);
+    else out = transformEmojifyText(inputText);
+
+    await sendText(waJid, out);
+    return 'success';
+  }
+
+  if (cmd === '.khodam' || cmd === '.cekkhodam') {
+    const target = resolveFunTarget();
+    const res = checkKhodam(target.display);
+    await sendButtons(waJid, {
+      title: 'CEK KHODAM HARIAN (.cekkhodam)',
+      body: [
+        '┌─❖ TERAWANGAN KHODAM',
+        `│ 👤 Nama    : *${res.name}*`,
+        `│ 👻 Khodam  : *${res.khodam}*`,
+        `│ ✨ Elemen  : ${res.element}`,
+        `│ ⚡ Power   : ${res.power}%`,
+        `│ 💬 Sifat   : _${res.desc}_`,
+        '└─────────────────────',
+      ].join('\n'),
+      mentions: target.mentions,
+      buttons: [
+        { id: '.cekkhodam', text: 'Cek Lagi' },
+        { id: '.gacha', text: 'Gacha Karakter' },
+        { id: '.fun', text: 'Menu Lucu' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.cekjodoh' || cmd === '.jodoh') {
+    const body = rawText.replace(/^\.(cekjodoh|jodoh)\b/i, '').trim();
+    let name1 = '';
+    let name2 = '';
+    const mentions: string[] = [];
+
+    if (mentionedJids.length >= 2) {
+      mentions.push(mentionedJids[0], mentionedJids[1]);
+      name1 = `@${jidBareNumber(mentionedJids[0]) || 'Dia1'}`;
+      name2 = `@${jidBareNumber(mentionedJids[1]) || 'Dia2'}`;
+    } else if (mentionedJids.length === 1) {
+      mentions.push(mentionedJids[0]);
+      name1 = senderName || formatUserId(waPhone);
+      name2 = `@${jidBareNumber(mentionedJids[0]) || 'Dia'}`;
+    } else if (body.includes('&') || body.includes('|') || /\bdan\b/i.test(body)) {
+      const split = body.split(/&|\||\bdan\b/i).map((s) => s.trim()).filter(Boolean);
+      name1 = split[0] || senderName || formatUserId(waPhone);
+      name2 = split[1] || '';
+    } else if (body && quotedParticipant) {
+      mentions.push(quotedParticipant);
+      name1 = body;
+      name2 = quotedSenderName || `@${jidBareNumber(quotedParticipant)}`;
+    } else if (body) {
+      name1 = senderName || formatUserId(waPhone);
+      name2 = body;
+    }
+
+    if (!name1 || !name2) {
+      await sendText(
+        waJid,
+        'Format: *.cekjodoh <nama1> & <nama2>* atau *.cekjodoh @tag1 @tag2*\nContoh: *.cekjodoh Budi & Siti*',
+      );
+      return 'failed';
+    }
+
+    const res = checkJodoh(name1, name2);
+    await sendButtons(waJid, {
+      title: 'RAMALAN JODOH (.cekjodoh)',
+      body: [
+        '┌─❖ HASIL KECOCOKAN CINTA',
+        `│ 💞 Pasangan : *${res.name1}* ❤️ *${res.name2}*`,
+        `│ 📊 Skor     : *${res.percent}%* [${res.bar}]`,
+        `│ 🏷️ Status   : *${res.status}*`,
+        `│ 💬 Saran    : _${res.advice}_`,
+        '└─────────────────────',
+      ].join('\n'),
+      mentions,
+      buttons: [
+        { id: '.gombal', text: 'Kasih Gombal' },
+        { id: '.fun', text: 'Menu Lucu' },
+      ],
+    });
+    return 'success';
+  }
+
+  const METER_CMD_MAP: Record<string, TraitMeterKind> = {
+    '.cekganteng': 'ganteng',
+    '.cekcantik': 'cantik',
+    '.cekbucin': 'bucin',
+    '.cekwibu': 'wibu',
+    '.cekgabut': 'gabut',
+    '.cekpintar': 'pintar',
+    '.cekalay': 'alay',
+    '.ceksabar': 'sabar',
+    '.cekhoki': 'hoki',
+  };
+  if (METER_CMD_MAP[cmd]) {
+    const kind = METER_CMD_MAP[cmd];
+    const target = resolveFunTarget();
+    const res = checkTraitMeter(kind, target.display);
+    await sendButtons(waJid, {
+      title: `${res.label.toUpperCase()} (${cmd})`,
+      body: [
+        `┌─❖ RADAR ${res.label.toUpperCase()}`,
+        `│ 👤 Target : *${res.name}*`,
+        `│ ${res.emoji} Skor   : *${res.percent}%* [${res.bar}]`,
+        `│ 💬 Vonis  : _${res.verdict}_`,
+        '└─────────────────────',
+      ].join('\n'),
+      mentions: target.mentions,
+      buttons: [
+        { id: '.cekkhodam', text: 'Cek Khodam' },
+        { id: '.fun', text: 'Menu Lucu' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.kapankah' || cmd === '.kapan' || cmd === '.apakah') {
+    const q = rawText.replace(/^\.(kapankah|kapan|apakah)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!q) {
+      await sendText(
+        waJid,
+        cmd === '.apakah'
+          ? 'Contoh: *.apakah hari ini aku bakal dapet rezeki?*'
+          : 'Contoh: *.kapankah aku bisa beli rumah?*',
+      );
+      return 'failed';
+    }
+    const ans = cmd === '.apakah' ? answerApakah(q) : answerKapankah(q);
+    await sendText(waJid, ans);
+    return 'success';
+  }
+
+  if (cmd === '.siapa' || cmd === '.siapakah') {
+    const q = rawText.replace(/^\.(siapa|siapakah)\b/i, '').trim() || 'paling keren hari ini?';
+    if (isGroup && getGroupMetadata) {
+      try {
+        const meta = await getGroupMetadata();
+        if (meta && meta.participants.length > 0) {
+          const picked = meta.participants[crypto.randomInt(0, meta.participants.length)];
+          const bare = jidBareNumber(picked.phoneNumber || picked.id);
+          const tag = bare ? `@${bare}` : picked.displayName || 'Member Terpilih';
+          await sendButtons(waJid, {
+            title: 'DETEKTOR GRUP (.siapa)',
+            body: `🔎 *Pertanyaan:* ${q}\n🎯 *Menurut radar bot, yang paling cocok adalah:* ${tag}! 😂`,
+            mentions: [picked.id],
+            buttons: [{ id: `${cmd} ${q}`, text: 'Putar Ulang' }],
+          });
+          return 'success';
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    const candidates = [senderName || formatUserId(waPhone), 'Tetangga Sebelah', 'Admin Grup', 'Tukang Bakso', 'Dia yang di hatimu'];
+    await sendText(
+      waJid,
+      `🔎 *Pertanyaan:* ${q}\n🎯 *Jawabannya adalah:* *${candidates[crypto.randomInt(0, candidates.length)]}*! 😂`,
+    );
+    return 'success';
+  }
+
+  if (cmd === '.rate' || cmd === '.nilai') {
+    const subj = rawText.replace(/^\.(rate|nilai)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!subj) {
+      await sendText(waJid, 'Format: *.rate <hal/nama/makanan>*\nContoh: *.rate Indomie Goreng jam 2 pagi*');
+      return 'failed';
+    }
+    const res = rateAnything(subj);
+    await sendText(
+      waJid,
+      `📝 *Penilaian untuk:* *${subj}*\n${res.stars} (*${res.score}/100*)\n💬 _${res.comment}_`,
+    );
+    return 'success';
+  }
+
+  if (cmd === '.gacha' || cmd === '.karakter') {
+    const card = gachaCharacter();
+    await sendButtons(waJid, {
+      title: 'GACHA KARAKTER KOCAK (.gacha)',
+      body: [
+        '┌─❖ HASIL TARIKAN GACHA',
+        `│ Rarity    : *${card.rarity}*`,
+        `│ Karakter  : *${card.title}*`,
+        `│ Role      : ${card.role}`,
+        `│ Jurus     : ${card.power}`,
+        `│ Kelemahan : ${card.weakness}`,
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [
+        { id: '.gacha', text: 'Gacha Lagi' },
+        { id: '.cekkhodam', text: 'Cek Khodam' },
+        { id: '.fun', text: 'Menu Lucu' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.meme' || cmd === '.memelucu') {
+    const waitKey = await sendText(waJid, '😂 Mencari meme lucu...').catch(() => null);
+    try {
+      const meme = await fetchRandomMeme();
+      const cap = `😂 *${meme.title}*${meme.isFallback ? '' : `\n📌 r/${meme.subreddit}`}`;
+      if (sendImage) {
+        await sendImage(waJid, meme.imageBuffer, cap);
+      } else {
+        await sendText(waJid, cap, meme.imageBuffer);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memuat meme: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.kucing' || cmd === '.cat' || cmd === '.anjing' || cmd === '.dog') {
+    const kind = cmd === '.anjing' || cmd === '.dog' ? 'anjing' : 'kucing';
+    try {
+      const res = await fetchRandomAnimalPhoto(kind);
+      if (sendImage) {
+        await sendImage(waJid, res.buffer, res.caption);
+      } else {
+        await sendText(waJid, res.caption, res.buffer);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengambil foto ${kind}: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.waifu' || cmd === '.neko') {
+    const kind = cmd === '.neko' ? 'neko' : 'waifu';
+    try {
+      const res = await fetchRandomAnimeSfw(kind);
+      if (sendImage) {
+        await sendImage(waJid, res.buffer, res.caption);
+      } else {
+        await sendText(waJid, res.caption, res.buffer);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengambil gambar ${kind}: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.tulis' || cmd === '.nulis') {
+    const resolvedTulis = await resolveTextOrRepliedFile(rawText.replace(/^\.(tulis|nulis)\b/i, ''), 16_000);
+    if (resolvedTulis.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedTulis.binaryRejected}`);
+      return 'failed';
+    }
+    const textBody = resolvedTulis.text;
+    if (!textBody) {
+      await sendText(waJid, 'Format: *.tulis <teks catatan>* (atau reply pesan/file .txt).\nContoh: *.tulis Jangan lupa bahagia hari ini!*');
+      return 'failed';
+    }
+    try {
+      const png = await renderTulisBukuPng(textBody);
+      if (sendImage) {
+        await sendImage(waJid, png, '📓 Selesai ditulis di buku catatan!');
+      } else {
+        await sendText(waJid, '📓 Selesai ditulis di buku catatan!', png);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membuat gambar buku tulis: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.sertifikat') {
+    const body = rawText.replace(/^\.sertifikat\b/i, '').trim() || quotedText?.trim() || '';
+    if (!body) {
+      await sendText(
+        waJid,
+        'Format: *.sertifikat <nama> | [gelar lucu] | [alasan]*\nContoh: *.sertifikat Budi | Juara 1 Tidur Siang | Karena bisa tidur 12 jam nonstop*',
+      );
+      return 'failed';
+    }
+    const parts = body.split('|').map((s) => s.trim()).filter(Boolean);
+    const name = parts[0] || senderName || 'Warga Santai';
+    const title = parts[1];
+    const reason = parts[2];
+    try {
+      const png = await renderSertifikatLucuPng(name, title, reason);
+      if (sendImage) {
+        await sendImage(waJid, png, `🏆 Sertifikat resmi untuk *${name}*!`);
+      } else {
+        await sendText(waJid, `🏆 Sertifikat resmi untuk *${name}*!`, png);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mencetak sertifikat: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.ktp') {
+    const body = rawText.replace(/^\.ktp\b/i, '').trim() || quotedText?.trim() || '';
+    const parts = body.split('|').map((s) => s.trim());
+    const nama = parts[0] || senderName || formatUserId(waPhone);
+    try {
+      const png = await renderKtpGabutPng({
+        nama,
+        kota: parts[1] || undefined,
+        pekerjaan: parts[2] || undefined,
+        status: parts[3] || undefined,
+        hobi: parts[4] || undefined,
+      });
+      if (sendImage) {
+        await sendImage(
+          waJid,
+          png,
+          `🪪 *KTP Gabut* untuk *${nama}*\nTip custom: *.ktp Nama | Kota | Profesi | Status | Keahlian*`,
+        );
+      } else {
+        await sendText(waJid, `🪪 KTP Gabut untuk *${nama}*`, png);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membuat KTP Gabut: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.ttp' || cmd === '.attp') {
+    const textBody = rawText.replace(/^\.(ttp|attp)\b/i, '').trim() || quotedText?.trim() || '';
+    if (!textBody) {
+      await sendText(
+        waJid,
+        `Format: *${cmd} <teks pendek>*\nContoh: *${cmd} Halo Bestie!*`,
+      );
+      return 'failed';
+    }
+    if (!sendSticker) {
+      await sendText(waJid, `Fitur stiker ${cmd} belum didukung di sesi ini.`);
+      return 'failed';
+    }
+    try {
+      if (cmd === '.attp') {
+        const webp = await createAttpStickerBuffer(textBody);
+        await sendSticker(waJid, webp, true);
+      } else {
+        const webp = await createTtpStickerBuffer(textBody);
+        await sendSticker(waJid, webp, false);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membuat stiker ${cmd}: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    }
+  }
+
+  if (
+    cmd === '.ssweb' ||
+    cmd === '.ss' ||
+    cmd === '.ssmobile' ||
+    cmd === '.ssfull' ||
+    cmd === '.ssvid' ||
+    cmd === '.ssmp4'
+  ) {
+    const inlineSsArg = rawText.replace(/^\.[a-z0-9_-]+\b/i, '').trim();
+    const resolvedSs = await resolveTextOrRepliedFile(inlineSsArg, 16_000);
+    const argText = resolvedSs.binaryRejected ? '' : resolvedSs.text;
+    const tokens = argText.split(/\s+/).filter(Boolean);
+
+    let mode: SsWebMode =
+      cmd === '.ssmobile'
+        ? 'mobile'
+        : cmd === '.ssfull'
+          ? 'full'
+          : cmd === '.ssvid' || cmd === '.ssmp4'
+            ? 'mp4'
+            : 'desktop';
+
+    let targetUrl = '';
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      if (low === 'mobile' || low === '--mobile' || low === 'hp') {
+        mode = 'mobile';
+      } else if (low === 'full' || low === '--full' || low === 'fullpage') {
+        mode = 'full';
+      } else if (low === 'mp4' || low === '--mp4' || low === 'video' || low === 'vid') {
+        mode = 'mp4';
+      } else if (low === 'desktop' || low === '--desktop' || low === 'pc') {
+        mode = 'desktop';
+      } else if (!targetUrl) {
+        targetUrl = tok;
+      }
+    }
+
+    if (!targetUrl) {
+      await sendButtons(waJid, {
+        title: 'SCREENSHOT WEBSITE & VIDEO WEB',
+        body: [
+          'Tangkap tampilan website apapun dalam resolusi HD — mode Desktop, Mobile, Full Page, atau Video Scroll MP4!',
+          '',
+          '📌 *Cara Pakai:*',
+          '• *.ssweb https://google.com* (Screenshot Desktop)',
+          '• *.ssmobile https://tiktok.com* (Tampilan HP)',
+          '• *.ssfull https://wikipedia.org* (Screenshot Halaman Penuh)',
+          '• *.ssvid https://github.com* / *.ssweb github.com mp4* (Video Scroll MP4)',
+        ].join('\n'),
+        buttons: [
+          { id: '.ssweb https://github.com', text: 'Tes SS Desktop' },
+          { id: '.ssmobile https://wikipedia.org', text: 'Tes SS Mobile' },
+          { id: '.ssvid https://github.com', text: 'Tes Video MP4' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(
+      waJid,
+      mode === 'mp4'
+        ? `🎬 Sedang merekam video scroll halaman *${targetUrl}* menjadi MP4...`
+        : `📸 Sedang mengambil screenshot web *${targetUrl}* (${mode})...`,
+    );
+
+    try {
+      const res = await captureWebsiteMedia(targetUrl, mode);
+      const caption = [
+        res.kind === 'mp4' ? '🎬 *SS WEB VIDEO (MP4)*' : '📸 *SCREENSHOT WEBSITE*',
+        `🌐 Judul : *${res.title.slice(0, 90)}*`,
+        `🔗 URL   : ${res.finalUrl}`,
+        `📐 Mode  : ${res.mode.toUpperCase()} (${res.width}×${res.height}) · ⏱️ ${(res.elapsedMs / 1000).toFixed(1)}s`,
+      ].join('\n');
+
+      if (res.kind === 'mp4') {
+        if (sendVideo) {
+          await sendVideo(waJid, res.buffer, caption);
+        } else {
+          await sendText(waJid, caption);
+        }
+      } else if (sendImage) {
+        await sendImage(waJid, res.buffer, caption);
+      } else {
+        await sendText(waJid, caption, res.buffer);
+      }
+      store.addLog('INFO', 'BOT_SSWEB', `[${platformLabel}] Captured ${res.mode} (${res.kind}) ${res.finalUrl} in ${res.elapsedMs}ms`);
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `❌ Gagal screenshot web: ${err instanceof Error ? err.message : 'URL gagal diakses'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (
+    cmd === '.renderjs' ||
+    cmd === '.remotion' ||
+    cmd === '.remotionimg' ||
+    cmd === '.remotionmp4' ||
+    cmd === '.runjs' ||
+    cmd === '.jsimg' ||
+    cmd === '.jsmp4' ||
+    cmd === '.html2img' ||
+    cmd === '.html2mp4' ||
+    cmd === '.web2img' ||
+    cmd === '.web2mp4'
+  ) {
+    let bodyAfterCmd = rawText.replace(/^\.[a-z0-9_-]+\b/i, '').trim();
+
+    let format: RenderJsFormat =
+      cmd === '.jsimg' || cmd === '.html2img' || cmd === '.web2img' || cmd === '.remotionimg'
+        ? 'img'
+        : cmd === '.jsmp4' || cmd === '.html2mp4' || cmd === '.web2mp4' || cmd === '.remotionmp4'
+          ? 'mp4'
+          : 'auto';
+
+    let width: number | undefined;
+    let height: number | undefined;
+    let durationSec: number | undefined;
+
+    // Parse optional leading mode/size flags e.g. ".renderjs mp4 5s ..." or ".renderjs --16:9 ..."
+    for (let pass = 0; pass < 4; pass += 1) {
+      const mFlag = bodyAfterCmd.match(/^(?:--)?(img|png|jpg|mp4|video|16:9|9:16|1:1|([1-9]|10)s)\b\s*/i);
+      if (!mFlag) break;
+      const tok = mFlag[1].toLowerCase();
+      if (tok === 'img' || tok === 'png' || tok === 'jpg') {
+        format = 'img';
+      } else if (tok === 'mp4' || tok === 'video') {
+        format = 'mp4';
+      } else if (tok === '16:9') {
+        width = 960;
+        height = 540;
+      } else if (tok === '9:16') {
+        width = 540;
+        height = 960;
+      } else if (tok === '1:1') {
+        width = 720;
+        height = 720;
+      } else if (tok.endsWith('s')) {
+        durationSec = Math.max(1, Math.min(10, Number.parseInt(tok, 10) || 4));
+        format = 'mp4';
+      }
+      bodyAfterCmd = bodyAfterCmd.slice(mFlag[0].length);
+    }
+
+    // Support demo preset: ".renderjs demo galaxy"
+    const demoMatch = bodyAfterCmd.match(/^demo(?:\s+([a-z0-9_-]+))?$/i);
+    if (demoMatch) {
+      const demoKey = (demoMatch[1] || 'galaxy').toLowerCase();
+      const demo = RENDER_JS_DEMOS[demoKey];
+      if (!demo) {
+        await sendText(
+          waJid,
+          `Demo *${demoKey}* tidak ditemukan.\nPilihan demo: ${Object.keys(RENDER_JS_DEMOS).map((k) => `\`${k}\``).join(', ')}`,
+        );
+        return 'failed';
+      }
+      bodyAfterCmd = demo.code;
+      if (format === 'auto') format = demo.format;
+    }
+
+    // Prioritize replied/attached code file (.js/.html/.svg/.txt) over quoted caption text
+    const resolvedRender = await resolveTextOrRepliedFile(bodyAfterCmd, 100_000);
+    if (resolvedRender.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedRender.binaryRejected}`);
+      return 'failed';
+    }
+    let codeInput = resolvedRender.text;
+
+    // Strip markdown code fences if user pasted ```js ... ```
+    const fenceMatch = codeInput.match(/^```[a-z0-9_-]*[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n)?```$/i);
+    if (fenceMatch) {
+      codeInput = fenceMatch[1].trim();
+    }
+
+    if (!codeInput) {
+      await sendButtons(waJid, {
+        title: 'BAXDEV RENDER JS, REMOTION & HTML ENGINE',
+        body: [
+          'Jalankan & render kode *Remotion (React/TSX) / JavaScript / Canvas 2D / HTML+CSS* menjadi *Gambar PNG* atau *Video MP4*!',
+          '',
+          '📌 *Cara Pakai:*',
+          '• *.renderjs <kode>* / *.remotion <kode>* — Auto pilih PNG atau MP4',
+          '• *.jsimg <kode>* / *.html2img <html/js>* — Paksa output Gambar PNG',
+          '• *.jsmp4 [5s] <kode>* / *.remotionmp4* — Paksa output Video MP4 (1–10 detik)',
+          '• Reply pesan/file *.js / .jsx / .tsx / .html* dengan *.renderjs* atau *.remotion*',
+          '',
+          '🎬 *Support Remotion API:* `AbsoluteFill`, `useCurrentFrame`, `useVideoConfig`, `interpolate`, `interpolateColors`, `spring`, `Easing`, `Sequence`, `Series`, `Loop`, `Freeze`, `Composition`, `Still`, `registerRoot`, `Img`',
+          '🎨 *Variabel Canvas siap pakai:* `canvas`, `ctx`, `W`, `H`, serta `function draw(t, frame, ctx)`!',
+        ].join('\n'),
+        listButton: {
+          title: 'Coba Demo Render JS',
+          sections: [
+            {
+              title: 'PRESET DEMO INTERAKTIF (IMG & MP4)',
+              rows: Object.entries(RENDER_JS_DEMOS).map(([key, d]) => ({
+                id: `.renderjs demo ${key}`,
+                title: `${d.label}`,
+                description: `Jalankan demo .renderjs demo ${key} -> output ${d.format.toUpperCase()}`,
+              })),
+            },
+          ],
+        },
+        buttons: [
+          { id: '.renderjs demo remotion', text: 'Demo Remotion MP4' },
+          { id: '.renderjs demo galaxy', text: 'Demo Galaxy MP4' },
+          { id: '.renderjs demo card', text: 'Demo Card IMG' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(
+      waJid,
+      format === 'img'
+        ? '🖼️ Sedang merender kode JS/HTML menjadi gambar PNG...'
+        : '⚙️ Sedang mengeksekusi & merender kode JS/HTML (IMG / MP4)...',
+    );
+
+    try {
+      const res = await renderJsToMedia(codeInput, { format, width, height, durationSec });
+      const logsLine = res.consoleLogs.length
+        ? `\n💬 Log : _${res.consoleLogs.slice(0, 3).join(' | ').slice(0, 180)}_`
+        : '';
+      const caption = [
+        res.kind === 'mp4' ? '🎬 *RENDER JS -> VIDEO MP4*' : '🖼️ *RENDER JS -> GAMBAR PNG*',
+        `📐 Resolusi : ${res.width}×${res.height}${res.kind === 'mp4' ? ` · ${res.durationSec}s` : ''}`,
+        `⏱️ Proses   : ${(res.elapsedMs / 1000).toFixed(1)}s${logsLine}`,
+      ].join('\n');
+
+      if (res.kind === 'mp4') {
+        if (sendVideo) {
+          await sendVideo(waJid, res.buffer, caption);
+        } else {
+          await sendText(waJid, caption);
+        }
+      } else if (sendImage) {
+        await sendImage(waJid, res.buffer, caption);
+      } else {
+        await sendText(waJid, caption, res.buffer);
+      }
+      store.addLog('INFO', 'BOT_RENDERJS', `[${platformLabel}] Rendered ${res.kind} (${res.width}x${res.height}) for +${waPhone} in ${res.elapsedMs}ms`);
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `❌ Gagal merender JS: ${err instanceof Error ? err.message : 'error eksekusi'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.codeimg' || cmd === '.carbon') {
+    const resolvedCode = await resolveTextOrRepliedFile(rawText.replace(/^\.(codeimg|carbon)\b/i, ''), 60_000);
+    if (resolvedCode.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedCode.binaryRejected}`);
+      return 'failed';
+    }
+    let rawCode = resolvedCode.text;
+    let docTitle = resolvedCode.fileName || 'snippet.ts';
+    const fenceMatch = rawCode.match(/^```([a-zA-Z0-9_-]*)[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n)?```$/);
+    if (fenceMatch) {
+      if (fenceMatch[1] && !resolvedCode.fileName) docTitle = `snippet.${fenceMatch[1]}`;
+      rawCode = fenceMatch[2].trim();
+    }
+
+    if (!rawCode) {
+      await sendText(
+        waJid,
+        'Format: *.codeimg <kode>* (atau reply teks/file kode dengan *.codeimg*).\nContoh: *.codeimg console.log("Halo BaxDev!");*',
+      );
+      return 'failed';
+    }
+
+    const waitKey = await sendText(waJid, '💻 Sedang membuat gambar kartu kode...');
+    try {
+      const pngBuffer = await renderCodeCardImage(rawCode, docTitle);
+      if (sendImage) {
+        await sendImage(waJid, pngBuffer, `💻 *CODE SNIPPET* · _${docTitle}_`);
+      } else {
+        await sendText(waJid, `💻 *CODE SNIPPET* · _${docTitle}_`, pngBuffer);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `❌ Gagal membuat gambar kode: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.readweb' || cmd === '.scrape') {
+    const resolvedRead = await resolveTextOrRepliedFile(rawText.replace(/^\.(readweb|scrape)\b/i, ''), 16_000);
+    const targetUrl = resolvedRead.binaryRejected ? '' : resolvedRead.text;
+    if (!targetUrl) {
+      await sendText(waJid, 'Format: *.readweb <url>*\nContoh: *.readweb https://wikipedia.org/wiki/Indonesia*');
+      return 'failed';
+    }
+    const waitKey = await sendText(waJid, `🔎 Membaca isi halaman *${targetUrl}*...`);
+    try {
+      const res = await readWebPageContent(targetUrl);
+      const body = [
+        `🌐 *${res.title.slice(0, 120)}*`,
+        `🔗 ${res.finalUrl}`,
+        res.description ? `📝 _${res.description.slice(0, 220)}_` : '',
+        `🔗 Total link di halaman: ${res.linksCount} · ⏱️ ${(res.elapsedMs / 1000).toFixed(1)}s`,
+        '',
+        res.textContent || '(Halaman tidak memiliki teks yang dapat dibaca)',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      await sendText(waJid, body.slice(0, 3900));
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `❌ Gagal membaca web: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.whois' || cmd === '.rdap') {
+    const domainArg = rawText.replace(/^\.(whois|rdap)\b/i, '').trim();
+    if (!domainArg) {
+      await sendText(waJid, 'Format: *.whois <domain>*\nContoh: *.whois google.com*');
+      return 'failed';
+    }
+    const waitKey = await sendText(waJid, `🔍 Mengecek data WHOIS untuk *${domainArg}*...`);
+    try {
+      const info = await lookupWhoisDomain(domainArg);
+      await sendButtons(waJid, {
+        title: `WHOIS DOMAIN · ${info.domain.toUpperCase()}`,
+        body: [
+          `🌐 Domain     : *${info.domain}*`,
+          `🏢 Registrar  : ${info.registrar}`,
+          `📅 Dibuat     : ${info.createdAt}`,
+          `🔄 Diperbarui : ${info.updatedAt}`,
+          `⏳ Kadaluarsa : ${info.expiresAt}`,
+          `🛡️ Status     : ${info.status.join(', ') || '-'}`,
+          `🧭 NameServer : ${info.nameservers.join(', ') || '-'}`,
+        ].join('\n'),
+        buttons: [
+          { id: `.ssweb https://${info.domain}`, text: 'Screenshot Web' },
+          { id: `.cekweb ${info.domain}`, text: 'Cek DNS' },
+        ],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `❌ Gagal cek WHOIS: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.web2pdf' || cmd === '.pdfweb') {
+    const resolvedPdfUrl = await resolveTextOrRepliedFile(rawText.replace(/^\.(web2pdf|pdfweb)\b/i, ''), 16_000);
+    const targetUrl = resolvedPdfUrl.binaryRejected ? '' : resolvedPdfUrl.text;
+    if (!targetUrl) {
+      await sendText(waJid, 'Format: *.web2pdf <url>*\nContoh: *.web2pdf https://wikipedia.org/wiki/Indonesia*');
+      return 'failed';
+    }
+    const waitKey = await sendText(waJid, `📄 Mengonversi halaman *${targetUrl}* ke PDF A4...`);
+    try {
+      const res = await renderWebPageToPdf(targetUrl);
+      const safeName = `${res.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'webpage'}.pdf`;
+      await sendDocument(
+        waJid,
+        res.buffer,
+        safeName,
+        'application/pdf',
+        `📄 *WEB TO PDF*\n🌐 *${res.title.slice(0, 90)}*\n🔗 ${res.finalUrl}\n⏱️ ${(res.elapsedMs / 1000).toFixed(1)}s`,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `❌ Gagal mengonversi web ke PDF: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.html2pdf') {
+    const resolvedHtmlPdf = await resolveTextOrRepliedFile(rawText.replace(/^\.html2pdf\b/i, ''), 80_000);
+    if (resolvedHtmlPdf.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedHtmlPdf.binaryRejected}`);
+      return 'failed';
+    }
+    let rawContent = resolvedHtmlPdf.text;
+    const fenceMatch = rawContent.match(/^```[a-z0-9_-]*[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n)?```$/i);
+    if (fenceMatch) rawContent = fenceMatch[1].trim();
+
+    if (!rawContent) {
+      await sendText(
+        waJid,
+        'Format: *.html2pdf <kode html atau teks>* (atau reply teks/file .html).\nContoh: *.html2pdf <h1>Laporan BaxDev</h1><p>Siap cetak PDF!</p>*',
+      );
+      return 'failed';
+    }
+    const waitKey = await sendText(waJid, '📄 Membuat dokumen PDF A4...');
+    try {
+      const res = await renderHtmlToPdf(rawContent);
+      await sendDocument(
+        waJid,
+        res.buffer,
+        `baxdev-${Date.now()}.pdf`,
+        'application/pdf',
+        `📄 *HTML / TEKS TO PDF* · ⏱️ ${(res.elapsedMs / 1000).toFixed(1)}s`,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `❌ Gagal membuat PDF: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
     }
   }
 

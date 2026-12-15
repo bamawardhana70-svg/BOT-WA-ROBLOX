@@ -165,6 +165,12 @@ export interface VipUserRecord {
   createdAt: string;
 }
 
+export interface BotAdminRecord {
+  waPhone: string;
+  addedBy: string;
+  createdAt: string;
+}
+
 export interface DailyQuotaUsage {
   date: string;
   count: number;
@@ -217,6 +223,7 @@ export interface ServerStorageStatus {
   counts: {
     usersWithApiKey: number;
     vipUsers: number;
+    adminUsers?: number;
     bannedPhones: number;
     baileysAuthKeys: number;
     baileysCredsSaved: boolean;
