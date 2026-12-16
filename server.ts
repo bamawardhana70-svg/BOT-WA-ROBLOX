@@ -328,6 +328,46 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  app.post('/api/limits/add', requireAdminAuth, (req, res) => {
+    try {
+      const rawPhones = req.body?.phones ?? req.body?.waPhone;
+      const phoneList: string[] = Array.isArray(rawPhones)
+        ? rawPhones.map((v: unknown) => String(v))
+        : String(rawPhones || '')
+            .split(/[\s,;]+/)
+            .filter(Boolean);
+      const amount = Number.parseInt(String(req.body?.amount ?? '0'), 10);
+      const result = store.addBonusLimitBatch(phoneList, amount, 100);
+      store.addLog(
+        'INFO',
+        'OWNER_QUOTA',
+        `Dashboard added +${amount} bonus limit to ${result.updated.length} user(s)`,
+      );
+      res.json({ ok: true, ...result, bonusLimits: store.listBonusLimits() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to add bonus limit' });
+    }
+  });
+
+  app.delete('/api/limits/:waPhone', requireAdminAuth, (req, res) => {
+    try {
+      const waPhone = String(req.params.waPhone || '').replace(/\D/g, '');
+      const amountRaw = req.query.amount !== undefined ? Number.parseInt(String(req.query.amount), 10) : undefined;
+      const result = store.removeBonusLimit(
+        waPhone,
+        amountRaw !== undefined && Number.isFinite(amountRaw) ? amountRaw : undefined,
+      );
+      if (!result.removed) {
+        res.status(404).json({ error: 'Bonus limit not found for this user' });
+        return;
+      }
+      store.addLog('INFO', 'OWNER_QUOTA', `Dashboard updated bonus limit for ${waPhone} -> ${result.remainingBonus}`);
+      res.json({ ok: true, ...result, bonusLimits: store.listBonusLimits() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to remove bonus limit' });
+    }
+  });
+
   // WhatsApp Pairing Code & Connection Controls (NO QR CODE)
   app.post(
     '/api/whatsapp/connect',
@@ -902,6 +942,23 @@ async function startServer(): Promise<void> {
       telegram: store.getTelegramSessionInfo(),
       storage: store.getServerStorageStatus(),
     });
+  });
+
+  app.patch('/api/antispam', requireAdminAuth, (req, res) => {
+    const body = req.body || {};
+    const next = store.updateAntiSpamConfig({
+      ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+      ...(body.maxCommands !== undefined ? { maxCommands: Number(body.maxCommands) } : {}),
+      ...(body.windowSec !== undefined ? { windowSec: Number(body.windowSec) } : {}),
+      ...(body.cooldownSec !== undefined ? { cooldownSec: Number(body.cooldownSec) } : {}),
+      ...(body.delayMs !== undefined ? { delayMs: Number(body.delayMs) } : {}),
+    });
+    store.addLog(
+      'INFO',
+      'ANTI_SPAM',
+      `Dashboard updated anti-spam (${next.enabled ? 'ON' : 'OFF'}, ${next.maxCommands}/${next.windowSec}s, cooldown=${next.cooldownSec}s, delay=${next.delayMs}ms)`,
+    );
+    res.json({ ok: true, antiSpam: next });
   });
 
   app.get('/api/prayer/cities', requireAdminAuth, async (req, res) => {

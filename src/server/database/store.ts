@@ -13,7 +13,9 @@ import {
 } from '../security/encryption.js';
 import { firestoreMirror } from './firestoreMirror.js';
 import type {
+  AntiSpamConfig,
   AppSettings,
+  BonusLimitRecord,
   BotAdminRecord,
   BotLogEntry,
   BotMode,
@@ -31,6 +33,14 @@ import type {
   WhatsappSessionInfo,
   WhatsappUserRecord,
 } from '../types.js';
+
+export const DEFAULT_ANTI_SPAM_CONFIG: AntiSpamConfig = {
+  enabled: true,
+  maxCommands: 3,
+  windowSec: 8,
+  cooldownSec: 15,
+  delayMs: 1800,
+};
 
 export const OWNER_PHONE = '6283172657811';
 
@@ -73,6 +83,8 @@ interface PersistedVault {
   adminUsers?: Record<string, BotAdminRecord>;
   bannedPhones: string[];
   dailyUsage: Record<string, DailyQuotaUsage>;
+  bonusLimits?: Record<string, number>;
+  antiSpam?: AntiSpamConfig;
   queues: UploadQueueItem[];
   history: UploadHistoryItem[];
   library: MusicLibraryItem[];
@@ -103,6 +115,8 @@ function createDefaultVault(): PersistedVault {
     adminUsers: {},
     bannedPhones: [],
     dailyUsage: {},
+    bonusLimits: {},
+    antiSpam: { ...DEFAULT_ANTI_SPAM_CONFIG },
     queues: [],
     history: [],
     library: [],
@@ -200,6 +214,12 @@ class BaxdevStore {
       adminUsers: parsed.adminUsers && typeof parsed.adminUsers === 'object' ? parsed.adminUsers : {},
       bannedPhones: Array.isArray(parsed.bannedPhones) ? parsed.bannedPhones : [],
       dailyUsage: parsed.dailyUsage && typeof parsed.dailyUsage === 'object' ? parsed.dailyUsage : {},
+      bonusLimits:
+        parsed.bonusLimits && typeof parsed.bonusLimits === 'object' ? parsed.bonusLimits : {},
+      antiSpam:
+        parsed.antiSpam && typeof parsed.antiSpam === 'object'
+          ? { ...DEFAULT_ANTI_SPAM_CONFIG, ...parsed.antiSpam }
+          : { ...DEFAULT_ANTI_SPAM_CONFIG },
       queues: Array.isArray(parsed.queues) ? parsed.queues : [],
       history: Array.isArray(parsed.history) ? parsed.history : [],
       library: Array.isArray(parsed.library) ? parsed.library : [],
@@ -661,6 +681,8 @@ class BaxdevStore {
       v: 1,
       baileysAuth: this.getCompactBaileysAuth(),
       dailyUsage: this.vault.dailyUsage,
+      bonusLimits: this.vault.bonusLimits || {},
+      antiSpam: this.getAntiSpamConfig(),
       adminUsers: this.vault.adminUsers || {},
       providerSecrets: this.vault.providerSecrets || {},
       telegramGroups: this.vault.telegramGroups || {},
@@ -695,6 +717,8 @@ class BaxdevStore {
     const parsed = JSON.parse(jsonStr) as {
       baileysAuth?: Record<string, string>;
       dailyUsage?: Record<string, DailyQuotaUsage>;
+      bonusLimits?: Record<string, number>;
+      antiSpam?: Partial<AntiSpamConfig>;
       adminUsers?: Record<string, BotAdminRecord>;
       providerSecrets?: PersistedVault['providerSecrets'];
       telegramGroups?: Record<string, TelegramKnownGroup>;
@@ -735,6 +759,24 @@ class BaxdevStore {
           restored += 1;
         }
       }
+    }
+    if (parsed.bonusLimits && typeof parsed.bonusLimits === 'object') {
+      this.vault.bonusLimits = this.vault.bonusLimits || {};
+      for (const [k, v] of Object.entries(parsed.bonusLimits)) {
+        const clean = normalizeWaPhone(k);
+        const amount = Math.max(0, Math.trunc(Number(v) || 0));
+        if (clean && amount > 0 && !this.vault.bonusLimits[clean]) {
+          this.vault.bonusLimits[clean] = amount;
+          restored += 1;
+        }
+      }
+    }
+    if (parsed.antiSpam && typeof parsed.antiSpam === 'object') {
+      this.vault.antiSpam = {
+        ...DEFAULT_ANTI_SPAM_CONFIG,
+        ...(this.vault.antiSpam || {}),
+        ...parsed.antiSpam,
+      };
     }
     if (parsed.adminUsers && typeof parsed.adminUsers === 'object') {
       this.vault.adminUsers = this.vault.adminUsers || {};
@@ -842,6 +884,8 @@ class BaxdevStore {
       adminUsers: this.vault.adminUsers || {},
       bannedPhones: this.vault.bannedPhones,
       dailyUsage: this.vault.dailyUsage,
+      bonusLimits: this.vault.bonusLimits || {},
+      antiSpam: this.getAntiSpamConfig(),
       queues: this.vault.queues.slice(0, 150),
       history: this.vault.history.slice(0, 300),
       library: this.vault.library.slice(0, 300),
@@ -917,6 +961,24 @@ class BaxdevStore {
           count += 1;
         }
       }
+    }
+    if (parsed.bonusLimits && typeof parsed.bonusLimits === 'object') {
+      this.vault.bonusLimits = this.vault.bonusLimits || {};
+      for (const [k, v] of Object.entries(parsed.bonusLimits)) {
+        const clean = normalizeWaPhone(k);
+        const amount = Math.max(0, Math.trunc(Number(v) || 0));
+        if (clean && amount > 0 && !this.vault.bonusLimits[clean]) {
+          this.vault.bonusLimits[clean] = amount;
+          count += 1;
+        }
+      }
+    }
+    if (parsed.antiSpam && typeof parsed.antiSpam === 'object') {
+      this.vault.antiSpam = {
+        ...DEFAULT_ANTI_SPAM_CONFIG,
+        ...(this.vault.antiSpam || {}),
+        ...parsed.antiSpam,
+      };
     }
     if (parsed.adminUsers && typeof parsed.adminUsers === 'object') {
       this.vault.adminUsers = this.vault.adminUsers || {};
@@ -1644,6 +1706,8 @@ class BaxdevStore {
     unlimited: boolean;
     used: number;
     limit: number;
+    dailyRemaining: number;
+    bonusRemaining: number;
     remaining: number;
     date: string;
   } {
@@ -1655,13 +1719,19 @@ class BaxdevStore {
     const date = getJakartaDateKey();
     const rec = this.vault.dailyUsage[clean];
     const used = rec && rec.date === date ? rec.count : 0;
-    const remaining = unlimited ? Number.POSITIVE_INFINITY : Math.max(0, limit - used);
+    const dailyRemaining = unlimited ? Number.POSITIVE_INFINITY : Math.max(0, limit - used);
+    const bonusRemaining = unlimited
+      ? 0
+      : Math.max(0, Math.trunc(Number(this.vault.bonusLimits?.[clean] || 0)));
+    const remaining = unlimited ? Number.POSITIVE_INFINITY : dailyRemaining + bonusRemaining;
     return {
       isOwner: owner,
       isVip: vip,
       unlimited,
       used,
       limit,
+      dailyRemaining,
+      bonusRemaining,
       remaining,
       date,
     };
@@ -1675,6 +1745,8 @@ class BaxdevStore {
       unlimited: boolean;
       used: number;
       limit: number;
+      dailyRemaining: number;
+      bonusRemaining: number;
       remaining: number;
       date: string;
     };
@@ -1684,14 +1756,30 @@ class BaxdevStore {
     if (status.unlimited) {
       return { allowed: true, status };
     }
-    if (status.used + count > status.limit) {
+    if (count > status.remaining) {
       return { allowed: false, status };
     }
-    const nextUsed = status.used + count;
+
+    const useFromDaily = Math.min(count, status.dailyRemaining);
+    const useFromBonus = Math.max(0, count - useFromDaily);
+    const nextUsed = status.used + useFromDaily;
     this.vault.dailyUsage[clean] = {
       date: status.date,
       count: nextUsed,
     };
+
+    let nextBonus = status.bonusRemaining;
+    if (useFromBonus > 0) {
+      this.vault.bonusLimits = this.vault.bonusLimits || {};
+      nextBonus = Math.max(0, status.bonusRemaining - useFromBonus);
+      if (nextBonus > 0) {
+        this.vault.bonusLimits[clean] = nextBonus;
+      } else {
+        delete this.vault.bonusLimits[clean];
+      }
+    }
+
+    const nextDailyRemaining = Math.max(0, status.limit - nextUsed);
     this.persistNow();
     firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
     return {
@@ -1699,7 +1787,9 @@ class BaxdevStore {
       status: {
         ...status,
         used: nextUsed,
-        remaining: Math.max(0, status.limit - nextUsed),
+        dailyRemaining: nextDailyRemaining,
+        bonusRemaining: nextBonus,
+        remaining: nextDailyRemaining + nextBonus,
       },
     };
   }
@@ -1722,6 +1812,144 @@ class BaxdevStore {
     delete this.vault.dailyUsage[clean];
     this.persistNow();
     firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+  }
+
+  public addBonusLimit(waPhone: string, amount: number): { waPhone: string; added: number; totalBonus: number } {
+    const clean = normalizeWaPhone(waPhone);
+    if (!clean || clean.length < 6) {
+      throw new Error('Nomor WhatsApp / ID target tidak valid.');
+    }
+    const delta = Math.trunc(Number(amount));
+    if (!Number.isFinite(delta) || delta < 1 || delta > 10000) {
+      throw new Error('Jumlah limit harus berupa angka 1 - 10000.');
+    }
+    this.vault.bonusLimits = this.vault.bonusLimits || {};
+    const current = Math.max(0, Math.trunc(Number(this.vault.bonusLimits[clean] || 0)));
+    const totalBonus = Math.min(100000, current + delta);
+    this.vault.bonusLimits[clean] = totalBonus;
+    this.persistNow();
+    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+    this.broadcast('state', this.getDashboardSnapshot());
+    return { waPhone: clean, added: delta, totalBonus };
+  }
+
+  public addBonusLimitBatch(
+    rawPhones: string[],
+    amount: number,
+    maxBatch = 100,
+  ): {
+    updated: Array<{ waPhone: string; added: number; totalBonus: number }>;
+    invalid: string[];
+    skippedOverflow: number;
+  } {
+    const delta = Math.trunc(Number(amount));
+    if (!Number.isFinite(delta) || delta < 1 || delta > 10000) {
+      throw new Error('Jumlah limit harus berupa angka 1 - 10000.');
+    }
+    const cap = Math.min(100, Math.max(1, Math.trunc(maxBatch)));
+    const uniqueClean = new Set<string>();
+    const invalid: string[] = [];
+
+    for (const raw of rawPhones) {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) continue;
+      const clean = normalizeWaPhone(trimmed);
+      if (!clean || clean.length < 6 || clean.length > 20) {
+        invalid.push(trimmed);
+        continue;
+      }
+      uniqueClean.add(clean);
+    }
+
+    const allValid = Array.from(uniqueClean);
+    const skippedOverflow = Math.max(0, allValid.length - cap);
+    const targetPhones = allValid.slice(0, cap);
+    if (targetPhones.length === 0) {
+      throw new Error('Tidak ada nomor / ID valid untuk ditambahkan limit.');
+    }
+
+    this.vault.bonusLimits = this.vault.bonusLimits || {};
+    const updated: Array<{ waPhone: string; added: number; totalBonus: number }> = [];
+    for (const clean of targetPhones) {
+      const current = Math.max(0, Math.trunc(Number(this.vault.bonusLimits[clean] || 0)));
+      const totalBonus = Math.min(100000, current + delta);
+      this.vault.bonusLimits[clean] = totalBonus;
+      updated.push({ waPhone: clean, added: delta, totalBonus });
+    }
+
+    this.persistNow();
+    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+    this.broadcast('state', this.getDashboardSnapshot());
+    return { updated, invalid, skippedOverflow };
+  }
+
+  public removeBonusLimit(waPhone: string, amount?: number): { waPhone: string; remainingBonus: number; removed: boolean } {
+    const clean = normalizeWaPhone(waPhone);
+    if (!clean) {
+      throw new Error('Nomor target tidak valid.');
+    }
+    this.vault.bonusLimits = this.vault.bonusLimits || {};
+    const current = Math.max(0, Math.trunc(Number(this.vault.bonusLimits[clean] || 0)));
+    if (current <= 0) {
+      return { waPhone: clean, remainingBonus: 0, removed: false };
+    }
+    const delta = amount !== undefined ? Math.trunc(Number(amount)) : current;
+    const remainingBonus = !Number.isFinite(delta) || delta <= 0 || delta >= current ? 0 : current - delta;
+    if (remainingBonus > 0) {
+      this.vault.bonusLimits[clean] = remainingBonus;
+    } else {
+      delete this.vault.bonusLimits[clean];
+    }
+    this.persistNow();
+    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+    this.broadcast('state', this.getDashboardSnapshot());
+    return { waPhone: clean, remainingBonus, removed: true };
+  }
+
+  public listBonusLimits(): BonusLimitRecord[] {
+    return Object.entries(this.vault.bonusLimits || {})
+      .map(([waPhone, bonus]) => ({ waPhone, bonus: Math.max(0, Math.trunc(Number(bonus) || 0)) }))
+      .filter((entry) => entry.bonus > 0)
+      .sort((a, b) => b.bonus - a.bonus);
+  }
+
+  public getAntiSpamConfig(): AntiSpamConfig {
+    const raw = this.vault.antiSpam || DEFAULT_ANTI_SPAM_CONFIG;
+    return {
+      enabled: raw.enabled !== false,
+      maxCommands: Math.min(20, Math.max(2, Math.trunc(Number(raw.maxCommands) || DEFAULT_ANTI_SPAM_CONFIG.maxCommands))),
+      windowSec: Math.min(60, Math.max(3, Math.trunc(Number(raw.windowSec) || DEFAULT_ANTI_SPAM_CONFIG.windowSec))),
+      cooldownSec: Math.min(300, Math.max(5, Math.trunc(Number(raw.cooldownSec) || DEFAULT_ANTI_SPAM_CONFIG.cooldownSec))),
+      delayMs: Math.min(10000, Math.max(300, Math.trunc(Number(raw.delayMs) || DEFAULT_ANTI_SPAM_CONFIG.delayMs))),
+    };
+  }
+
+  public updateAntiSpamConfig(patch: Partial<AntiSpamConfig>): AntiSpamConfig {
+    const current = this.getAntiSpamConfig();
+    const next: AntiSpamConfig = {
+      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
+      maxCommands:
+        typeof patch.maxCommands === 'number' && Number.isFinite(patch.maxCommands)
+          ? Math.min(20, Math.max(2, Math.trunc(patch.maxCommands)))
+          : current.maxCommands,
+      windowSec:
+        typeof patch.windowSec === 'number' && Number.isFinite(patch.windowSec)
+          ? Math.min(60, Math.max(3, Math.trunc(patch.windowSec)))
+          : current.windowSec,
+      cooldownSec:
+        typeof patch.cooldownSec === 'number' && Number.isFinite(patch.cooldownSec)
+          ? Math.min(300, Math.max(5, Math.trunc(patch.cooldownSec)))
+          : current.cooldownSec,
+      delayMs:
+        typeof patch.delayMs === 'number' && Number.isFinite(patch.delayMs)
+          ? Math.min(10000, Math.max(300, Math.trunc(patch.delayMs)))
+          : current.delayMs,
+    };
+    this.vault.antiSpam = next;
+    this.persistNow();
+    firestoreMirror.syncVaultChunks(() => this.exportVaultStateForCloudChunks());
+    this.broadcast('state', this.getDashboardSnapshot());
+    return next;
   }
 
   public restoreFromFirebaseBackup(payload: {
@@ -1891,11 +2119,13 @@ class BaxdevStore {
       users: this.listUsers(),
       vipUsers: this.listVips(),
       adminUsers: this.listBotAdmins(),
+      bonusLimits: this.listBonusLimits(),
       bannedPhones: this.listBanned(),
       queues: this.vault.queues.slice(0, 100),
       history: this.vault.history.slice(0, 100),
       library: this.vault.library.slice(0, 100),
       settings: this.getSettings(),
+      antiSpam: this.getAntiSpamConfig(),
       logs: this.getLogs(120),
     };
   }

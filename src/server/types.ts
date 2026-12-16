@@ -176,6 +176,19 @@ export interface DailyQuotaUsage {
   count: number;
 }
 
+export interface BonusLimitRecord {
+  waPhone: string;
+  bonus: number;
+}
+
+export interface AntiSpamConfig {
+  enabled: boolean;
+  maxCommands: number;
+  windowSec: number;
+  cooldownSec: number;
+  delayMs: number;
+}
+
 export interface AppSettings {
   ownerId: string;
   maxLinksPerBatch: number;

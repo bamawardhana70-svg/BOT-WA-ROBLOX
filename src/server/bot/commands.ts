@@ -25,6 +25,7 @@ import {
   searchYoutubeMetadataCandidates,
   verifyYoutubeWorkingLinks,
 } from '../downloader/youtube.js';
+import { generateAiMesh3d } from '../media/aiMesh3d.js';
 import { enhanceImageToHd } from '../media/hd.js';
 import { buildFotoLivePayload, type FotoLivePayload } from '../media/fotolive.js';
 import {
@@ -47,7 +48,13 @@ import {
   stickerToPngBuffer,
   videoHasAudio,
 } from '../media/sticker.js';
-import { cancelUserQueue, enqueueUploadBatch } from '../queue/worker.js';
+import {
+  cancelUserQueue,
+  enqueueUploadBatch,
+  getActiveBatchProgressForUser,
+  subscribeBatchProgress,
+  type BatchProgressSnapshot,
+} from '../queue/worker.js';
 import {
   fetchPrayerScheduleForDate,
   formatDailyScheduleMessage,
@@ -120,6 +127,16 @@ import {
   synthesizeTtsMp3,
   traceShortLink,
 } from '../tools/utilities.js';
+import {
+  createLiveTempMail,
+  fetchNokosInboxMessages,
+  fetchTempMailInbox,
+  gachaLiveNokos,
+  generateGmailAliases,
+  generateTempIdentityKit,
+  getLastNokosForUser,
+  getLastTempMailForUser,
+} from '../tools/tempAccountGacha.js';
 import {
   claimDailyCoins,
   createSuitDuel,
@@ -298,6 +315,7 @@ export type SendWaAudio = (
   opts?: BotSendOptions,
 ) => Promise<WaMessageKeyLike | null | void>;
 export type DeleteWaMessage = (key?: WaMessageKeyLike | null) => Promise<boolean>;
+export type EditWaMessage = (key: WaMessageKeyLike, text: string) => Promise<boolean>;
 export type GetWaImageBuffer = () => Promise<Buffer | null>;
 export type GetWaVideoBuffer = () => Promise<Buffer | null>;
 export type GetWaAudioBuffer = () => Promise<Buffer | null>;
@@ -370,7 +388,12 @@ export const OWNER_COMMANDS = new Set([
   '.deladmin',
   '.listadmin',
   '.setlimit',
+  '.addlimit',
+  '.dellimit',
+  '.removelimit',
+  '.hapuslimit',
   '.resetlimit',
+  '.antispam',
   '.ban',
   '.unban',
   '.listban',
@@ -818,6 +841,228 @@ export function formatBatchResultMessage(results: UploadQueueItem[]): string {
   return joined;
 }
 
+function formatWibClockTime(): string {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(11, 19);
+  }
+}
+
+function renderProgressBar(percent: number, width = 16): string {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  const filled = Math.round((clamped / 100) * width);
+  const empty = Math.max(0, width - filled);
+  return `[${'█'.repeat(filled)}${'░'.repeat(empty)}]`;
+}
+
+function formatQueueStageProgress(status: UploadQueueItem['status']): {
+  label: string;
+  pct: number;
+} {
+  switch (status) {
+    case 'DOWNLOADING':
+      return { label: 'Unduh', pct: 25 };
+    case 'PROCESSING SPEED':
+      return { label: 'FFmpeg', pct: 55 };
+    case 'UPLOADING':
+      return { label: 'Upload', pct: 80 };
+    case 'ROBLOX PROCESSING':
+      return { label: 'Roblox', pct: 92 };
+    case 'SUCCESS':
+      return { label: 'Selesai', pct: 100 };
+    case 'FAILED':
+      return { label: 'Gagal', pct: 100 };
+    default:
+      return { label: 'Antre', pct: 0 };
+  }
+}
+
+function formatUploadBatchProgressMessage(snapshot: BatchProgressSnapshot): string {
+  const bar = renderProgressBar(snapshot.percent, 16);
+  const header = snapshot.done ? 'UPLOAD SELESAI (100%)' : 'PROSES UPLOAD AUDIO';
+  const lines: string[] = [
+    `┌─❖ ${header}`,
+    `│ Progres : ${bar} *${snapshot.percent}%*`,
+    `│ Selesai : *${snapshot.completed}/${snapshot.total}* lagu`,
+    `│ Status  : ${snapshot.successCount} sukses | ${snapshot.failedCount} gagal | ${snapshot.activeCount} proses | ${snapshot.waitingCount} antre`,
+    '└─────────────────────',
+  ];
+
+  const activeItems = snapshot.items.filter(
+    (it) =>
+      it.status === 'DOWNLOADING' ||
+      it.status === 'PROCESSING SPEED' ||
+      it.status === 'UPLOADING' ||
+      it.status === 'ROBLOX PROCESSING',
+  );
+
+  if (!snapshot.done && activeItems.length > 0) {
+    lines.push('', '*Sedang Diproses:*');
+    for (const item of activeItems.slice(0, 5)) {
+      const stage = formatQueueStageProgress(item.status);
+      const shortTitle =
+        item.title.length > 34 ? `${item.title.slice(0, 33)}…` : item.title;
+      lines.push(`- ${shortTitle} (${item.speed}) - ${stage.label} (${stage.pct}%)`);
+    }
+    if (activeItems.length > 5) {
+      lines.push(`- ... dan ${activeItems.length - 5} lagu lainnya sedang berjalan`);
+    }
+  } else if (!snapshot.done && snapshot.waitingCount > 0) {
+    lines.push('', `Menunggu giliran (${snapshot.waitingCount} lagu dalam antrean)...`);
+  }
+
+  const visibleLogs = snapshot.logs.slice(-10);
+  if (visibleLogs.length > 0) {
+    lines.push('', '*Log Proses:*');
+    for (const entry of visibleLogs) {
+      lines.push(entry);
+    }
+  }
+
+  if (!snapshot.done) {
+    lines.push('', '_Pesan ini diperbarui otomatis. Ketik .cancel untuk batalkan._');
+  }
+
+  const output = lines.join('\n');
+  return output.length > 3800 ? `${output.slice(0, 3780)}\n…` : output;
+}
+
+function formatMetadataSearchProgressMessage(params: {
+  title: string;
+  completed: number;
+  total: number;
+  logs: string[];
+}): string {
+  const { title, completed, total, logs } = params;
+  const percent = total <= 0 ? 100 : Math.min(100, Math.round((completed / total) * 100));
+  const lines: string[] = [
+    '┌─❖ MEMPROSES DAFTAR LAGU',
+    `│ ${title}`,
+    `│ Progres : ${renderProgressBar(percent, 16)} *${percent}%* (${completed}/${total})`,
+    '└─────────────────────',
+  ];
+  const visibleLogs = logs.slice(-8);
+  if (visibleLogs.length > 0) {
+    lines.push('', '*Log Proses:*');
+    for (const entry of visibleLogs) {
+      lines.push(entry);
+    }
+  }
+  const output = lines.join('\n');
+  return output.length > 3800 ? `${output.slice(0, 3780)}\n…` : output;
+}
+
+function createLiveProgressEditor(opts: {
+  sendInitial: (text: string) => Promise<WaMessageKeyLike | null | void>;
+  editMessage?: EditWaMessage;
+  minIntervalMs?: number;
+}) {
+  const minIntervalMs = opts.minIntervalMs ?? 1500;
+  let msgKey: WaMessageKeyLike | null = null;
+  let latestText = '';
+  let lastSentText = '';
+  let lastEditAt = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let chain: Promise<void> = Promise.resolve();
+  let closed = false;
+  let started = false;
+
+  const enqueueEdit = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (closed || !opts.editMessage) return;
+    chain = chain.then(async () => {
+      if (closed || !msgKey?.id || !opts.editMessage) return;
+      const targetText = latestText;
+      if (!targetText || targetText === lastSentText) return;
+      const ok = await opts.editMessage(msgKey, targetText).catch(() => false);
+      if (ok) {
+        lastSentText = targetText;
+        lastEditAt = Date.now();
+      }
+    });
+  };
+
+  const scheduleEdit = () => {
+    if (closed || !started || !msgKey?.id || !opts.editMessage) return;
+    if (!latestText || latestText === lastSentText) return;
+    const elapsed = Date.now() - lastEditAt;
+    if (elapsed >= minIntervalMs) {
+      enqueueEdit();
+    } else if (!timer) {
+      timer = setTimeout(() => {
+        timer = null;
+        enqueueEdit();
+      }, minIntervalMs - elapsed);
+    }
+  };
+
+  return {
+    start: (initialText: string): Promise<WaMessageKeyLike | null> => {
+      started = true;
+      if (!latestText) {
+        latestText = initialText;
+      }
+      const p = chain.then(async () => {
+        const textToSend = latestText || initialText;
+        const key = await opts.sendInitial(textToSend).catch(() => null);
+        if (key && key.id) {
+          msgKey = key;
+          lastSentText = textToSend;
+          lastEditAt = Date.now();
+          if (!closed && latestText && latestText !== lastSentText) {
+            scheduleEdit();
+          }
+        }
+      });
+      chain = p;
+      return p.then(() => msgKey);
+    },
+    update: (nextText: string): void => {
+      if (closed) return;
+      latestText = nextText;
+      scheduleEdit();
+    },
+    flushFinal: async (finalText?: string): Promise<WaMessageKeyLike | null> => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (finalText !== undefined) {
+        latestText = finalText;
+      }
+      await chain.catch(() => {});
+      closed = true;
+      if (msgKey?.id && opts.editMessage && latestText && latestText !== lastSentText) {
+        const ok = await opts.editMessage(msgKey, latestText).catch(() => false);
+        if (ok) {
+          lastSentText = latestText;
+          lastEditAt = Date.now();
+        }
+      }
+      return msgKey;
+    },
+    stopAndGetKey: async (): Promise<WaMessageKeyLike | null> => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      closed = true;
+      await chain.catch(() => {});
+      return msgKey;
+    },
+  };
+}
+
 function buildSpeedMenuOptions(batch: PendingBatchSession, extraNotice?: string): SendButtonsOptions {
   const maxPreviewRows = 30;
   const visibleTracks = batch.tracks.slice(0, maxPreviewRows);
@@ -836,7 +1081,7 @@ function buildSpeedMenuOptions(batch: PendingBatchSession, extraNotice?: string)
     ...trackLines,
     '└─────────────────────',
     '',
-    'Pilih speed lewat tombol di bawah, lalu tekan Konfirmasi Upload.',
+    'Pilih speed di bawah untuk langsung memulai upload, atau pilih Atur Per Lagu.',
   ];
   if (extraNotice) {
     bodyLines.push('', extraNotice.slice(0, 1800));
@@ -848,10 +1093,10 @@ function buildSpeedMenuOptions(batch: PendingBatchSession, extraNotice?: string)
     body: bodyLines.join('\n'),
     footer: 'BAXDEV MUSIC BOT',
     listButton: {
-      title: 'Pilih Speed Semua Lagu',
+      title: 'Pilih Speed (Langsung Upload)',
       sections: [
         {
-          title: 'Playback Speed (Semua Lagu)',
+          title: 'Playback Speed (Langsung Upload)',
           rows: SPEED_OPTIONS_META.map((opt) => ({
             id: opt.speed,
             title: opt.title,
@@ -861,7 +1106,7 @@ function buildSpeedMenuOptions(batch: PendingBatchSession, extraNotice?: string)
       ],
     },
     buttons: [
-      { id: 'konfirmasi', text: 'Konfirmasi Upload' },
+      { id: 'konfirmasi', text: 'Langsung Upload (1x)' },
       { id: 'atur', text: 'Atur Per Lagu' },
       { id: 'batal', text: 'Batalkan' },
     ],
@@ -924,7 +1169,9 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         : 'FREE PLAN';
   const quotaText = quota.unlimited
     ? 'Unlimited'
-    : `${quota.used}/${quota.limit} (${quota.remaining} tersisa)`;
+    : quota.bonusRemaining > 0
+      ? `${quota.used}/${quota.limit} + ${quota.bonusRemaining} bonus (${quota.remaining} tersisa)`
+      : `${quota.used}/${quota.limit} (${quota.remaining} tersisa)`;
 
   const robloxText = user
     ? `@${user.robloxUsername} (${user.robloxUserId})`
@@ -954,6 +1201,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '│ ▸ *.upload* `<link / multi judul>` — Upload musik *(VIP/Owner maks 100)*',
     '│ ▸ *.obj* `[nama]` — Upload mesh file/teks .OBJ ke Roblox',
     '│ ▸ *.img* `[decal] [nama]` — Upload foto ke Roblox',
+    '│ ▸ *.img3d* `<prompt / foto>` — Create Mesh 3D AI dari foto atau prompt',
     '│ ▸ *.mesh* `[tipis] [halus] [upload]` — Cutout 3D mesh',
     '│ ▸ *.queue* · *.cancel* — Cek / batalkan antrean',
     '╰────────────────────',
@@ -1032,6 +1280,15 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '│ ▸ *.afk* · *.infogc* · *.linkgc* · *.pushkontak* · *.tagall* · *.hidetag* · *.group*',
     '│ ▸ *.add* · *.kick* · *.promote* · *.demote* · *.ping* · *.server* · *.owner*',
     '╰────────────────────',
+    '',
+    '╭─「 *GACHA NOKOS WA, TEMP MAIL & AKUN* 」',
+    '│ ▸ *.gachanokos* / *.nokos* `[negara]` — Gacha nomor virtual (OTP publik live)',
+    '│ ▸ *.ceksms* `[nomor]` — Cek SMS & kode OTP terbaru dari nokos aktif',
+    '│ ▸ *.tempmail* / *.gachamail* — Buat email sementara aktif (inbox live)',
+    '│ ▸ *.cekmail* — Cek kotak masuk & ekstrak OTP email sementara',
+    '│ ▸ *.gmailtemp* `[email/nama]` — Generator dot-trick & alias Gmail sementara',
+    '│ ▸ *.gachaakun* / *.tempkit* — Gacha kit lengkap (Nokos + Mail + Identitas)',
+    '╰────────────────────',
   ];
 
   if (isAdmin) {
@@ -1057,7 +1314,9 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
       '│ ▸ *.broadcast* `<pesan>` — Kirim ke semua user tertaut',
       '│ ▸ *.autosholat* `<on|off|kota|tz|test>` — Pengumuman sholat otomatis',
       '│ ▸ *.addvip* `<no1,no2,...> [hari]` · *.delvip* · *.listvip* — VIP s/d 100',
-      '│ ▸ *.setlimit* `<angka>` · *.resetlimit* `<no>` — Atur kuota',
+      '│ ▸ *.addlimit* `<no/@tag/reply> <jml>` · *.dellimit* — Tambah/kurangi bonus limit',
+      '│ ▸ *.setlimit* `<angka>` · *.resetlimit* `<no>` — Atur kuota harian',
+      '│ ▸ *.antispam* `[on|off|maks detik cooldown]` — Proteksi anti-spam perintah',
       '│ ▸ *.ban* · *.unban* · *.listban* — Moderasi akses user',
       '│ ▸ *.listuser* · *.deluser* · *.clearqueue* — Kelola data',
       '│ ▸ *.mode* `<public|vip|owner>` · *.setdesc* — Konfigurasi',
@@ -1080,6 +1339,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         { id: '.obj', title: 'Upload Mesh OBJ (.obj)', description: 'Upload file atau teks Wavefront .OBJ ke Roblox Mesh' },
         { id: '.upload', title: 'Upload Musik (.upload)', description: 'Upload via link YT/TT atau judul lagu (< 7 menit)' },
         { id: '.img', title: 'Upload Image Roblox (.img)', description: 'Kirim / reply foto untuk upload Image / Decal' },
+        { id: '.img3d', title: 'AI 3D Mesh Creator (.img3d)', description: 'Buat Mesh 3D AI dari foto atau prompt teks (+ OBJ & Roblox)' },
         { id: '.mesh', title: 'Cutout 3D Mesh (.mesh)', description: 'Ekstrusi siluet gambar + OBJ / Texture / Upload' },
         { id: '.roblox', title: 'Tautkan Roblox (.roblox)', description: 'Hubungkan akun & Open Cloud API Key' },
         { id: '.robloxinfo', title: 'Profil Roblox (.robloxinfo)', description: 'Lihat profil Roblox yang tertaut' },
@@ -1199,6 +1459,17 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
       ],
     },
     {
+      title: 'GACHA NOKOS, TEMP MAIL & AKUN',
+      rows: [
+        { id: '.gachanokos', title: 'Gacha Nokos WA (.gachanokos)', description: 'Putar gacha nomor virtual publik aktif untuk terima SMS OTP' },
+        { id: '.ceksms', title: 'Cek SMS OTP (.ceksms)', description: 'Baca SMS masuk & ekstrak OTP dari nokos aktif' },
+        { id: '.tempmail', title: 'Buat Temp Mail (.tempmail)', description: 'Buat email sementara aktif dengan inbox live' },
+        { id: '.cekmail', title: 'Cek Inbox Email (.cekmail)', description: 'Baca pesan masuk & OTP di email sementara Anda' },
+        { id: '.gmailtemp', title: 'Gmail Alias / Dot-Trick (.gmailtemp)', description: 'Generate variasi dot-trick & +tag Gmail sementara' },
+        { id: '.gachaakun', title: 'Gacha Kit Lengkap (.gachaakun)', description: 'Spin Nokos + Temp Mail + Gmail Alias + Identitas lengkap' },
+      ],
+    },
+    {
       title: 'GRUP & UTILITAS',
       rows: [
         { id: '.sholat', title: 'Jadwal Sholat (.sholat)', description: 'Cek jadwal sholat hari ini & status auto pengingat' },
@@ -1250,8 +1521,11 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
           { id: '.listvip', title: 'Daftar VIP (.listvip)', description: 'Lihat semua member VIP aktif' },
           { id: '.addvip', title: 'Tambah VIP (.addvip)', description: 'Beri akses VIP unlimited ke user' },
           { id: '.delvip', title: 'Hapus VIP (.delvip)', description: 'Cabut status VIP user' },
+          { id: '.addlimit', title: 'Tambah Limit User (.addlimit)', description: 'Tambahkan bonus kuota upload ke user' },
+          { id: '.dellimit', title: 'Kurangi Limit User (.dellimit)', description: 'Kurangi / hapus bonus limit user' },
           { id: '.setlimit', title: 'Atur Limit Free (.setlimit)', description: 'Ubah batas harian user Free' },
           { id: '.resetlimit', title: 'Reset Kuota (.resetlimit)', description: 'Reset kuota harian user ke 0' },
+          { id: '.antispam', title: 'Anti-Spam Bot (.antispam)', description: 'Atur tunda & cooldown anti-spam perintah' },
           { id: '.listuser', title: 'Daftar User (.listuser)', description: 'Lihat akun Roblox tertaut' },
           { id: '.deluser', title: 'Hapus User (.deluser)', description: 'Hapus tautan user dari sistem' },
         ],
@@ -2018,7 +2292,162 @@ export async function checkAndHandleAfkPassive(params: {
   }
 }
 
-export async function handleIncomingWhatsappCommand(params: {
+interface AntiSpamUserState {
+  timestamps: number[];
+  cooldownUntil: number;
+  warnedUntil: number;
+  strikes: number;
+  lastViolationAt: number;
+  inFlight: number;
+}
+
+const antiSpamUserStates = new Map<string, AntiSpamUserState>();
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+async function guardCommandAntiSpam(params: {
+  platform: BotPlatform;
+  waPhone: string;
+  waJid: string;
+  isOwner: boolean;
+  rawText: string;
+  sendText: SendWaText;
+}): Promise<{ allowed: boolean; release?: () => void }> {
+  const { platform, waPhone, waJid, isOwner, rawText, sendText } = params;
+  if (isOwner || !rawText.startsWith('.')) {
+    return { allowed: true };
+  }
+
+  const cfg = store.getAntiSpamConfig();
+  if (!cfg.enabled) {
+    return { allowed: true };
+  }
+
+  const key = `${platform}:${waPhone}`;
+  const now = Date.now();
+  let state = antiSpamUserStates.get(key);
+  if (!state) {
+    state = {
+      timestamps: [],
+      cooldownUntil: 0,
+      warnedUntil: 0,
+      strikes: 0,
+      lastViolationAt: 0,
+      inFlight: 0,
+    };
+    antiSpamUserStates.set(key, state);
+  }
+
+  if (antiSpamUserStates.size > 2000) {
+    for (const [k, s] of antiSpamUserStates.entries()) {
+      if (s.inFlight <= 0 && now > s.cooldownUntil + 300_000 && (s.timestamps[s.timestamps.length - 1] || 0) + 300_000 < now) {
+        antiSpamUserStates.delete(k);
+      }
+    }
+  }
+
+  if (state.lastViolationAt > 0 && now - state.lastViolationAt > 300_000) {
+    state.strikes = 0;
+  }
+
+  const windowMs = cfg.windowSec * 1000;
+  state.timestamps = state.timestamps.filter((t) => now - t <= windowMs);
+
+  // If user is currently in cooldown from burst spam, delay message & send anti-spam reply at most once per cooldown window
+  if (now < state.cooldownUntil) {
+    const remainingSec = Math.max(1, Math.ceil((state.cooldownUntil - now) / 1000));
+    await sleepMs(cfg.delayMs);
+    const shouldWarn = Date.now() >= state.warnedUntil;
+    if (shouldWarn) {
+      state.warnedUntil = state.cooldownUntil;
+      await sendText(
+        waJid,
+        [
+          '⏳ *ANTI-SPAM AKTIF*',
+          'Terlalu banyak perintah dikirim beruntun dari 1 akun.',
+          `Pesan ditunda sementara — tunggu *${remainingSec} detik* lagi sebelum mengirim perintah baru.`,
+        ].join('\n'),
+      );
+    }
+    return { allowed: false };
+  }
+
+  state.timestamps.push(now);
+
+  if (state.timestamps.length > cfg.maxCommands) {
+    state.strikes = Math.min(4, state.strikes + 1);
+    state.lastViolationAt = now;
+    const cooldownDurationMs = cfg.cooldownSec * 1000 * state.strikes;
+    state.cooldownUntil = now + cooldownDurationMs;
+    state.warnedUntil = state.cooldownUntil;
+    const waitSec = Math.ceil(cooldownDurationMs / 1000);
+
+    store.addLog(
+      'WARN',
+      'ANTI_SPAM',
+      `Anti-spam triggered for ${platform}:${waPhone} (${state.timestamps.length} cmd/${cfg.windowSec}s, strike ${state.strikes}, cooldown ${waitSec}s)`,
+    );
+
+    await sleepMs(cfg.delayMs);
+    await sendText(
+      waJid,
+      [
+        '⏳ *ANTI-SPAM AKTIF*',
+        `Anda mengirim terlalu banyak perintah (${state.timestamps.length} perintah dalam ${cfg.windowSec} detik).`,
+        `Pesan Anda ditunda sementara — silakan tunggu *${waitSec} detik* sebelum mengirim perintah berikutnya.`,
+      ].join('\n'),
+    );
+    return { allowed: false };
+  }
+
+  // If the same user still has a previous command running, gently stagger/delay execution
+  if (state.inFlight > 0) {
+    await sleepMs(Math.min(cfg.delayMs, 1200));
+  }
+
+  state.inFlight += 1;
+  let released = false;
+  return {
+    allowed: true,
+    release: () => {
+      if (released) return;
+      released = true;
+      state.inFlight = Math.max(0, state.inFlight - 1);
+    },
+  };
+}
+
+export async function handleIncomingWhatsappCommand(
+  params: Parameters<typeof executeIncomingWhatsappCommand>[0],
+): Promise<CommandOutcome> {
+  const platform = params.platform || 'whatsapp';
+  const waPhone = normalizeWaPhone(params.waPhone) || params.waPhone;
+  const rawText = normalizeBotCommandText(params.text, params.botUsername);
+  if (!rawText) return 'failed';
+
+  const guard = await guardCommandAntiSpam({
+    platform,
+    waPhone,
+    waJid: params.waJid,
+    isOwner: store.isOwner(waPhone),
+    rawText,
+    sendText: params.sendText,
+  });
+
+  if (!guard.allowed) {
+    return 'failed';
+  }
+
+  try {
+    return await executeIncomingWhatsappCommand(params);
+  } finally {
+    guard.release?.();
+  }
+}
+
+async function executeIncomingWhatsappCommand(params: {
   platform?: BotPlatform;
   botUsername?: string;
   waJid: string;
@@ -2036,6 +2465,7 @@ export async function handleIncomingWhatsappCommand(params: {
   text: string;
   rawMessage?: unknown;
   deleteMessage?: DeleteWaMessage;
+  editMessage?: EditWaMessage;
   sendText: SendWaText;
   sendPlainText?: SendWaPlainText;
   sendButtons?: SendWaButtons;
@@ -2091,6 +2521,7 @@ export async function handleIncomingWhatsappCommand(params: {
     waJid,
     rawMessage,
     deleteMessage,
+    editMessage,
     sendText,
     sendPlainText,
     sendSticker,
@@ -2245,15 +2676,24 @@ export async function handleIncomingWhatsappCommand(params: {
       return 'success';
     }
 
-    if (lower === 'konfirmasi' || lower === 'confirm' || lower === 'konfirmasi upload') {
+    const startPendingBatchUpload = async (): Promise<CommandOutcome> => {
       store.clearPendingBatch(waPhone);
       await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
       if (isGroup) void deleteMessage?.().catch(() => {});
       const batchOriginMsg = originMsg;
-      let batchStartKey: WaMessageKeyLike | null | void = null;
+      const sendProgressOpts = batchOriginMsg ? { quotedOverride: batchOriginMsg } : undefined;
+      const liveEditor = createLiveProgressEditor({
+        sendInitial: (txt) =>
+          sendPlainText
+            ? sendPlainText(waJid, txt, sendProgressOpts)
+            : sendText(waJid, txt, undefined, sendProgressOpts),
+        editMessage,
+        minIntervalMs: 1500,
+      });
+      let latestSnapshot: BatchProgressSnapshot | null = null;
 
       try {
-        await enqueueUploadBatch({
+        const { batchId, items } = await enqueueUploadBatch({
           waPhone,
           waJid,
           ownerId: pending.ownerId,
@@ -2266,14 +2706,45 @@ export async function handleIncomingWhatsappCommand(params: {
             speed: t.speed,
             resolvedAudioUrl: t.resolvedAudioUrl,
           })),
+          onProgress: (snapshot) => {
+            latestSnapshot = snapshot;
+            if (snapshot.done) return;
+            liveEditor.update(formatUploadBatchProgressMessage(snapshot));
+          },
           onBatchComplete: async (results) => {
             const anySuccess = results.some((r) => r.status === 'SUCCESS');
             if (onDeferredOutcome) {
               await onDeferredOutcome(anySuccess);
             }
-            if (batchStartKey?.id) {
-              await deleteMessage?.(batchStartKey).catch(() => false);
-            }
+            const okCount = results.filter((r) => r.status === 'SUCCESS').length;
+            const failCount = results.length - okCount;
+            const finalSnapshot: BatchProgressSnapshot = latestSnapshot
+              ? {
+                  ...latestSnapshot,
+                  total: results.length,
+                  completed: results.length,
+                  successCount: okCount,
+                  failedCount: failCount,
+                  waitingCount: 0,
+                  activeCount: 0,
+                  percent: 100,
+                  done: true,
+                  items: results,
+                }
+              : {
+                  batchId,
+                  total: results.length,
+                  completed: results.length,
+                  successCount: okCount,
+                  failedCount: failCount,
+                  waitingCount: 0,
+                  activeCount: 0,
+                  percent: 100,
+                  done: true,
+                  items: results,
+                  logs: [`[${formatWibClockTime()}] Upload selesai (${okCount} sukses, ${failCount} gagal)`],
+                };
+            await liveEditor.flushFinal(formatUploadBatchProgressMessage(finalSnapshot));
             if (!store.getPendingBatch(waPhone)) {
               activeUploadOriginMessages.delete(waPhone);
             }
@@ -2288,29 +2759,28 @@ export async function handleIncomingWhatsappCommand(params: {
                   { id: '.menu', text: 'Menu Utama' },
                 ],
               },
-              batchOriginMsg ? { quotedOverride: batchOriginMsg } : undefined,
+              sendProgressOpts,
             );
           },
         });
-        batchStartKey = await sendButtons(
-          waJid,
-          {
-            title: 'UPLOAD DIMULAI',
-            body: [
-              '┌─❖ PROSES UPLOAD',
-              `│ ▸ Memulai upload ${pending.tracks.length} lagu ke Roblox Open Cloud.`,
-              '│    ↳ Gunakan tombol di bawah untuk memantau progres.',
-              '└─────────────────────',
-            ].join('\n'),
-            buttons: [
-              { id: '.queue', text: 'Cek Antrean' },
-              { id: '.cancel', text: 'Batalkan' },
-            ],
-          },
-          batchOriginMsg ? { quotedOverride: batchOriginMsg } : undefined,
-        );
+
+        const initialSnapshot: BatchProgressSnapshot = {
+          batchId,
+          total: items.length,
+          completed: 0,
+          successCount: 0,
+          failedCount: 0,
+          waitingCount: items.length,
+          activeCount: 0,
+          percent: 0,
+          done: false,
+          items,
+          logs: [`[${formatWibClockTime()}] Antrean dimulai (${items.length} lagu)`],
+        };
+        await liveEditor.start(formatUploadBatchProgressMessage(initialSnapshot));
         return 'deferred';
       } catch (err) {
+        await liveEditor.stopAndGetKey();
         activeUploadOriginMessages.delete(waPhone);
         await cleanupUploadIntermediateMessages(waPhone, deleteMessage);
         await sendText(
@@ -2321,6 +2791,10 @@ export async function handleIncomingWhatsappCommand(params: {
         );
         return 'failed';
       }
+    };
+
+    if (lower === 'konfirmasi' || lower === 'confirm' || lower === 'konfirmasi upload') {
+      return await startPendingBatchUpload();
     }
 
     const assignmentMatches = Array.from(
@@ -2334,18 +2808,7 @@ export async function handleIncomingWhatsappCommand(params: {
           pending.tracks[idx].speed = sp;
         }
       }
-      await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
-      if (isGroup) void deleteMessage?.().catch(() => {});
-      const sentKey = await sendButtons(
-        waJid,
-        buildSpeedMenuOptions(pending),
-        originMsg ? { quotedOverride: originMsg } : undefined,
-      );
-      pending.mode = 'awaiting_confirm';
-      pending.botMessageKeys = sentKey ? [sentKey] : [];
-      if (sentKey) pushUploadMessageKey(waPhone, sentKey);
-      store.setPendingBatch(waPhone, pending);
-      return 'success';
+      return await startPendingBatchUpload();
     }
 
     if (lower === 'atur' || lower === 'atur per lagu') {
@@ -2366,12 +2829,12 @@ export async function handleIncomingWhatsappCommand(params: {
 
     const globalSpeed = parseSpeedToken(rawText);
     if (globalSpeed) {
-      await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
-      if (isGroup) void deleteMessage?.().catch(() => {});
       if (pending.mode === 'select_per_track_speed') {
         const idx = pending.currentTrackIdx;
         pending.tracks[idx].speed = globalSpeed;
         if (idx + 1 < pending.tracks.length) {
+          await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
+          if (isGroup) void deleteMessage?.().catch(() => {});
           pending.currentTrackIdx = idx + 1;
           const sentKey = await sendButtons(
             waJid,
@@ -2388,31 +2851,13 @@ export async function handleIncomingWhatsappCommand(params: {
           store.setPendingBatch(waPhone, pending);
           return 'success';
         }
-        pending.mode = 'awaiting_confirm';
-        const sentKey = await sendButtons(
-          waJid,
-          buildSpeedMenuOptions(pending, 'Semua lagu telah diatur.'),
-          originMsg ? { quotedOverride: originMsg } : undefined,
-        );
-        pending.botMessageKeys = sentKey ? [sentKey] : [];
-        if (sentKey) pushUploadMessageKey(waPhone, sentKey);
-        store.setPendingBatch(waPhone, pending);
-        return 'success';
+        return await startPendingBatchUpload();
       }
 
       for (const t of pending.tracks) {
         t.speed = globalSpeed;
       }
-      pending.mode = 'awaiting_confirm';
-      const sentKey = await sendButtons(
-        waJid,
-        buildSpeedMenuOptions(pending, `Semua lagu diset ke ${globalSpeed}.`),
-        originMsg ? { quotedOverride: originMsg } : undefined,
-      );
-      pending.botMessageKeys = sentKey ? [sentKey] : [];
-      if (sentKey) pushUploadMessageKey(waPhone, sentKey);
-      store.setPendingBatch(waPhone, pending);
-      return 'success';
+      return await startPendingBatchUpload();
     }
   }
 
@@ -2473,7 +2918,11 @@ export async function handleIncomingWhatsappCommand(params: {
         `│ ${platform === 'telegram' ? 'User ID' : 'Nomor  '}: ${formatUserId(waPhone)}`,
         `│ Paket  : ${quota.isOwner ? 'OWNER' : quota.isVip ? 'VIP UNLIMITED' : 'FREE PLAN'}`,
         `│ VIP    : ${quota.isVip ? expText : 'Belum VIP'}`,
-        `│ Kuota  : ${quota.unlimited ? 'Unlimited' : `${quota.used}/${quota.limit} lagu (sisa ${quota.remaining})`}`,
+        `│ Harian : ${quota.unlimited ? 'Unlimited' : `${quota.used}/${quota.limit} terpakai (sisa ${quota.dailyRemaining})`}`,
+        ...(!quota.unlimited && quota.bonusRemaining > 0
+          ? [`│ Bonus  : +${quota.bonusRemaining} limit ekstra (tidak hangus harian)`]
+          : []),
+        `│ Total  : ${quota.unlimited ? 'Unlimited' : `${quota.remaining} upload tersisa`}`,
         `│ Reset  : 00:00 WIB (${quota.date})`,
         '└─────────────────────',
       ].join('\n'),
@@ -2905,6 +3354,276 @@ export async function handleIncomingWhatsappCommand(params: {
       return 'success';
     }
 
+    if (cmd === '.addlimit') {
+      const rawAfter = rawText.replace(/^\.addlimit\b/i, '').trim();
+      const tokens = rawAfter ? rawAfter.split(/[\s,;]+/).filter(Boolean) : [];
+      const phoneTokens: string[] = [];
+      let amountValue: number | null = null;
+
+      for (const jid of mentionedJids) {
+        const bare = jidBareNumber(jid);
+        if (bare && bare.length >= 6) {
+          phoneTokens.push(bare);
+        }
+      }
+
+      for (const tok of tokens) {
+        const stripped = tok.replace(/^@/, '').trim();
+        if (!stripped) continue;
+        const amountMatch = stripped.match(/^(?:\+|limit[:=])?(\d{1,5})$/i);
+        if (amountMatch && stripped.length <= 5) {
+          const parsedAmt = Number.parseInt(amountMatch[1], 10);
+          if (parsedAmt >= 1 && parsedAmt <= 10000) {
+            amountValue = parsedAmt;
+            continue;
+          }
+        }
+        const digits = stripped.replace(/\D/g, '');
+        if (digits.length >= 6 && digits.length <= 20) {
+          phoneTokens.push(digits);
+        } else if (!tok.startsWith('@')) {
+          phoneTokens.push(tok);
+        }
+      }
+
+      const quotedTarget = quotedParticipant ? jidBareNumber(quotedParticipant) : '';
+      if (phoneTokens.length === 0 && quotedTarget && quotedTarget.length >= 6) {
+        phoneTokens.push(quotedTarget);
+      }
+
+      if (phoneTokens.length === 0 || !amountValue) {
+        await sendButtons(waJid, {
+          title: 'TAMBAH BONUS LIMIT USER',
+          body: [
+            '┌─❖ TAMBAH BONUS LIMIT (.addlimit)',
+            '│ ▸ .addlimit <nomor/@tag/reply> <jumlah>',
+            '│    ↳ Contoh: .addlimit 6281234567890 20',
+            '│    ↳ Reply chat user: .addlimit 15',
+            '│    ↳ Batch: .addlimit 6281111,6282222 10',
+            '│ ▸ Bonus limit tidak hangus saat reset harian 00:00 WIB.',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.dellimit', text: 'Kurangi Limit' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      }
+
+      try {
+        const result = store.addBonusLimitBatch(phoneTokens, amountValue, 100);
+        store.addLog(
+          'INFO',
+          'OWNER_QUOTA',
+          `Owner +${waPhone} added +${amountValue} bonus limit to ${result.updated.length} user(s)`,
+        );
+        if (result.updated.length === 1) {
+          const entry = result.updated[0];
+          const q = store.getQuotaStatus(entry.waPhone);
+          await sendButtons(waJid, {
+            title: 'BONUS LIMIT DITAMBAHKAN',
+            body: [
+              '┌─❖ LIMIT BERHASIL DITAMBAHKAN',
+              `│ Target      : ${formatUserId(entry.waPhone)}`,
+              `│ Ditambahkan : +${entry.added} limit`,
+              `│ Total Bonus : ${entry.totalBonus} limit`,
+              `│ Sisa Kuota  : ${q.unlimited ? 'Unlimited (VIP/Owner)' : `${q.remaining} upload (${q.dailyRemaining} harian + ${q.bonusRemaining} bonus)`}`,
+              '└─────────────────────',
+            ].join('\n'),
+            buttons: [
+              { id: '.listuser', text: 'Daftar User' },
+              { id: '.menu', text: 'Menu Utama' },
+            ],
+          });
+          return 'success';
+        }
+
+        const listLines = result.updated
+          .slice(0, 20)
+          .map((u, i) => `│ ${i + 1}. ${formatUserId(u.waPhone)} (total bonus: ${u.totalBonus})`);
+        if (result.updated.length > 20) {
+          listLines.push(`│ ... dan ${result.updated.length - 20} user lainnya`);
+        }
+        await sendButtons(waJid, {
+          title: `BONUS LIMIT BATCH (+${amountValue})`,
+          body: [
+            '┌─❖ LIMIT BATCH DITAMBAHKAN',
+            `│ Target      : ${result.updated.length} user`,
+            `│ Ditambahkan : +${amountValue} limit/orang`,
+            ...listLines,
+            ...(result.invalid.length > 0 ? [`│ ⚠️ ${result.invalid.length} format tidak valid dilewati`] : []),
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.listuser', text: 'Daftar User' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          err instanceof Error ? err.message : 'Gagal menambahkan limit user.',
+        );
+        return 'failed';
+      }
+    }
+
+    if (cmd === '.dellimit' || cmd === '.removelimit' || cmd === '.hapuslimit') {
+      const rawAfter = rawText.replace(/^\.(?:dellimit|removelimit|hapuslimit)\b/i, '').trim();
+      const tokens = rawAfter ? rawAfter.split(/[\s,;]+/).filter(Boolean) : [];
+      const mentionedTarget = mentionedJids[0] ? jidBareNumber(mentionedJids[0]) : '';
+      const quotedTarget = quotedParticipant ? jidBareNumber(quotedParticipant) : '';
+      let targetPhone = '';
+      let amountToRemove: number | undefined;
+
+      for (const tok of tokens) {
+        const stripped = tok.replace(/^@/, '').trim();
+        if (!stripped) continue;
+        if (/^\d{1,5}$/.test(stripped)) {
+          const num = Number.parseInt(stripped, 10);
+          if (num >= 1 && num <= 10000) {
+            amountToRemove = num;
+            continue;
+          }
+        }
+        const digits = stripped.replace(/\D/g, '');
+        if (!targetPhone && digits.length >= 6 && digits.length <= 20) {
+          targetPhone = normalizeWaPhone(digits);
+        }
+      }
+
+      if (!targetPhone) {
+        targetPhone = normalizeWaPhone(mentionedTarget || quotedTarget || '');
+      }
+
+      if (!targetPhone) {
+        await sendButtons(waJid, {
+          title: 'KURANGI / HAPUS BONUS LIMIT',
+          body: [
+            '┌─❖ KURANGI LIMIT (.dellimit)',
+            '│ ▸ .dellimit <nomor/@tag/reply> [jumlah]',
+            '│    ↳ Hapus semua bonus: .dellimit 6281234567890',
+            '│    ↳ Kurangi sebagian: .dellimit 6281234567890 5',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [{ id: '.menu', text: 'Menu Utama' }],
+        });
+        return 'success';
+      }
+
+      const res = store.removeBonusLimit(targetPhone, amountToRemove);
+      store.addLog(
+        'INFO',
+        'OWNER_QUOTA',
+        `Owner ${amountToRemove ? `removed ${amountToRemove}` : 'cleared'} bonus limit for ${targetPhone} -> remaining=${res.remainingBonus}`,
+      );
+      await sendButtons(waJid, {
+        title: 'BONUS LIMIT DIPERBARUI',
+        body: res.removed
+          ? amountToRemove
+            ? `Bonus limit untuk ${formatUserId(res.waPhone)} dikurangi. Sisa bonus: ${res.remainingBonus}.`
+            : `Semua bonus limit untuk ${formatUserId(res.waPhone)} telah dihapus.`
+          : `User ${formatUserId(res.waPhone)} tidak memiliki bonus limit aktif.`,
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return res.removed ? 'success' : 'failed';
+    }
+
+    if (cmd === '.antispam') {
+      const arg0 = (restParts[0] || '').trim().toLowerCase();
+      if (!arg0 || arg0 === 'status') {
+        const cfg = store.getAntiSpamConfig();
+        await sendButtons(waJid, {
+          title: 'PENGATURAN ANTI-SPAM',
+          body: [
+            '┌─❖ STATUS ANTI-SPAM PERINTAH',
+            `│ Status   : ${cfg.enabled ? 'AKTIF ✅' : 'NONAKTIF ❌'}`,
+            `│ Batas    : Maks ${cfg.maxCommands} perintah per ${cfg.windowSec} detik`,
+            `│ Cooldown : ${cfg.cooldownSec} detik (naik otomatis jika spam ulang)`,
+            `│ Tunda    : ${cfg.delayMs} ms sebelum membalas anti-spam`,
+            '│',
+            '│ ▸ .antispam on / off',
+            '│ ▸ .antispam <maksCmd> <windowDetik> <cooldownDetik> [delayMs]',
+            '│    ↳ Contoh: .antispam 3 8 15 1800',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: cfg.enabled ? '.antispam off' : '.antispam on', text: cfg.enabled ? 'Matikan Anti-Spam' : 'Aktifkan Anti-Spam' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      }
+
+      if (arg0 === 'on' || arg0 === 'aktif' || arg0 === 'enable') {
+        const cfg = store.updateAntiSpamConfig({ enabled: true });
+        store.addLog('INFO', 'ANTI_SPAM', `Owner +${waPhone} enabled anti-spam`);
+        await sendButtons(waJid, {
+          title: 'ANTI-SPAM DIAKTIFKAN',
+          body: `Anti-spam aktif ✅ (maks ${cfg.maxCommands} perintah/${cfg.windowSec}s, tunda ${cfg.delayMs}ms, cooldown ${cfg.cooldownSec}s).`,
+          buttons: [
+            { id: '.antispam status', text: 'Cek Status' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      }
+
+      if (arg0 === 'off' || arg0 === 'nonaktif' || arg0 === 'disable') {
+        store.updateAntiSpamConfig({ enabled: false });
+        store.addLog('WARN', 'ANTI_SPAM', `Owner +${waPhone} disabled anti-spam`);
+        await sendButtons(waJid, {
+          title: 'ANTI-SPAM DINONAKTIFKAN',
+          body: 'Anti-spam perintah telah dimatikan ❌.',
+          buttons: [
+            { id: '.antispam on', text: 'Aktifkan Lagi' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      }
+
+      const maxCmd = Number.parseInt(restParts[0] || '', 10);
+      const winSec = Number.parseInt(restParts[1] || '', 10);
+      const cdSec = Number.parseInt(restParts[2] || '', 10);
+      const delayMs = restParts[3] ? Number.parseInt(restParts[3], 10) : undefined;
+      if (!Number.isFinite(maxCmd) || maxCmd < 2) {
+        await sendText(
+          waJid,
+          'Format: *.antispam on*, *.antispam off*, atau *.antispam <maksCmd 2-20> <windowDetik 3-60> <cooldownDetik 5-300> [delayMs]*',
+        );
+        return 'failed';
+      }
+
+      const nextCfg = store.updateAntiSpamConfig({
+        enabled: true,
+        maxCommands: maxCmd,
+        ...(Number.isFinite(winSec) ? { windowSec: winSec } : {}),
+        ...(Number.isFinite(cdSec) ? { cooldownSec: cdSec } : {}),
+        ...(typeof delayMs === 'number' && Number.isFinite(delayMs) ? { delayMs } : {}),
+      });
+      store.addLog(
+        'INFO',
+        'ANTI_SPAM',
+        `Owner updated anti-spam: max=${nextCfg.maxCommands}/${nextCfg.windowSec}s cooldown=${nextCfg.cooldownSec}s delay=${nextCfg.delayMs}ms`,
+      );
+      await sendButtons(waJid, {
+        title: 'ANTI-SPAM DIPERBARUI',
+        body: [
+          '┌─❖ KONFIGURASI ANTI-SPAM BARU',
+          `│ Status   : AKTIF ✅`,
+          `│ Batas    : ${nextCfg.maxCommands} perintah / ${nextCfg.windowSec} detik`,
+          `│ Cooldown : ${nextCfg.cooldownSec} detik`,
+          `│ Tunda    : ${nextCfg.delayMs} ms`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
     if (cmd === '.ban') {
       const targetPhone = normalizeWaPhone(restParts[0] || '');
       if (!targetPhone || targetPhone === OWNER_PHONE) {
@@ -3000,7 +3719,9 @@ export async function handleIncomingWhatsappCommand(params: {
                 ? 'ADMIN'
                 : q.isVip
                   ? 'VIP'
-                  : `${q.used}/${q.limit}`;
+                  : q.bonusRemaining > 0
+                    ? `${q.used}/${q.limit} +${q.bonusRemaining}`
+                    : `${q.used}/${q.limit}`;
             const idBadge = u.platform === 'telegram' ? `TG:${u.waPhone}` : `+${u.waPhone}`;
             return `│ ${i + 1}. ${idBadge} (@${u.robloxUsername}) [${tag}]`;
           }),
@@ -3777,7 +4498,7 @@ export async function handleIncomingWhatsappCommand(params: {
           '┌─❖ KUOTA HARIAN HABIS',
           `│ Batas Free Plan (${quota.limit} musik/hari) sudah terpakai.`,
           '│ Kuota direset otomatis pukul 00:00 WIB.',
-          `│ Hubungi Owner (+${OWNER_PHONE}) untuk upgrade VIP Unlimited.`,
+          `│ Hubungi Owner (+${OWNER_PHONE}) untuk tambah limit / upgrade VIP.`,
           '└─────────────────────',
         ].join('\n'),
         buttons: [
@@ -3829,8 +4550,8 @@ export async function handleIncomingWhatsappCommand(params: {
         body: [
           '┌─❖ KUOTA TIDAK MENCUKUPI',
           `│ Jumlah diminta : ${parsedInputs.length} lagu`,
-          `│ Sisa kuota     : ${quota.remaining}/${quota.limit} lagu hari ini`,
-          '│ Kurangi jumlah lagu/link atau hubungi Owner untuk VIP Unlimited.',
+          `│ Sisa kuota     : ${quota.remaining} lagu (${quota.dailyRemaining} harian${quota.bonusRemaining > 0 ? ` + ${quota.bonusRemaining} bonus` : ''})`,
+          '│ Kurangi jumlah lagu/link atau hubungi Owner untuk tambah limit / VIP.',
           '└─────────────────────',
         ].join('\n'),
         buttons: [
@@ -3861,17 +4582,50 @@ export async function handleIncomingWhatsappCommand(params: {
           ? `Mencari ${titleEntriesCount} lagu di YouTube (durasi di bawah 7 menit)...`
           : `Mengambil judul untuk ${urlEntriesCount} link...`;
 
-    const progressMsgKey = await sendText(waJid, progressLabel);
-    if (progressMsgKey) intermediateKeys.push(progressMsgKey);
+    const searchLogs: string[] = [
+      `[${formatWibClockTime()}] Memulai pencarian ${parsedInputs.length} lagu...`,
+    ];
+    let searchedCount = 0;
+    const searchEditor = createLiveProgressEditor({
+      sendInitial: (txt) =>
+        sendPlainText ? sendPlainText(waJid, txt) : sendText(waJid, txt),
+      editMessage,
+      minIntervalMs: 1400,
+    });
+    await searchEditor.start(
+      formatMetadataSearchProgressMessage({
+        title: progressLabel,
+        completed: 0,
+        total: parsedInputs.length,
+        logs: searchLogs,
+      }),
+    );
+
+    const pushSearchLog = (logLine: string) => {
+      searchedCount += 1;
+      searchLogs.push(`[${formatWibClockTime()}] ${logLine}`);
+      if (searchLogs.length > 12) {
+        searchLogs.splice(0, searchLogs.length - 12);
+      }
+      searchEditor.update(
+        formatMetadataSearchProgressMessage({
+          title: progressLabel,
+          completed: searchedCount,
+          total: parsedInputs.length,
+          logs: searchLogs,
+        }),
+      );
+    };
 
     const orderedResults: Array<{ draft?: PendingTrackDraft; note?: string; error?: string }> =
       new Array(parsedInputs.length);
 
-    await runWithConcurrency(parsedInputs, 16, async (entry, idx) => {
+    await runWithConcurrency(parsedInputs, 6, async (entry, idx) => {
       if (entry.kind === 'url' && entry.rawUrl) {
         const check = validatePlatformMediaUrl(entry.rawUrl);
         if (!check.valid) {
           orderedResults[idx] = { error: `${entry.rawUrl} (${check.reason})` };
+          pushSearchLog(`[GAGAL] #${idx + 1} Link ditolak: ${check.reason}`);
           return;
         }
         const draftTrack: PendingTrackDraft = {
@@ -3891,8 +4645,12 @@ export async function handleIncomingWhatsappCommand(params: {
             draftTrack.title = info.title;
             draftTrack.resolvedAudioUrl = info.audioUrl;
           }
+          const shortTitle =
+            draftTrack.title.length > 34 ? `${draftTrack.title.slice(0, 33)}…` : draftTrack.title;
+          pushSearchLog(`[OK] #${idx + 1} ${shortTitle}`);
         } catch (err) {
           draftTrack.metadataError = err instanceof Error ? err.message : 'metadata unavailable';
+          pushSearchLog(`[INFO] #${idx + 1} Metadata fallback (${draftTrack.platform})`);
         }
         orderedResults[idx] = { draft: draftTrack };
         return;
@@ -3916,10 +4674,17 @@ export async function handleIncomingWhatsappCommand(params: {
           draft: draftTrack,
           note: `• ${chosen.title} (${chosen.durationText})`,
         };
+        const shortTitle =
+          chosen.title.length > 32 ? `${chosen.title.slice(0, 31)}…` : chosen.title;
+        pushSearchLog(`[OK] #${idx + 1} ${shortTitle} (${chosen.durationText})`);
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'tidak ditemukan < 7 menit';
         orderedResults[idx] = {
-          error: `${titleQuery} (${err instanceof Error ? err.message : 'tidak ditemukan < 7 menit'})`,
+          error: `${titleQuery} (${errMsg})`,
         };
+        const shortQuery =
+          titleQuery.length > 26 ? `${titleQuery.slice(0, 25)}…` : titleQuery;
+        pushSearchLog(`[GAGAL] #${idx + 1} ${shortQuery}: ${errMsg.slice(0, 36)}`);
       }
     });
 
@@ -3933,7 +4698,9 @@ export async function handleIncomingWhatsappCommand(params: {
       }
     }
 
-    // Delete "Mengambil judul..." / "Mencari lagu..." prompt before showing Speed Selector or error
+    // Delete search progress prompt before showing Speed Selector or error
+    const searchProgressKey = await searchEditor.stopAndGetKey();
+    if (searchProgressKey) intermediateKeys.push(searchProgressKey);
     await cleanupUploadIntermediateMessages(waPhone, deleteMessage, intermediateKeys);
 
     if (validTracks.length === 0) {
@@ -3982,6 +4749,29 @@ export async function handleIncomingWhatsappCommand(params: {
   }
 
   if (cmd === '.queue') {
+    const activeSnapshot = getActiveBatchProgressForUser(waPhone);
+    if (activeSnapshot) {
+      const queueEditor = createLiveProgressEditor({
+        sendInitial: (txt) =>
+          sendPlainText ? sendPlainText(waJid, txt) : sendText(waJid, txt),
+        editMessage,
+        minIntervalMs: 1500,
+      });
+      if (!activeSnapshot.done) {
+        let unsubscribe: () => void = () => {};
+        unsubscribe = subscribeBatchProgress(activeSnapshot.batchId, (snap) => {
+          if (snap.done) {
+            unsubscribe();
+            void queueEditor.flushFinal(formatUploadBatchProgressMessage(snap));
+            return;
+          }
+          queueEditor.update(formatUploadBatchProgressMessage(snap));
+        });
+      }
+      await queueEditor.start(formatUploadBatchProgressMessage(activeSnapshot));
+      return 'success';
+    }
+
     const active = store.getActiveBatchForUser(waPhone);
     if (active.length === 0) {
       await sendButtons(waJid, {
@@ -4004,7 +4794,6 @@ export async function handleIncomingWhatsappCommand(params: {
         '└─────────────────────',
       ].join('\n'),
       buttons: [
-        { id: '.queue', text: 'Refresh' },
         { id: '.cancel', text: 'Batalkan' },
         { id: '.menu', text: 'Menu Utama' },
       ],
@@ -5055,7 +5844,7 @@ export async function handleIncomingWhatsappCommand(params: {
     }
   }
 
-  if (cmd === '.meshobj' || cmd === '.meshtexture') {
+  if (cmd === '.meshobj' || cmd === '.meshtexture' || cmd === '.meshrbx') {
     const cached = pendingMeshCache.get(waPhone);
     if (!cached || Date.now() - cached.createdAt > 15 * 60_000) {
       pendingMeshCache.delete(waPhone);
@@ -5064,7 +5853,7 @@ export async function handleIncomingWhatsappCommand(params: {
         body: [
           '┌─❖ DOWNLOAD MESH / TEXTURE',
           '│ Sesi preview tidak ditemukan atau sudah kedaluwarsa (15 menit).',
-          '│ ▸ Kirim / reply foto dengan caption: .mesh',
+          '│ ▸ Kirim / reply foto dengan .mesh atau .img3d [prompt]',
           '└─────────────────────',
         ].join('\n'),
         buttons: [{ id: '.menu', text: 'Menu Utama' }],
@@ -5078,9 +5867,21 @@ export async function handleIncomingWhatsappCommand(params: {
         cached.objBuffer,
         `${cached.safeFileBase}.obj`,
         'text/plain',
-        `Cutout Mesh (.OBJ) · ${cached.vertexCount} vertices · ${cached.triangleCount} triangles · ${cached.modeLabel}`,
+        `Mesh 3D (.OBJ) · ${cached.vertexCount} vertices · ${cached.triangleCount} triangles · ${cached.modeLabel}`,
       );
       store.addLog('INFO', 'WA_MESH_DL', `Sent ${cached.safeFileBase}.obj to +${waPhone}`);
+      return 'success';
+    }
+
+    if (cmd === '.meshrbx') {
+      await sendDocument(
+        waJid,
+        cached.robloxMeshBuffer,
+        `${cached.safeFileBase}.mesh`,
+        'application/octet-stream',
+        `Roblox FileMesh v2 (.mesh) · ${cached.vertexCount} vertices · ${cached.triangleCount} triangles`,
+      );
+      store.addLog('INFO', 'WA_MESH_RBX', `Sent ${cached.safeFileBase}.mesh to +${waPhone}`);
       return 'success';
     }
 
@@ -5276,6 +6077,141 @@ export async function handleIncomingWhatsappCommand(params: {
       await sendText(
         waJid,
         `Gagal mengonversi gambar ke mesh: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+      );
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.img3d' || cmd === '.mesh3d' || cmd === '.ai3d') {
+    const imageBuffer = getImageBuffer ? await getImageBuffer() : null;
+    const rawArgs = rawText.replace(/^\.(img3d|mesh3d|ai3d)\b/i, '').trim();
+    const argTokens = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : [];
+    const wantsUpload = argTokens.some((t) => /^(upload|rbx)$/i.test(t));
+    const wantsTipis = argTokens.some((t) => /^tipis$/i.test(t));
+    const wantsTebal = argTokens.some((t) => /^tebal$/i.test(t));
+    const cleanedTokens = argTokens.filter((t) => !/^(upload|rbx|tipis|tebal)$/i.test(t));
+    const textInput = cleanedTokens.join(' ').trim() || (quotedText || '').trim();
+
+    if ((!imageBuffer || imageBuffer.length === 0) && !textInput) {
+      await sendButtons(waJid, {
+        title: 'AI 3D MESH CREATOR (.img3d)',
+        body: [
+          '┌─❖ CREATE MESH 3D AI (FOTO / PROMPT)',
+          '│ ▸ Mode Foto   : Kirim atau reply foto dengan caption .img3d [nama]',
+          '│ ▸ Mode Prompt : .img3d <deskripsi objek 3D>',
+          '│    ↳ Contoh: .img3d pedang kristal biru futuristik',
+          '│    ↳ Contoh: .img3d helm ksatria emas cyberpunk',
+          '│ ▸ Opsi tambahan:',
+          '│    ↳ tebal / tipis : atur ketebalan volume 3D',
+          '│    ↳ upload        : langsung upload Mesh & Texture ke Roblox',
+          '│ ▸ Output: Preview 3D PNG + .OBJ + .MESH (Roblox v2) + Texture PNG',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.mesh', text: 'Cutout .mesh' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    }
+
+    const mode: 'photo' | 'prompt' = imageBuffer && imageBuffer.length > 0 ? 'photo' : 'prompt';
+    const progressMsgKey = await sendText(
+      waJid,
+      mode === 'prompt'
+        ? `[AI 3D] Membuat konsep gambar & sculpting mesh 3D untuk "${textInput.slice(0, 60)}"...`
+        : '[AI 3D] Menganalisis foto & membentuk volume mesh 3D...',
+    ).catch(() => null);
+
+    try {
+      const depthVal = wantsTipis ? 1.05 : wantsTebal ? 2.25 : 1.65;
+      const aiResult = await generateAiMesh3d({
+        mode,
+        prompt: textInput || undefined,
+        imageBuffer: imageBuffer || undefined,
+        depth: depthVal,
+        removeBg: true,
+        tolerance: 32,
+        size: 10,
+      });
+
+      const finalTitle =
+        (mode === 'photo' && cleanedTokens.length > 0
+          ? cleanedTokens.join(' ')
+          : aiResult.detectedName || textInput || `ai3d_${Date.now().toString().slice(-4)}`
+        ).slice(0, 50);
+      const safeFileBase =
+        finalTitle.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 32) || 'baxdev_ai3d';
+
+      const cachedMesh: CachedGeneratedMesh = {
+        robloxMeshBuffer: aiResult.robloxMeshBuffer,
+        objBuffer: aiResult.objBuffer,
+        mtlBuffer: aiResult.mtlBuffer,
+        texturePngBuffer: aiResult.texturePngBuffer,
+        meshName: finalTitle,
+        safeFileBase,
+        vertexCount: aiResult.vertexCount,
+        triangleCount: aiResult.triangleCount,
+        gridCols: aiResult.gridCols,
+        gridRows: aiResult.gridRows,
+        modeLabel: aiResult.modeLabel,
+        createdAt: Date.now(),
+      };
+      pendingMeshCache.set(waPhone, cachedMesh);
+
+      if (progressMsgKey?.id) {
+        void deleteMessage?.(progressMsgKey).catch(() => false);
+      }
+
+      store.addLog(
+        'INFO',
+        'AI_MESH_3D',
+        `Generated AI 3D mesh (${mode}, ${aiResult.profileUsed}, ${aiResult.triangleCount} tris) for ${formatUserId(waPhone)}`,
+      );
+
+      await sendButtons(waJid, {
+        title: 'AI 3D MESH SIAP (.img3d)',
+        subtitle: `${finalTitle} · ${aiResult.profileUsed}`,
+        imageBuffer: aiResult.previewBuffer,
+        body: [
+          '┌─❖ HASIL CREATE MESH 3D AI',
+          `│ Sumber    : ${mode === 'prompt' ? 'Text Prompt AI' : 'Foto + Sculpt 3D'}`,
+          `│ Objek     : ${finalTitle}`,
+          `│ Profil 3D : ${aiResult.aiSummary}`,
+          `│ Resolusi  : ${aiResult.gridCols}x${aiResult.gridRows}`,
+          `│ Geometri  : ${aiResult.vertexCount} vertices · ${aiResult.triangleCount} triangles`,
+          '│ ▸ File siap unduh / upload:',
+          '│   • .meshobj (Wavefront .OBJ)',
+          '│   • .meshrbx (Roblox FileMesh v2 .mesh)',
+          '│   • .meshtexture (UV Texture PNG)',
+          '│   • .meshupload (Upload langsung ke Roblox)',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.meshobj', text: 'Download OBJ' },
+          { id: '.meshtexture', text: 'Download Texture' },
+          { id: '.meshupload', text: 'Upload Roblox' },
+        ],
+      });
+
+      if (wantsUpload) {
+        const uploaded = await uploadGeneratedMeshToRoblox({
+          waJid,
+          waPhone,
+          mesh: cachedMesh,
+          sendText: (j, t, img) => sendText(j, t, img),
+          sendButtons: (j, o) => sendButtons(j, o),
+        });
+        return uploaded ? 'success' : 'failed';
+      }
+      return 'success';
+    } catch (err) {
+      if (progressMsgKey?.id) {
+        void deleteMessage?.(progressMsgKey).catch(() => false);
+      }
+      await sendText(
+        waJid,
+        `Gagal membuat mesh 3D AI: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
       );
       return 'failed';
     }
@@ -11133,6 +12069,265 @@ export async function handleIncomingWhatsappCommand(params: {
       buttons: [{ id: '.menu', text: 'Menu Utama' }],
     });
     return 'success';
+  }
+
+  if (cmd === '.gachanokos' || cmd === '.nokos' || cmd === '.gachawa') {
+    const countryFilter = restParts.join(' ').trim();
+    const waitKey = await sendText(
+      waJid,
+      `Memutar gacha nokos aktif${countryFilter ? ` (${countryFilter})` : ''}...`,
+    ).catch(() => null);
+    try {
+      const res = await gachaLiveNokos(waPhone, countryFilter);
+      const { picked, messages, totalAvailable } = res;
+      const smsLines =
+        messages.length > 0
+          ? messages.slice(0, 3).map((m, i) => {
+              const otpPart = m.otp ? ` [OTP: ${m.otp}]` : '';
+              return `│ ${i + 1}. ${m.sender}${otpPart}: ${m.text.slice(0, 90)}`;
+            })
+          : ['│ (Belum ada SMS terbaru di cache, tekan Cek SMS OTP untuk refresh)'];
+
+      await sendButtons(waJid, {
+        title: 'GACHA NOKOS VIRTUAL (.nokos)',
+        body: [
+          '┌─❖ HASIL GACHA NOMOR VIRTUAL LIVE',
+          `│ Nomor     : *${picked.displayNumber}*`,
+          `│ Negara    : ${picked.country}`,
+          `│ Provider  : ${picked.provider}`,
+          `│ Cek WA    : ${picked.waCheckUrl}`,
+          `│ Pool Aktif: ${totalAvailable} nomor tersedia`,
+          '├─────────────────────',
+          '│ Inbox SMS Terbaru:',
+          ...smsLines,
+          '├─────────────────────',
+          '│ Info: Nomor virtual publik bersifat bersama (shared inbox),',
+          '│ cocok untuk verifikasi/testing. Gunakan .ceksms untuk cek OTP baru.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.ceksms', text: 'Cek SMS OTP' },
+          { id: '.gachanokos', text: 'Gacha Nokos Lagi' },
+          { id: '.tempmail', text: 'Buat Temp Mail' },
+        ],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal gacha nokos: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.ceksms' || cmd === '.ceknokos') {
+    const rawNum = restParts.join('').replace(/\D/g, '');
+    const saved = getLastNokosForUser(waPhone);
+    const targetNumber = rawNum || saved?.number || '';
+
+    if (!targetNumber) {
+      await sendButtons(waJid, {
+        title: 'CEK INBOX SMS NOKOS (.ceksms)',
+        body: [
+          '┌─❖ BELUM ADA NOKOS AKTIF',
+          '│ Putar .gachanokos terlebih dahulu atau ketik:',
+          '│ ▸ .ceksms <nomor> (contoh: .ceksms 13322015482)',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.gachanokos', text: 'Gacha Nokos WA' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(waJid, `Mengambil inbox SMS +${targetNumber}...`).catch(() => null);
+    try {
+      const messages = await fetchNokosInboxMessages({
+        number: targetNumber,
+        provider: !rawNum && saved ? saved.provider : undefined,
+      });
+      const lines =
+        messages.length > 0
+          ? messages.slice(0, 6).map((m, idx) => {
+              const otpBadge = m.otp ? ` | OTP: *${m.otp}*` : '';
+              return `│ ${idx + 1}. [${m.sender}] (${m.time})${otpBadge}\n│    ${m.text.slice(0, 140)}`;
+            })
+          : ['│ Belum ada SMS masuk yang terbaca saat ini. Coba refresh 10-15 detik lagi.'];
+
+      await sendButtons(waJid, {
+        title: `INBOX SMS +${targetNumber}`,
+        body: [
+          `┌─❖ INBOX LIVE +${targetNumber}`,
+          ...lines,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.ceksms', text: 'Refresh SMS' },
+          { id: '.gachanokos', text: 'Gacha Nomor Baru' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengambil SMS: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.tempmail' || cmd === '.gachamail' || cmd === '.emailtemp') {
+    const waitKey = await sendText(waJid, 'Membuat inbox email sementara live...').catch(() => null);
+    try {
+      const session = await createLiveTempMail(waPhone);
+      await sendButtons(waJid, {
+        title: 'EMAIL SEMENTARA AKTIF (.tempmail)',
+        body: [
+          '┌─❖ INBOX TEMP MAIL SIAP DIPAKAI',
+          `│ Alamat   : *${session.email}*`,
+          `│ Provider : ${session.provider}`,
+          '│ Status   : Aktif menerima email & kode OTP secara live',
+          '│ Cara Cek : Tekan tombol Cek Inbox Email atau ketik .cekmail',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.cekmail', text: 'Cek Inbox Email' },
+          { id: '.tempmail', text: 'Gacha Email Baru' },
+          { id: '.gachanokos', text: 'Gacha Nokos WA' },
+        ],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membuat temp mail: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.cekmail' || cmd === '.cekemail') {
+    const session = getLastTempMailForUser(waPhone);
+    if (!session) {
+      await sendButtons(waJid, {
+        title: 'BELUM ADA TEMP MAIL AKTIF',
+        body: [
+          '┌─❖ INBOX EMAIL SEMENTARA',
+          '│ Anda belum membuat alamat email sementara pada sesi ini.',
+          '│ ▸ Ketik .tempmail untuk membuat inbox baru.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.tempmail', text: 'Buat Temp Mail' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(waJid, `Mengecek inbox ${session.email}...`).catch(() => null);
+    try {
+      const mails = await fetchTempMailInbox(session);
+      const lines =
+        mails.length > 0
+          ? mails.slice(0, 5).map((m, idx) => {
+              const otpTag = m.otp ? ` | OTP: *${m.otp}*` : '';
+              return `│ ${idx + 1}. Dari: ${m.from}${otpTag}\n│    Subjek: ${m.subject}\n│    Isi: ${m.preview.slice(0, 140)}`;
+            })
+          : ['│ Inbox masih kosong. Kirim email/OTP ke alamat di atas lalu refresh.'];
+
+      await sendButtons(waJid, {
+        title: 'INBOX TEMP MAIL LIVE',
+        body: [
+          `┌─❖ ${session.email} (${session.provider})`,
+          ...lines,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.cekmail', text: 'Refresh Inbox' },
+          { id: '.tempmail', text: 'Email Baru' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memeriksa inbox email: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.gmailtemp' || cmd === '.gmailalias') {
+    const inputBase = restParts.join(' ').trim();
+    const res = generateGmailAliases(inputBase, 8);
+    await sendButtons(waJid, {
+      title: 'GMAIL SEMENTARA / ALIAS (.gmailtemp)',
+      body: [
+        '┌─❖ VARIASI ALIAS & DOT-TRICK GMAIL',
+        `│ Base Gmail : *${res.baseEmail}*${res.isCustomBase ? '' : ' (gacha random)'}`,
+        '│ Semua variasi di bawah otomatis masuk ke inbox Gmail utama:',
+        ...res.aliases.map((a, i) => `│ ${i + 1}. ${a}`),
+        '├─────────────────────',
+        '│ Tip: Ketik .gmailtemp namaanda@gmail.com untuk pakai Gmail Anda sendiri,',
+        '│ atau ketik .tempmail untuk inbox sekali pakai tanpa akun Gmail.',
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [
+        { id: '.gmailtemp', text: 'Gacha Gmail Alias' },
+        { id: '.tempmail', text: 'Buat Temp Mail' },
+        { id: '.gachaakun', text: 'Gacha Kit Lengkap' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.gachaakun' || cmd === '.tempkit' || cmd === '.gachaotp') {
+    const waitKey = await sendText(waJid, 'Memutar gacha kit lengkap (Nokos + Temp Mail + Identitas)...').catch(() => null);
+    try {
+      const [nokosRes, mailRes] = await Promise.allSettled([
+        gachaLiveNokos(waPhone),
+        createLiveTempMail(waPhone),
+      ]);
+      const kit = generateTempIdentityKit();
+
+      const nokosLine =
+        nokosRes.status === 'fulfilled'
+          ? `${nokosRes.value.picked.displayNumber} (${nokosRes.value.picked.country} · ${nokosRes.value.picked.provider})`
+          : 'Gagal memuat server nokos (coba .gachanokos)';
+      const mailLine =
+        mailRes.status === 'fulfilled'
+          ? `${mailRes.value.email} (${mailRes.value.provider})`
+          : 'Gagal memuat temp-mail (coba .tempmail)';
+
+      await sendButtons(waJid, {
+        title: 'GACHA TEMP ACCOUNT KIT (.gachaakun)',
+        body: [
+          '┌─❖ PAKET AKUN & IDENTITAS SEMENTARA',
+          `│ Nokos OTP : *${nokosLine}*`,
+          `│ Temp Mail : *${mailLine}*`,
+          `│ Gmail Dot : ${kit.gmailAliases[0]}`,
+          '├─────────────────────',
+          `│ Nama      : ${kit.fullName}`,
+          `│ Username  : ${kit.username}`,
+          `│ Password  : ${kit.password}`,
+          `│ Tgl Lahir : ${kit.birthDate}`,
+          `│ Kota      : ${kit.city}`,
+          `│ Bio       : ${kit.bio}`,
+          `│ UA        : ${kit.userAgent.slice(0, 72)}...`,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.ceksms', text: 'Cek SMS OTP' },
+          { id: '.cekmail', text: 'Cek Temp Mail' },
+          { id: '.gachaakun', text: 'Gacha Kit Lagi' },
+        ],
+      });
+      return 'success';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
   }
 
   if (cmd === '.owner') {

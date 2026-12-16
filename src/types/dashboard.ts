@@ -143,6 +143,19 @@ export interface BotAdminRecord {
   createdAt: string;
 }
 
+export interface BonusLimitRecord {
+  waPhone: string;
+  bonus: number;
+}
+
+export interface AntiSpamConfig {
+  enabled: boolean;
+  maxCommands: number;
+  windowSec: number;
+  cooldownSec: number;
+  delayMs: number;
+}
+
 export interface AppSettings {
   ownerId: string;
   maxLinksPerBatch: number;
@@ -229,11 +242,13 @@ export interface DashboardStateResponse {
   users: WhatsappUserRecord[];
   vipUsers?: VipUserRecord[];
   adminUsers?: BotAdminRecord[];
+  bonusLimits?: BonusLimitRecord[];
   bannedPhones?: string[];
   queues: UploadQueueItem[];
   history: UploadHistoryItem[];
   library: MusicLibraryItem[];
   settings: AppSettings;
+  antiSpam?: AntiSpamConfig;
   logs: BotLogEntry[];
   system?: {
     uptimeSec: number;

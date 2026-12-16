@@ -120,6 +120,23 @@ export function buildAtempoFilterChain(speed: PlaybackSpeed): string | null {
   }
 }
 
+function getSpeedMultiplier(speed: PlaybackSpeed): number {
+  switch (speed) {
+    case '1.25x':
+      return 1.25;
+    case '1.5x':
+      return 1.5;
+    case '2x':
+      return 2;
+    case '3x':
+      return 3;
+    case '4x':
+      return 4;
+    default:
+      return 1;
+  }
+}
+
 export async function downloadToTempFile(params: {
   url?: string;
   buffer?: Buffer;
@@ -152,27 +169,23 @@ export async function downloadToTempFile(params: {
   }
 
   if (isGoogleVideoHost) {
-    const chunkSize = 1024 * 1024;
-    const chunks: Buffer[] = [];
-    let offset = 0;
-    let totalSize = 0;
-
-    while (offset < maxBytes + 1) {
-      if (totalSize > 0 && offset >= totalSize) break;
-      const end: number = totalSize > 0 ? Math.min(totalSize - 1, offset + chunkSize - 1) : offset + chunkSize - 1;
+    const chunkSize = 4 * 1024 * 1024; // 4 MB chunks for faster throughput
+    const fetchChunkRange = async (start: number, end: number) => {
       const chunkController = new AbortController();
-      const chunkTimer = setTimeout(() => chunkController.abort(), 15_000);
+      const chunkTimer = setTimeout(() => chunkController.abort(), 18_000);
       try {
-        const resp: Response = await fetch(params.url, {
+        const resp: Response = await fetch(params.url!, {
           method: 'GET',
           headers: {
             'user-agent': browserUa,
             accept: '*/*',
-            range: `bytes=${offset}-${end}`,
+            range: `bytes=${start}-${end}`,
           },
           signal: chunkController.signal,
         });
-        if (resp.status === 416) break;
+        if (resp.status === 416) {
+          return { eof: true as const, buf: Buffer.alloc(0), totalSize: 0, status: 416 };
+        }
         if (!resp.ok) {
           throw new Error(`Failed to download audio stream (HTTP ${resp.status})`);
         }
@@ -180,35 +193,77 @@ export async function downloadToTempFile(params: {
         if (ct.includes('text/html') || ct.includes('text/plain')) {
           throw new Error('Download URL returned HTML/text page instead of audio stream');
         }
+        let parsedTotal = 0;
         const contentRange: string = resp.headers.get('content-range') || '';
         const rangeMatch = contentRange.match(/bytes\s+\d+-\d+\/(\d+)/i);
         if (rangeMatch) {
-          const parsedTotal = Number(rangeMatch[1]);
-          if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
-            if (parsedTotal > maxBytes) {
+          const n = Number(rangeMatch[1]);
+          if (Number.isFinite(n) && n > 0) {
+            if (n > maxBytes) {
               throw new Error(
-                `Remote audio file (${Math.round(parsedTotal / 1048576)} MB) exceeds limit (${params.maxSizeMb} MB)`,
+                `Remote audio file (${Math.round(n / 1048576)} MB) exceeds limit (${params.maxSizeMb} MB)`,
               );
             }
-            totalSize = parsedTotal;
+            parsedTotal = n;
           }
         }
-        const chunkBuf = Buffer.from(await resp.arrayBuffer());
-        if (chunkBuf.length === 0) break;
-        chunks.push(chunkBuf);
-        offset += chunkBuf.length;
-        if (offset > maxBytes) {
-          throw new Error(`Downloaded audio exceeds max size limit (${params.maxSizeMb} MB)`);
-        }
-        if (resp.status === 200 || (totalSize === 0 && chunkBuf.length < chunkSize)) {
-          break;
-        }
+        const buf = Buffer.from(await resp.arrayBuffer());
+        return { eof: false as const, buf, totalSize: parsedTotal, status: resp.status };
       } finally {
         clearTimeout(chunkTimer);
       }
+    };
+
+    const first = await fetchChunkRange(0, chunkSize - 1);
+    if (first.eof || first.buf.length === 0) {
+      throw new Error('Downloaded audio file is empty or corrupt');
+    }
+    if (first.buf.length > maxBytes) {
+      throw new Error(`Downloaded audio exceeds max size limit (${params.maxSizeMb} MB)`);
     }
 
-    const fullBuf = Buffer.concat(chunks);
+    let fullBuf: Buffer;
+    if (first.status === 200 || (first.totalSize === 0 && first.buf.length < chunkSize)) {
+      fullBuf = first.buf;
+    } else if (first.totalSize > first.buf.length) {
+      const remainingRanges: Array<{ start: number; end: number }> = [];
+      for (let off = first.buf.length; off < first.totalSize; off += chunkSize) {
+        remainingRanges.push({
+          start: off,
+          end: Math.min(first.totalSize - 1, off + chunkSize - 1),
+        });
+      }
+      const restBuffers: Buffer[] = new Array(remainingRanges.length);
+      let cursor = 0;
+      const workerCount = Math.min(3, remainingRanges.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < remainingRanges.length) {
+            const idx = cursor;
+            cursor += 1;
+            const r = remainingRanges[idx];
+            const part = await fetchChunkRange(r.start, r.end);
+            restBuffers[idx] = part.buf;
+          }
+        }),
+      );
+      fullBuf = Buffer.concat([first.buf, ...restBuffers]);
+    } else {
+      const chunks: Buffer[] = [first.buf];
+      let offset = first.buf.length;
+      while (offset < maxBytes + 1) {
+        const part = await fetchChunkRange(offset, offset + chunkSize - 1);
+        if (part.eof || part.buf.length === 0) break;
+        chunks.push(part.buf);
+        offset += part.buf.length;
+        if (offset > maxBytes) {
+          throw new Error(`Downloaded audio exceeds max size limit (${params.maxSizeMb} MB)`);
+        }
+        if (part.buf.length < chunkSize) break;
+      }
+      fullBuf = Buffer.concat(chunks);
+    }
+
     if (fullBuf.length < 1024) {
       throw new Error('Downloaded audio file is empty or corrupt');
     }
@@ -318,13 +373,15 @@ export async function processAudioSpeedAndEncode(params: {
     }
 
     const filterChain = buildAtempoFilterChain(params.speed);
-    const args: string[] = ['-y', '-i', params.inputPath, '-vn'];
+    const args: string[] = ['-y', '-threads', '2', '-i', params.inputPath, '-vn'];
     if (filterChain) {
       args.push('-filter:a', filterChain);
     }
     args.push(
       '-acodec',
       'libmp3lame',
+      '-compression_level',
+      '5',
       '-b:a',
       '128k',
       '-ac',
@@ -340,19 +397,22 @@ export async function processAudioSpeedAndEncode(params: {
       throw new Error('FFmpeg did not generate output MP3 file');
     }
 
-    const outInfo = await probeAudioFile(outputPath);
-    if (outInfo.sizeBytes < 1024) {
+    const outSizeBytes = fs.statSync(outputPath).size;
+    if (outSizeBytes < 1024) {
       throw new Error('Converted MP3 output is unexpectedly small');
     }
-    if (outInfo.sizeBytes > maxBytes) {
+    if (outSizeBytes > maxBytes) {
       throw new Error(`Converted MP3 exceeds max size (${params.maxSizeMb} MB)`);
     }
 
     const outputBuffer = fs.readFileSync(outputPath);
+    const speedFactor = getSpeedMultiplier(params.speed);
+    const estimatedOutputDurationSec =
+      speedFactor > 0 ? inputInfo.durationSec / speedFactor : inputInfo.durationSec;
     return {
       outputBuffer,
       originalDurationSec: inputInfo.durationSec,
-      outputDurationSec: outInfo.durationSec,
+      outputDurationSec: estimatedOutputDurationSec,
       reencoded: true,
     };
   } finally {

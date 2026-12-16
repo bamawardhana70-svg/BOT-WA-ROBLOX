@@ -1966,11 +1966,37 @@ class WhatsappBotManager {
                   return false;
                 }
               },
+              editMessage: async (key: WaMessageKeyLike, nextText: string) => {
+                if (!key?.id) return false;
+                const targetJid = key.remoteJid || remoteJid;
+                const activeSock = this.sock || sock;
+                try {
+                  const sentEdit = await activeSock.sendMessage(targetJid, {
+                    text: nextText,
+                    edit: {
+                      remoteJid: targetJid,
+                      fromMe: key.fromMe ?? true,
+                      id: key.id,
+                      ...(key.participant ? { participant: key.participant } : {}),
+                    },
+                  });
+                  this.rememberBotMessageId(sentEdit?.key?.id);
+                  return true;
+                } catch (editErr) {
+                  store.addLog(
+                    'WARN',
+                    'WHATSAPP_EDIT',
+                    `Failed editing message ${key.id} in ${targetJid}: ${editErr instanceof Error ? editErr.message : 'unknown'}`,
+                  );
+                  return false;
+                }
+              },
               sendText: (jid, body, customImageBuffer, opts) =>
                 sendWithPhoto(jid, body, customImageBuffer, undefined, opts),
               sendPlainText: async (jid, bodyText, opts) => {
+                const activeSock = this.sock || sock;
                 const activeQuoted = resolveQuotedArg(jid, opts);
-                const sent = await sock.sendMessage(
+                const sent = await activeSock.sendMessage(
                   jid,
                   { text: bodyText },
                   activeQuoted ? { quoted: activeQuoted } : undefined,

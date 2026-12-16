@@ -1031,6 +1031,24 @@ export class TelegramBotManager {
             return false;
           }
         },
+        editMessage: async (key, nextText) => {
+          const targetChat = key?.remoteJid || chatId;
+          const targetMsgId = Number.parseInt(key?.id || '', 10);
+          if (!Number.isFinite(targetMsgId)) return false;
+          try {
+            await this.apiCall('editMessageText', {
+              chat_id: targetChat,
+              message_id: targetMsgId,
+              text: nextText.slice(0, 4000),
+              disable_web_page_preview: true,
+            });
+            return true;
+          } catch (err) {
+            const msgText = err instanceof Error ? err.message : '';
+            if (/message is not modified/i.test(msgText)) return true;
+            return false;
+          }
+        },
         sendText: async (jid, bodyText, customImageBuffer, opts) => {
           const activeOpts = resolveOpts(opts);
           if (customImageBuffer && customImageBuffer.length > 0) {

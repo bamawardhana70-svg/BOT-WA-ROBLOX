@@ -1,12 +1,19 @@
-import { Crown, Download, KeyRound, Search, Shield, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+import { Crown, Download, Gauge, KeyRound, Search, Shield, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
 import React, { useState } from 'react';
 import { apiRequest, downloadAuthorizedText } from '../../lib/api';
-import type { BotAdminRecord, MusicLibraryItem, VipUserRecord, WhatsappUserRecord } from '../../types/dashboard';
+import type {
+  BonusLimitRecord,
+  BotAdminRecord,
+  MusicLibraryItem,
+  VipUserRecord,
+  WhatsappUserRecord,
+} from '../../types/dashboard';
 
 interface UsersViewProps {
   users: WhatsappUserRecord[];
   vipUsers: VipUserRecord[];
   adminUsers?: BotAdminRecord[];
+  bonusLimits?: BonusLimitRecord[];
   library: MusicLibraryItem[];
   onRefresh: () => Promise<void>;
 }
@@ -15,6 +22,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
   users,
   vipUsers,
   adminUsers = [],
+  bonusLimits = [],
   library,
   onRefresh,
 }) => {
@@ -24,9 +32,12 @@ export const UsersView: React.FC<UsersViewProps> = ({
   const [vipPhone, setVipPhone] = useState('');
   const [vipDays, setVipDays] = useState('0');
   const [adminPhone, setAdminPhone] = useState('');
+  const [limitPhones, setLimitPhones] = useState('');
+  const [limitAmount, setLimitAmount] = useState('10');
   const [submitting, setSubmitting] = useState(false);
   const [vipSubmitting, setVipSubmitting] = useState(false);
   const [adminSubmitting, setAdminSubmitting] = useState(false);
+  const [limitSubmitting, setLimitSubmitting] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -153,6 +164,45 @@ export const UsersView: React.FC<UsersViewProps> = ({
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to remove VIP');
+    }
+  };
+
+  const parsedLimitTokens = limitPhones
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const handleAddBonusLimit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    setLimitSubmitting(true);
+    try {
+      const amount = Math.max(1, Number.parseInt(limitAmount || '10', 10) || 10);
+      const resp = await apiRequest<{
+        ok: boolean;
+        updated: Array<{ waPhone: string; added: number; totalBonus: number }>;
+      }>('/api/limits/add', {
+        method: 'POST',
+        body: JSON.stringify({ phones: parsedLimitTokens, amount }),
+      });
+      setMessage(`Added +${amount} bonus limit to ${resp.updated.length} user(s).`);
+      setLimitPhones('');
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add bonus limit');
+    } finally {
+      setLimitSubmitting(false);
+    }
+  };
+
+  const handleClearBonusLimit = async (phone: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/api/limits/${encodeURIComponent(phone)}`, { method: 'DELETE' });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear bonus limit');
     }
   };
 
@@ -456,6 +506,89 @@ export const UsersView: React.FC<UsersViewProps> = ({
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     Revoke Admin
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bonus Upload Limit Manager */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <form onSubmit={(e) => void handleAddBonusLimit(e)} className="liquid-glass rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Gauge className="w-4 h-4 text-[#8cfe00]" />
+              <h3 className="text-base font-semibold text-white">Add Bonus Limit (.addlimit)</h3>
+            </div>
+            <span className="text-[11px] font-mono text-zinc-400">
+              {Math.min(100, parsedLimitTokens.length)}/100
+            </span>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs text-zinc-400">
+              Target Phone / User IDs (tidak hangus saat reset harian)
+            </label>
+            <textarea
+              rows={3}
+              required
+              value={limitPhones}
+              onChange={(e) => setLimitPhones(e.target.value)}
+              placeholder={'6281234567890\n6289876543210'}
+              className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white placeholder:text-zinc-600 focus:outline-none focus:border-[#8cfe00]"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs text-zinc-400">Bonus Limit Amount (1 - 10000)</label>
+            <input
+              type="number"
+              min={1}
+              max={10000}
+              required
+              value={limitAmount}
+              onChange={(e) => setLimitAmount(e.target.value)}
+              className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={limitSubmitting || parsedLimitTokens.length === 0}
+            className="w-full py-2.5 rounded-lg bg-[#8cfe00] text-black text-sm font-semibold hover:bg-[#a0ff33] disabled:opacity-50 transition-colors"
+          >
+            {limitSubmitting ? 'Adding Limit...' : 'Add Bonus Limit'}
+          </button>
+        </form>
+
+        <div className="liquid-glass rounded-2xl p-6 space-y-4 lg:col-span-2">
+          <h3 className="text-base font-semibold text-white">Users with Bonus Limit ({bonusLimits.length})</h3>
+          {bonusLimits.length === 0 ? (
+            <p className="text-sm text-zinc-500 py-8 text-center">
+              Belum ada user dengan bonus limit tambahan. Gunakan form ini atau kirim .addlimit &lt;nomor&gt; &lt;jumlah&gt; di bot.
+            </p>
+          ) : (
+            <div className="divide-y divide-white/10">
+              {bonusLimits.map((entry) => (
+                <div
+                  key={entry.waPhone}
+                  className="py-3.5 flex items-center justify-between gap-4"
+                >
+                  <div>
+                    <div className="text-sm font-mono font-semibold text-[#8cfe00]">+{entry.waPhone}</div>
+                    <div className="text-xs text-zinc-400">
+                      Sisa Bonus Limit: <span className="text-white font-mono">+{entry.bonus}</span> upload
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearBonusLimit(entry.waPhone)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-500/30 bg-red-950/30 text-xs font-medium text-red-300 hover:bg-red-950/50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Reset Bonus
                   </button>
                 </div>
               ))}

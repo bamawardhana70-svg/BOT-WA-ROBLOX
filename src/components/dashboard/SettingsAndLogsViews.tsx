@@ -2,6 +2,7 @@ import { Download, HardDrive, RefreshCw, Save, Trash2, Upload } from 'lucide-rea
 import React, { useEffect, useRef, useState } from 'react';
 import { apiRequest } from '../../lib/api';
 import type {
+  AntiSpamConfig,
   AppSettings,
   BotLogEntry,
   DashboardStateResponse,
@@ -11,18 +12,31 @@ import type {
 
 interface SettingsViewProps {
   settings: AppSettings;
+  antiSpam?: AntiSpamConfig;
   system?: DashboardStateResponse['system'];
   onUpdated: (settings: AppSettings) => void;
+  onAntiSpamUpdated?: (antiSpam: AntiSpamConfig) => void;
   onRefresh: () => Promise<void>;
 }
 
+const DEFAULT_ANTI_SPAM_UI: AntiSpamConfig = {
+  enabled: true,
+  maxCommands: 3,
+  windowSec: 8,
+  cooldownSec: 15,
+  delayMs: 1800,
+};
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  antiSpam,
   system,
   onUpdated,
+  onAntiSpamUpdated,
   onRefresh,
 }) => {
   const [form, setForm] = useState<AppSettings>(settings);
+  const [antiSpamForm, setAntiSpamForm] = useState<AntiSpamConfig>(antiSpam || DEFAULT_ANTI_SPAM_UI);
   const [theresavApiKey, setTheresavApiKey] = useState('');
   const [ytBackendSecret, setYtBackendSecret] = useState('');
   const [defaultRobloxApiKey, setDefaultRobloxApiKey] = useState('');
@@ -48,6 +62,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setForm(settings);
     setDefaultRobloxUsername(settings.defaultRobloxUsername || '');
   }, [settings]);
+
+  useEffect(() => {
+    if (antiSpam) {
+      setAntiSpamForm(antiSpam);
+    }
+  }, [antiSpam]);
 
   useEffect(() => {
     if (system?.storage) {
@@ -84,6 +104,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         }),
       });
       onUpdated(resp.settings);
+      const antiResp = await apiRequest<{ ok: boolean; antiSpam: AntiSpamConfig }>('/api/antispam', {
+        method: 'PATCH',
+        body: JSON.stringify(antiSpamForm),
+      });
+      onAntiSpamUpdated?.(antiResp.antiSpam);
       if (resp.storage) setLocalStorageStatus(resp.storage);
       setTheresavApiKey('');
       setYtBackendSecret('');
@@ -671,6 +696,82 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       {testingPrayer ? 'Mengirim Test...' : 'Test Kirim Pengumuman Sholat Sekarang'}
                     </button>
                   </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="sm:col-span-2 pt-3 border-t border-white/10 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Anti-Spam Perintah (.antispam)</h4>
+                  <p className="text-xs text-zinc-400">
+                    Jika 1 akun mengirim terlalu banyak perintah beruntun, balasan akan ditunda &amp; dikenakan cooldown.
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs text-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={antiSpamForm.enabled}
+                    onChange={(e) => setAntiSpamForm({ ...antiSpamForm, enabled: e.target.checked })}
+                    className="accent-[#8cfe00] w-4 h-4"
+                  />
+                  <span>{antiSpamForm.enabled ? 'Aktif' : 'Nonaktif'}</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs text-zinc-400">Maks Perintah</label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={20}
+                    value={antiSpamForm.maxCommands}
+                    onChange={(e) =>
+                      setAntiSpamForm({ ...antiSpamForm, maxCommands: Number(e.target.value) || 3 })
+                    }
+                    className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs text-zinc-400">Jendela (detik)</label>
+                  <input
+                    type="number"
+                    min={3}
+                    max={60}
+                    value={antiSpamForm.windowSec}
+                    onChange={(e) =>
+                      setAntiSpamForm({ ...antiSpamForm, windowSec: Number(e.target.value) || 8 })
+                    }
+                    className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs text-zinc-400">Cooldown (detik)</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={300}
+                    value={antiSpamForm.cooldownSec}
+                    onChange={(e) =>
+                      setAntiSpamForm({ ...antiSpamForm, cooldownSec: Number(e.target.value) || 15 })
+                    }
+                    className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs text-zinc-400">Tunda Balasan (ms)</label>
+                  <input
+                    type="number"
+                    min={300}
+                    max={10000}
+                    step={100}
+                    value={antiSpamForm.delayMs}
+                    onChange={(e) =>
+                      setAntiSpamForm({ ...antiSpamForm, delayMs: Number(e.target.value) || 1800 })
+                    }
+                    className="w-full rounded-lg bg-black/70 border border-white/15 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-[#8cfe00]"
+                  />
                 </div>
               </div>
             </div>

@@ -684,9 +684,10 @@ export async function getRobloxOperationStatus(
 export async function pollRobloxOperation(
   apiKey: string,
   operationPath: string,
-  maxAttempts = 30,
-  intervalMs = 3000,
+  maxAttempts = 40,
+  intervalMs = 1200,
 ): Promise<{ assetId: string }> {
+  const adaptiveDelays = [700, 1000, 1300, 1600, 2000];
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const status = await getRobloxOperationStatus(apiKey, operationPath);
     if (status.error) {
@@ -698,7 +699,11 @@ export async function pollRobloxOperation(
       }
       return { assetId: status.assetId };
     }
-    await new Promise((r) => setTimeout(r, intervalMs));
+    const waitMs =
+      intervalMs === 1200
+        ? adaptiveDelays[Math.min(attempt - 1, adaptiveDelays.length - 1)]
+        : intervalMs;
+    await new Promise((r) => setTimeout(r, waitMs));
   }
   throw new Error('Roblox operation polling timed out; operation path saved for resume');
 }

@@ -737,6 +737,7 @@ function DashboardShell() {
                   users={state.users}
                   vipUsers={state.vipUsers || []}
                   adminUsers={state.adminUsers || []}
+                  bonusLimits={state.bonusLimits || []}
                   library={state.library}
                   onRefresh={fetchState}
                 />
@@ -751,11 +752,16 @@ function DashboardShell() {
               {page === 'settings' && (
                 <SettingsView
                   settings={state.settings}
+                  antiSpam={state.antiSpam}
                   system={state.system}
                   onRefresh={fetchState}
                   onUpdated={(settings) => {
                     scheduleBrowserBackupSave();
                     setState((prev) => (prev ? { ...prev, settings } : prev));
+                  }}
+                  onAntiSpamUpdated={(antiSpam) => {
+                    scheduleBrowserBackupSave();
+                    setState((prev) => (prev ? { ...prev, antiSpam } : prev));
                   }}
                 />
               )}

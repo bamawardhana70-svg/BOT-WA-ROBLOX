@@ -12,6 +12,20 @@ import type {
   UploadQueueItem,
 } from '../types.js';
 
+export interface BatchProgressSnapshot {
+  batchId: string;
+  total: number;
+  completed: number;
+  successCount: number;
+  failedCount: number;
+  waitingCount: number;
+  activeCount: number;
+  percent: number;
+  done: boolean;
+  items: UploadQueueItem[];
+  logs: string[];
+}
+
 export interface BatchJobInput {
   waPhone: string;
   waJid?: string;
@@ -25,6 +39,7 @@ export interface BatchJobInput {
     speed: PlaybackSpeed;
     resolvedAudioUrl?: string;
   }>;
+  onProgress?: (snapshot: BatchProgressSnapshot) => Promise<void> | void;
   onBatchComplete?: (results: UploadQueueItem[]) => Promise<void> | void;
 }
 
@@ -52,13 +67,74 @@ class Semaphore {
   }
 }
 
-const downloadSemaphore = new Semaphore(() => 10);
-const conversionSemaphore = new Semaphore(() => store.getSettings().maxConcurrentConversions || 2);
-const robloxUploadSemaphore = new Semaphore(() => 3);
+const downloadSemaphore = new Semaphore(() => 12);
+const conversionSemaphore = new Semaphore(() =>
+  Math.min(8, Math.max(4, store.getSettings().maxConcurrentConversions || 4)),
+);
+const robloxUploadSemaphore = new Semaphore(() => 6);
 const resolvedAudioUrlCache = new Map<string, string>();
 const fallbackSourceUrlsCache = new Map<string, string[]>();
 const cancelledQueueIds = new Set<string>();
 const refundedQueueIds = new Set<string>();
+const activeBatchCancelHooks = new Map<string, (cancelledItems: UploadQueueItem[]) => void>();
+const activeBatchProgressRegistry = new Map<
+  string,
+  {
+    waPhone: string;
+    getSnapshot: (done?: boolean) => BatchProgressSnapshot;
+    listeners: Set<(snapshot: BatchProgressSnapshot) => void>;
+  }
+>();
+
+export function getActiveBatchProgressForUser(waPhone: string): BatchProgressSnapshot | null {
+  for (const entry of activeBatchProgressRegistry.values()) {
+    if (entry.waPhone === waPhone) {
+      return entry.getSnapshot(false);
+    }
+  }
+  return null;
+}
+
+export function subscribeBatchProgress(
+  batchId: string,
+  listener: (snapshot: BatchProgressSnapshot) => void,
+): () => void {
+  const entry = activeBatchProgressRegistry.get(batchId);
+  if (!entry) return () => {};
+  entry.listeners.add(listener);
+  return () => {
+    entry.listeners.delete(listener);
+  };
+}
+
+const STAGE_PROGRESS_WEIGHT: Record<UploadQueueItem['status'], number> = {
+  WAITING: 0,
+  DOWNLOADING: 0.22,
+  'PROCESSING SPEED': 0.55,
+  UPLOADING: 0.78,
+  'ROBLOX PROCESSING': 0.9,
+  SUCCESS: 1,
+  FAILED: 1,
+};
+
+function formatWibClock(): string {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(11, 19);
+  }
+}
+
+function shortTrackTitle(title: string, max = 32): string {
+  const clean = title.replace(/\s+/g, ' ').trim() || 'Audio';
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
 
 function refundQuotaOnce(item: UploadQueueItem): void {
   if (refundedQueueIds.has(item.id)) return;
@@ -119,7 +195,10 @@ function finalizeRecord(item: UploadQueueItem): void {
   }
 }
 
-async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueueItem> {
+async function processSingleQueueItem(
+  item: UploadQueueItem,
+  onStage?: (updatedItem: UploadQueueItem, logLine?: string) => void,
+): Promise<UploadQueueItem> {
   let current = item;
   const user = store.getUserByPhone(item.waPhone);
   if (!user || user.status !== 'active') {
@@ -130,6 +209,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
     });
     refundQuotaOnce(current);
     finalizeRecord(current);
+    onStage?.(current, `[GAGAL] "${shortTrackTitle(current.title)}": akun Roblox tidak aktif`);
     return current;
   }
 
@@ -144,6 +224,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
     });
     refundQuotaOnce(current);
     finalizeRecord(current);
+    onStage?.(current, `[GAGAL] "${shortTrackTitle(current.title)}": API Key tidak valid`);
     return current;
   }
 
@@ -158,6 +239,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
       status: 'DOWNLOADING',
       startedAt: new Date().toISOString(),
     });
+    onStage?.(current, `Mengunduh "${shortTrackTitle(current.title)}"...`);
 
     let tempInputPath = '';
     const cachedUrl = resolvedAudioUrlCache.get(current.id);
@@ -188,9 +270,10 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
               throw new Error('Cancelled by user');
             }
             try {
-              const resolved = await resolveYoutubeAudio(candidateUrl);
+              const resolved = await resolveYoutubeAudio(candidateUrl, { skipProbe: true });
               if (resolved.title && resolved.title !== 'YouTube Audio') {
                 current = updateItemStatus(current, { title: resolved.title.slice(0, 120) });
+                onStage?.(current);
               }
               tempInputPath = await downloadToTempFile({
                 url: resolved.audioUrl,
@@ -210,6 +293,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
           const resolved = await resolveTikTokAudio(current.sourceUrl);
           if (resolved.title) {
             current = updateItemStatus(current, { title: resolved.title.slice(0, 120) });
+            onStage?.(current);
           }
           tempInputPath = await downloadToTempFile({
             url: resolved.audioUrl,
@@ -227,6 +311,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
     }
 
     current = updateItemStatus(current, { status: 'PROCESSING SPEED' });
+    onStage?.(current, `FFmpeg ${current.speed} "${shortTrackTitle(current.title)}"...`);
 
     await conversionSemaphore.acquire();
     let mp3Buffer: Buffer;
@@ -243,6 +328,10 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
         'AUDIO_FFMPEG',
         `Processed "${current.title}" (${current.speed}): ${processed.originalDurationSec.toFixed(1)}s -> ${processed.outputDurationSec.toFixed(1)}s`,
       );
+      onStage?.(
+        current,
+        `Audio siap (${processed.originalDurationSec.toFixed(0)}s->${processed.outputDurationSec.toFixed(0)}s): "${shortTrackTitle(current.title)}"`,
+      );
     } finally {
       conversionSemaphore.release();
     }
@@ -252,6 +341,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
     }
 
     current = updateItemStatus(current, { status: 'UPLOADING' });
+    onStage?.(current, `Upload "${shortTrackTitle(current.title)}" ke Roblox...`);
 
     await robloxUploadSemaphore.acquire();
     let uploadResult: { operationPath: string; done: boolean; assetId?: string; error?: string };
@@ -286,6 +376,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
         completedAt: new Date().toISOString(),
       });
       finalizeRecord(current);
+      onStage?.(current, `[OK] Selesai "${shortTrackTitle(current.title)}" (ID: ${uploadResult.assetId})`);
       return current;
     }
 
@@ -293,6 +384,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
       status: 'ROBLOX PROCESSING',
       operationPath: uploadResult.operationPath,
     });
+    onStage?.(current, `Verifikasi Roblox "${shortTrackTitle(current.title)}"...`);
 
     const polled = await pollRobloxOperation(robloxApiKey, uploadResult.operationPath);
 
@@ -303,6 +395,7 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
     });
     finalizeRecord(current);
     store.addLog('INFO', 'ROBLOX_UPLOAD', `Uploaded "${current.title}" -> Asset ID ${polled.assetId}`);
+    onStage?.(current, `[OK] Selesai "${shortTrackTitle(current.title)}" (ID: ${polled.assetId})`);
     return current;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown upload error';
@@ -314,6 +407,8 @@ async function processSingleQueueItem(item: UploadQueueItem): Promise<UploadQueu
     refundQuotaOnce(current);
     finalizeRecord(current);
     store.addLog('ERROR', 'UPLOAD_WORKER', `Failed "${current.title}": ${message}`);
+    const logPrefix = message === 'Cancelled by user' ? '[BATAL]' : '[GAGAL]';
+    onStage?.(current, `${logPrefix} "${shortTrackTitle(current.title)}": ${message.slice(0, 56)}`);
     return current;
   } finally {
     cancelledQueueIds.delete(current.id);
@@ -375,19 +470,155 @@ export async function enqueueUploadBatch(input: BatchJobInput): Promise<{
     return store.upsertQueueItem(item);
   });
 
+  const liveItems = [...queueItems];
+  const itemIndexById = new Map(liveItems.map((it, idx) => [it.id, idx]));
+  const batchLogs: string[] = [
+    `[${formatWibClock()}] Antrean dimulai (${liveItems.length} lagu)`,
+  ];
+  let batchFinished = false;
+
+  const buildSnapshot = (done: boolean): BatchProgressSnapshot => {
+    const total = liveItems.length;
+    let successCount = 0;
+    let failedCount = 0;
+    let waitingCount = 0;
+    let activeCount = 0;
+    let weightSum = 0;
+
+    for (const it of liveItems) {
+      if (it.status === 'SUCCESS') successCount += 1;
+      else if (it.status === 'FAILED') failedCount += 1;
+      else if (it.status === 'WAITING') waitingCount += 1;
+      else activeCount += 1;
+      weightSum += STAGE_PROGRESS_WEIGHT[it.status] ?? 0;
+    }
+
+    const completed = successCount + failedCount;
+    const percent =
+      total === 0 || done || completed >= total
+        ? 100
+        : Math.min(99, Math.max(0, Math.round((weightSum / total) * 100)));
+
+    return {
+      batchId,
+      total,
+      completed,
+      successCount,
+      failedCount,
+      waitingCount,
+      activeCount,
+      percent,
+      done: done || completed >= total,
+      items: liveItems.map((it) => ({ ...it })),
+      logs: [...batchLogs],
+    };
+  };
+
+  const batchListeners = new Set<(snapshot: BatchProgressSnapshot) => void>();
+  activeBatchProgressRegistry.set(batchId, {
+    waPhone: input.waPhone,
+    getSnapshot: (done = batchFinished) => buildSnapshot(done),
+    listeners: batchListeners,
+  });
+
+  const emitProgress = (done = false) => {
+    const snapshot = buildSnapshot(done);
+    if (input.onProgress) {
+      void Promise.resolve(input.onProgress(snapshot)).catch(() => {});
+    }
+    for (const listener of batchListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // ignore subscriber listener error
+      }
+    }
+  };
+
+  const appendLogAndEmit = (updatedItem: UploadQueueItem, logLine?: string) => {
+    const idx = itemIndexById.get(updatedItem.id);
+    if (idx !== undefined) {
+      liveItems[idx] = updatedItem;
+    }
+    if (logLine && !batchFinished) {
+      batchLogs.push(`[${formatWibClock()}] ${logLine}`);
+      if (batchLogs.length > 18) {
+        batchLogs.splice(0, batchLogs.length - 18);
+      }
+    }
+    emitProgress(false);
+  };
+
+  activeBatchCancelHooks.set(batchId, (cancelledItems) => {
+    if (batchFinished) return;
+    for (const cItem of cancelledItems) {
+      const idx = itemIndexById.get(cItem.id);
+      if (idx !== undefined) {
+        liveItems[idx] = cItem;
+      }
+    }
+    batchLogs.push(`[${formatWibClock()}] [BATAL] ${cancelledItems.length} antrean dibatalkan oleh pengguna`);
+    if (batchLogs.length > 18) {
+      batchLogs.splice(0, batchLogs.length - 18);
+    }
+    emitProgress(false);
+  });
+
   // Execute batch asynchronously so HTTP/WhatsApp handler responds immediately
   void (async () => {
-    const results = await Promise.all(queueItems.map((item) => processSingleQueueItem(item)));
-    if (input.onBatchComplete) {
-      try {
-        await input.onBatchComplete(results);
-      } catch (err) {
-        store.addLog(
-          'WARN',
-          'QUEUE_NOTIFY',
-          `Batch notification failed: ${err instanceof Error ? err.message : 'unknown'}`,
-        );
+    try {
+      const results = await Promise.all(
+        queueItems.map((item) =>
+          processSingleQueueItem(item, (updatedItem, logLine) => {
+            appendLogAndEmit(updatedItem, logLine);
+          }),
+        ),
+      );
+
+      for (const res of results) {
+        const idx = itemIndexById.get(res.id);
+        if (idx !== undefined) {
+          liveItems[idx] = res;
+        }
       }
+      batchFinished = true;
+      const okCount = results.filter((r) => r.status === 'SUCCESS').length;
+      const failCount = results.length - okCount;
+      batchLogs.push(
+        `[${formatWibClock()}] Upload selesai (${okCount} sukses, ${failCount} gagal)`,
+      );
+      if (batchLogs.length > 18) {
+        batchLogs.splice(0, batchLogs.length - 18);
+      }
+      const finalSnapshot = buildSnapshot(true);
+      if (input.onProgress) {
+        try {
+          await input.onProgress(finalSnapshot);
+        } catch {
+          // ignore progress update error
+        }
+      }
+      for (const listener of batchListeners) {
+        try {
+          listener(finalSnapshot);
+        } catch {
+          // ignore subscriber listener error
+        }
+      }
+      if (input.onBatchComplete) {
+        try {
+          await input.onBatchComplete(results);
+        } catch (err) {
+          store.addLog(
+            'WARN',
+            'QUEUE_NOTIFY',
+            `Batch notification failed: ${err instanceof Error ? err.message : 'unknown'}`,
+          );
+        }
+      }
+    } finally {
+      activeBatchCancelHooks.delete(batchId);
+      activeBatchProgressRegistry.delete(batchId);
     }
   })();
 
@@ -396,14 +627,21 @@ export async function enqueueUploadBatch(input: BatchJobInput): Promise<{
 
 export function cancelUserQueue(waPhone: string): number {
   const active = store.getActiveBatchForUser(waPhone);
+  const cancelledByBatch = new Map<string, UploadQueueItem[]>();
   for (const item of active) {
     cancelledQueueIds.add(item.id);
     refundQuotaOnce(item);
-    updateItemStatus(item, {
+    const updated = updateItemStatus(item, {
       status: 'FAILED',
       error: 'Cancelled by user',
       completedAt: new Date().toISOString(),
     });
+    const list = cancelledByBatch.get(updated.batchId) || [];
+    list.push(updated);
+    cancelledByBatch.set(updated.batchId, list);
+  }
+  for (const [bId, cancelledItems] of cancelledByBatch.entries()) {
+    activeBatchCancelHooks.get(bId)?.(cancelledItems);
   }
   return active.length;
 }

@@ -32,7 +32,7 @@ export interface VerifiedYoutubeLinksResult {
   streamError?: string;
 }
 
-const PROVIDER_TIMEOUT_MS = 8_500;
+const PROVIDER_TIMEOUT_MS = 15_000;
 const METADATA_CACHE_TTL_MS = 10 * 60_000;
 const METADATA_CACHE_MAX_ENTRIES = 500;
 
@@ -53,8 +53,8 @@ const inflightUnderMaxMap = new Map<
 >();
 
 function getLatestInnerTubeClientVersion(): string {
-  const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  return `2.${ymd}.00.00`;
+  // Clamp to a known-good WEB client version so future container clocks never send invalid clientVersion
+  return '2.20250310.01.00';
 }
 
 function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string): T | null {
@@ -363,6 +363,16 @@ function collectSearchMetadataDeep(root: unknown, limit = 25): YoutubeTrackMetad
       continue;
     }
 
+    const musicItem = rec.musicResponsiveListItemRenderer as Record<string, unknown> | undefined;
+    if (musicItem) {
+      const mapped = mapMusicResponsiveItemToMetadata(musicItem);
+      if (mapped && !seenIds.has(mapped.videoId)) {
+        seenIds.add(mapped.videoId);
+        collected.push(mapped);
+      }
+      continue;
+    }
+
     for (const val of Object.values(rec)) {
       if (val && typeof val === 'object') {
         queue.push(val);
@@ -371,6 +381,80 @@ function collectSearchMetadataDeep(root: unknown, limit = 25): YoutubeTrackMetad
   }
 
   return collected;
+}
+
+function mapMusicResponsiveItemToMetadata(item: Record<string, unknown>): YoutubeTrackMetadata | null {
+  const flexCols = Array.isArray(item.flexColumns)
+    ? (item.flexColumns as Array<Record<string, unknown>>)
+    : [];
+  const col0Text = flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined;
+  const col1Text = flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined;
+
+  const overlay = item.overlay as Record<string, unknown> | undefined;
+  const playEndpoint = (
+    (
+      (overlay?.musicItemThumbnailOverlayRenderer as Record<string, unknown> | undefined)?.content as
+        | Record<string, unknown>
+        | undefined
+    )?.musicPlayButtonRenderer as Record<string, unknown> | undefined
+  )?.playNavigationEndpoint as Record<string, unknown> | undefined;
+  const overlayVideoId = (playEndpoint?.watchEndpoint as Record<string, unknown> | undefined)?.videoId;
+
+  const col0Runs = ((col0Text?.text as Record<string, unknown> | undefined)?.runs || []) as Array<
+    Record<string, unknown>
+  >;
+  const runVideoId = (
+    (col0Runs[0]?.navigationEndpoint as Record<string, unknown> | undefined)?.watchEndpoint as
+      | Record<string, unknown>
+      | undefined
+  )?.videoId;
+
+  const videoId = String(overlayVideoId || runVideoId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+
+  const title = extractRunsOrSimpleText(col0Text?.text) || 'YouTube Music';
+  const col1Runs = ((col1Text?.text as Record<string, unknown> | undefined)?.runs || []) as Array<{
+    text?: string;
+  }>;
+
+  let channel = 'YouTube Music';
+  let durationText = 'Tidak diketahui';
+  let viewsText = '-';
+  for (const run of col1Runs) {
+    const txt = (run.text || '').trim();
+    if (!txt || txt === '•' || txt === '·') continue;
+    if (/^\d+(?:[:.]\d{2}){1,2}$/.test(txt)) {
+      durationText = normalizeDurationText(txt);
+    } else if (/diputar|play|view|ditonton/i.test(txt)) {
+      viewsText = txt;
+    } else if (channel === 'YouTube Music' && !/^(lagu|song|video)$/i.test(txt)) {
+      channel = txt;
+    }
+  }
+
+  const durationSec = parseDurationToSeconds(durationText) ?? undefined;
+  const thumbs = (
+    (
+      (item.thumbnail as Record<string, unknown> | undefined)?.musicThumbnailRenderer as
+        | Record<string, unknown>
+        | undefined
+    )?.thumbnail as { thumbnails?: Array<{ url?: string }> } | undefined
+  )?.thumbnails;
+  const bestThumb =
+    thumbs?.[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+  return {
+    videoId,
+    title,
+    channel,
+    durationText,
+    ...(durationSec ? { durationSec } : {}),
+    viewsText,
+    youtubeUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    shortUrl: `https://youtu.be/${videoId}`,
+    thumbnailUrl: bestThumb,
+    metadataSource: 'YouTube Music InnerTube API',
+  };
 }
 
 function mapVideoRendererToMetadata(vr: Record<string, unknown>): YoutubeTrackMetadata {
@@ -422,29 +506,97 @@ function mapVideoRendererToMetadata(vr: Record<string, unknown>): YoutubeTrackMe
   };
 }
 
+function extractBalancedJsonObject(source: string, startBraceIdx: number): string | null {
+  if (startBraceIdx < 0 || source[startBraceIdx] !== '{') return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startBraceIdx; i < source.length; i += 1) {
+    const ch = source[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inString) {
+      if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(startBraceIdx, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function formatReadableNetworkError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err || 'kesalahan jaringan');
+  if (/aborted|abort/i.test(msg)) {
+    return 'Timeout menghubungi YouTube (jaringan sibuk)';
+  }
+  return msg;
+}
+
 async function fetchInnerTubeSearchRaw(
   query: string,
   videoOnly = true,
   sortByLatest = false,
+  mode: 'WEB' | 'MWEB' | 'WEB_REMIX' = 'WEB',
 ): Promise<unknown> {
-  const endpoint = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
-  const clientVersion = getLatestInnerTubeClientVersion();
-  // CAISAhAB = sort by upload date (terbaru) + video filter; EgIQAQ%3D%3D = relevance + video filter
-  const searchParams = sortByLatest ? 'CAISAhAB' : videoOnly ? 'EgIQAQ%3D%3D' : undefined;
+  const isMobile = mode === 'MWEB';
+  const isMusic = mode === 'WEB_REMIX';
+  const endpoint = isMusic
+    ? 'https://music.youtube.com/youtubei/v1/search?prettyPrint=false'
+    : isMobile
+      ? 'https://m.youtube.com/youtubei/v1/search?prettyPrint=false'
+      : 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
+  const clientVersion = isMusic
+    ? '1.20250310.01.00'
+    : isMobile
+      ? '2.20250310.01.00'
+      : getLatestInnerTubeClientVersion();
+  // CAISAhAB = sort by upload date (terbaru) + video filter; EgIQAQ== = relevance + video filter
+  const searchParams = isMusic
+    ? 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV'
+    : sortByLatest
+      ? 'CAISAhAB'
+      : videoOnly
+        ? 'EgIQAQ=='
+        : undefined;
   return fetchJsonWithTimeout(endpoint, {
     method: 'POST',
+    timeoutMs: 14_000,
     headers: {
       'content-type': 'application/json',
       'user-agent': BROWSER_UA,
-      'x-youtube-client-name': '1',
+      'accept-language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+      'x-youtube-client-name': isMusic ? '67' : isMobile ? '2' : '1',
       'x-youtube-client-version': clientVersion,
-      origin: 'https://www.youtube.com',
-      referer: 'https://www.youtube.com/',
+      origin: isMusic
+        ? 'https://music.youtube.com'
+        : isMobile
+          ? 'https://m.youtube.com'
+          : 'https://www.youtube.com',
+      referer: isMusic
+        ? 'https://music.youtube.com/'
+        : isMobile
+          ? 'https://m.youtube.com/'
+          : 'https://www.youtube.com/',
     },
     body: JSON.stringify({
       context: {
         client: {
-          clientName: 'WEB',
+          clientName: mode,
           clientVersion,
           hl: 'id',
           gl: 'ID',
@@ -456,12 +608,123 @@ async function fetchInnerTubeSearchRaw(
   });
 }
 
+async function fetchYouTubeHtmlSearchRaw(
+  query: string,
+  videoOnly = true,
+  sortByLatest = false,
+): Promise<unknown> {
+  const sp = sortByLatest ? 'CAISAhAB' : videoOnly ? 'EgIQAQ%3D%3D' : '';
+  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}${sp ? `&sp=${sp}` : ''}&hl=id&gl=ID`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 16_000);
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'user-agent': BROWSER_UA,
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'accept-language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+      },
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const html = await resp.text();
+    for (const marker of ['var ytInitialData = ', 'window["ytInitialData"] = ', 'ytInitialData = ']) {
+      const idx = html.indexOf(marker);
+      if (idx < 0) continue;
+      const braceIdx = html.indexOf('{', idx + marker.length);
+      const jsonText = extractBalancedJsonObject(html, braceIdx);
+      if (jsonText) {
+        return JSON.parse(jsonText) as unknown;
+      }
+    }
+    throw new Error('ytInitialData tidak ditemukan di halaman YouTube');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let ytSearchLimiterInstance: AsyncSlotLimiter | null = null;
+function getYtSearchLimiter(): AsyncSlotLimiter {
+  if (!ytSearchLimiterInstance) {
+    ytSearchLimiterInstance = new AsyncSlotLimiter(5);
+  }
+  return ytSearchLimiterInstance;
+}
+
+async function fetchSearchMetadataResilient(
+  query: string,
+  videoOnly = true,
+  sortByLatest = false,
+  limit = 25,
+): Promise<YoutubeTrackMetadata[]> {
+  return getYtSearchLimiter().run(async () => {
+    const errors: string[] = [];
+
+    // Tier 1: InnerTube WEB (up to 2 attempts with jittered backoff on 403/429/timeout)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const raw = await fetchInnerTubeSearchRaw(query, videoOnly, sortByLatest, 'WEB');
+        const items = collectSearchMetadataDeep(raw, limit);
+        if (items.length > 0) {
+          return items;
+        }
+      } catch (err) {
+        const msg = formatReadableNetworkError(err);
+        errors.push(`InnerTube WEB: ${msg}`);
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 350 + Math.floor(Math.random() * 250)));
+        }
+      }
+    }
+
+    // Tier 2: Direct YouTube HTML search (ytInitialData)
+    try {
+      const htmlRaw = await fetchYouTubeHtmlSearchRaw(query, videoOnly, sortByLatest);
+      const items = collectSearchMetadataDeep(htmlRaw, limit);
+      if (items.length > 0) {
+        return items;
+      }
+    } catch (err) {
+      errors.push(`HTML Search: ${formatReadableNetworkError(err)}`);
+    }
+
+    // Tier 3: InnerTube MWEB fallback
+    try {
+      const mwebRaw = await fetchInnerTubeSearchRaw(query, videoOnly, sortByLatest, 'MWEB');
+      const items = collectSearchMetadataDeep(mwebRaw, limit);
+      if (items.length > 0) {
+        return items;
+      }
+    } catch (err) {
+      errors.push(`InnerTube MWEB: ${formatReadableNetworkError(err)}`);
+    }
+
+    // Tier 4: YouTube Music (WEB_REMIX) fallback — bypasses WEB age-confirmation search filter on song titles
+    if (!sortByLatest) {
+      try {
+        const musicRaw = await fetchInnerTubeSearchRaw(query, true, false, 'WEB_REMIX');
+        const items = collectSearchMetadataDeep(musicRaw, limit);
+        if (items.length > 0) {
+          return items;
+        }
+      } catch (err) {
+        errors.push(`YT Music Search: ${formatReadableNetworkError(err)}`);
+      }
+    }
+
+    throw new Error(errors[0] || 'Gagal mencari metadata di YouTube');
+  });
+}
+
 async function searchYoutubeViaInnerTube(
   query: string,
   preferredVideoId?: string,
 ): Promise<YoutubeTrackMetadata | null> {
-  const raw = await fetchInnerTubeSearchRaw(query, !preferredVideoId, false);
-  const list = collectSearchMetadataDeep(raw, 20);
+  const list = await fetchSearchMetadataResilient(query, !preferredVideoId, false, 20);
   if (preferredVideoId) {
     return list.find((item) => item.videoId === preferredVideoId) || list[0] || null;
   }
@@ -526,12 +789,11 @@ export async function searchYoutubeMetadataCandidates(
           });
         }
       } else {
-        // Parallel lookup: oEmbed (exact title/author/thumb) + InnerTube (duration, views, publishedTime)
-        const [oembed, innerRaw] = await Promise.all([
+        // Parallel lookup: oEmbed (exact title/author/thumb) + InnerTube resilient search (duration, views, publishedTime)
+        const [oembed, innerItems] = await Promise.all([
           fetchYoutubeOEmbed(canonicalUrl),
-          fetchInnerTubeSearchRaw(directVideoId, false, false).catch(() => null),
+          fetchSearchMetadataResilient(directVideoId, false, false, 10).catch(() => []),
         ]);
-        const innerItems = innerRaw ? collectSearchMetadataDeep(innerRaw, 10) : [];
         const innerMatch = innerItems.find((item) => item.videoId === directVideoId);
 
         if (oembed?.title || innerMatch) {
@@ -555,17 +817,45 @@ export async function searchYoutubeMetadataCandidates(
       }
 
       if (results.length === 0) {
-        const raw = await fetchInnerTubeSearchRaw(directVideoId, false, false).catch(() => null);
-        if (raw) {
-          const items = collectSearchMetadataDeep(raw, 10);
-          const exact = items.find((item) => item.videoId === directVideoId);
-          pushUnique(exact || items[0]);
-        }
+        const items = await fetchSearchMetadataResilient(directVideoId, false, false, 10).catch(() => []);
+        const exact = items.find((item) => item.videoId === directVideoId);
+        pushUnique(exact || items[0]);
       }
 
       if (results.length === 0) {
         const byUrl = await searchYoutubeViaInnerTube(canonicalUrl, directVideoId).catch(() => null);
         pushUnique(byUrl);
+      }
+
+      if (results.length === 0) {
+        // Fallback to InnerTube player videoDetails metadata
+        try {
+          const player = await fetchInnerTubePlayerPayload(directVideoId, INNERTUBE_PLAYER_PROFILES[0]);
+          const vd = player.videoDetails as
+            | { title?: string; author?: string; lengthSeconds?: string; viewCount?: string }
+            | undefined;
+          if (vd?.title) {
+            const lenSec = Number(vd.lengthSeconds || 0);
+            const durText =
+              Number.isFinite(lenSec) && lenSec > 0
+                ? `${Math.floor(lenSec / 60)}:${String(Math.floor(lenSec % 60)).padStart(2, '0')}`
+                : 'Tidak diketahui';
+            pushUnique({
+              videoId: directVideoId,
+              title: vd.title.trim(),
+              channel: vd.author?.trim() || 'YouTube Channel',
+              durationText: durText,
+              ...(Number.isFinite(lenSec) && lenSec > 0 ? { durationSec: Math.round(lenSec) } : {}),
+              viewsText: vd.viewCount ? `${Number(vd.viewCount).toLocaleString('id-ID')} views` : '-',
+              youtubeUrl: canonicalUrl,
+              shortUrl: `https://youtu.be/${directVideoId}`,
+              thumbnailUrl: `https://i.ytimg.com/vi/${directVideoId}/hqdefault.jpg`,
+              metadataSource: 'YouTube InnerTube Player',
+            });
+          }
+        } catch {
+          // ignore
+        }
       }
 
       if (results.length === 0) {
@@ -588,17 +878,19 @@ export async function searchYoutubeMetadataCandidates(
 
     if (results.length < maxCandidates) {
       try {
-        const raw = await fetchInnerTubeSearchRaw(trimmed, true, Boolean(opts?.sortByLatest));
-        const items = collectSearchMetadataDeep(raw, Math.max(15, maxCandidates * 3));
+        const items = await fetchSearchMetadataResilient(
+          trimmed,
+          true,
+          Boolean(opts?.sortByLatest),
+          Math.max(15, maxCandidates * 3),
+        );
         for (const item of items) {
           pushUnique(item);
           if (results.length >= maxCandidates) break;
         }
       } catch (err) {
         if (results.length === 0) {
-          throw new Error(
-            `Gagal mencari lagu di YouTube API: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
-          );
+          throw new Error(formatReadableNetworkError(err));
         }
       }
     }
@@ -715,19 +1007,24 @@ export async function searchYoutubeCandidatesUnderMaxDuration(
       }
     }
 
-    const raw = await fetchInnerTubeSearchRaw(trimmed, true);
-    const candidates = collectSearchMetadataDeep(raw, 25);
-    for (const meta of candidates) {
-      const sec = parseDurationToSeconds(meta.durationText);
-      if (sec !== null && sec > 0 && sec < maxSeconds) {
-        pushCandidate({
-          ...meta,
-          durationSec: sec,
-        });
-        if (collected.length >= maxCandidates) {
-          setCachedValue(underMaxDurationCache, cacheKey, collected);
-          return collected;
+    try {
+      const candidates = await fetchSearchMetadataResilient(trimmed, true, false, 25);
+      for (const meta of candidates) {
+        const sec = parseDurationToSeconds(meta.durationText);
+        if (sec !== null && sec > 0 && sec < maxSeconds) {
+          pushCandidate({
+            ...meta,
+            durationSec: sec,
+          });
+          if (collected.length >= maxCandidates) {
+            setCachedValue(underMaxDurationCache, cacheKey, collected);
+            return collected;
+          }
         }
+      }
+    } catch (err) {
+      if (collected.length === 0) {
+        throw new Error(formatReadableNetworkError(err));
       }
     }
 
@@ -780,7 +1077,7 @@ class AsyncSlotLimiter {
   }
 }
 
-const theresavLimiter = new AsyncSlotLimiter(6);
+const theresavLimiter = new AsyncSlotLimiter(10);
 
 async function fetchJsonWithTimeout(
   url: string,
@@ -1257,7 +1554,7 @@ async function resolveViaInnerTubePlayerAudio(
 
   const safeUrl = validateExternalDownloadUrl(chosen.url);
   if (!opts?.skipProbe) {
-    const probe = await probeDownloadableMediaUrl(safeUrl, '', BROWSER_UA);
+    const probe = await probeDownloadableMediaUrl(safeUrl, '', profile.userAgent);
     if (!probe.ok) {
       throw new Error(`Stream InnerTube ${profile.label} ditolak (${probe.reason || `HTTP ${probe.status}`})`);
     }
@@ -1301,27 +1598,29 @@ export async function resolveYoutubeAudio(
   );
 
   const primaryWatchUrl = urlVariants[0];
-  const secondaryUrl = urlVariants[1] || primaryWatchUrl;
+  const androidVrProfile = INNERTUBE_PLAYER_PROFILES[0];
+  const remainingProfiles = videoId ? INNERTUBE_PLAYER_PROFILES.slice(1) : [];
 
-  const plan: Array<{ label: string; run: () => Promise<ResolvedAudioTrack> }> = [
+  const fastTierSteps: Array<{ label: string; run: () => Promise<ResolvedAudioTrack> }> = [
     {
       label: 'Theresav EU YTMP3',
       run: () => resolveViaTheresavEndpoint('ytmp3', primaryWatchUrl, apiKey, 'api.theresav.eu', opts),
     },
-    ...(secondaryUrl !== primaryWatchUrl
+    ...(videoId && androidVrProfile
       ? [
           {
-            label: 'Theresav EU YTMP3 (short)',
-            run: () => resolveViaTheresavEndpoint('ytmp3', secondaryUrl, apiKey, 'api.theresav.eu', opts),
+            label: `InnerTube ${androidVrProfile.label}`,
+            run: () => resolveViaInnerTubePlayerAudio(videoId, androidVrProfile, opts),
           },
         ]
       : []),
-    ...(videoId
-      ? INNERTUBE_PLAYER_PROFILES.map((profile) => ({
-          label: `InnerTube ${profile.label}`,
-          run: () => resolveViaInnerTubePlayerAudio(videoId, profile, opts),
-        }))
-      : []),
+  ];
+
+  const fallbackPlan: Array<{ label: string; run: () => Promise<ResolvedAudioTrack> }> = [
+    ...remainingProfiles.map((profile) => ({
+      label: `InnerTube ${profile.label}`,
+      run: () => resolveViaInnerTubePlayerAudio(videoId!, profile, opts),
+    })),
     {
       label: 'Theresav COM YTMP3',
       run: () => resolveViaTheresavEndpoint('ytmp3', primaryWatchUrl, apiKey, 'api.theresav.com', opts),
@@ -1342,8 +1641,30 @@ export async function resolveYoutubeAudio(
 
   return theresavLimiter.run(async () => {
     const errors: string[] = [];
-    for (let i = 0; i < plan.length; i += 1) {
-      const step = plan[i];
+
+    try {
+      const fastResolved = await Promise.any(
+        fastTierSteps.map((step) =>
+          step.run().catch((err) => {
+            const msg = err instanceof Error ? err.message : 'unknown error';
+            errors.push(`${step.label}: ${msg}`);
+            store.addLog('WARN', 'YT_DOWNLOADER', `${step.label} (${primaryWatchUrl}) failed: ${msg}`);
+            throw err;
+          }),
+        ),
+      );
+      ytAudioResolveCache.set(cacheKey, {
+        value: fastResolved,
+        expiresAt: Date.now() + YT_AUDIO_CACHE_TTL_MS,
+      });
+      store.addLog('INFO', 'YT_DOWNLOADER', `Resolved "${fastResolved.title}" via ${fastResolved.provider}`);
+      return fastResolved;
+    } catch {
+      // Fall through to sequential fallback providers
+    }
+
+    for (let i = 0; i < fallbackPlan.length; i += 1) {
+      const step = fallbackPlan[i];
       try {
         const resolved = await step.run();
         ytAudioResolveCache.set(cacheKey, {
@@ -1356,9 +1677,6 @@ export async function resolveYoutubeAudio(
         const msg = err instanceof Error ? err.message : 'unknown error';
         errors.push(`${step.label}: ${msg}`);
         store.addLog('WARN', 'YT_DOWNLOADER', `${step.label} (${primaryWatchUrl}) failed: ${msg}`);
-        if (i < plan.length - 1) {
-          await new Promise((r) => setTimeout(r, 120));
-        }
       }
     }
 
@@ -1489,7 +1807,7 @@ async function resolveVideoViaInnerTube(
 
   const safeUrl = validateExternalDownloadUrl(chosen.url);
   if (!skipProbe) {
-    const probe = await probeDownloadableMediaUrl(safeUrl, '', BROWSER_UA);
+    const probe = await probeDownloadableMediaUrl(safeUrl, '', profile.userAgent);
     if (!probe.ok) {
       throw new Error(`Stream video InnerTube ${profile.label} ditolak (${probe.reason || `HTTP ${probe.status}`})`);
     }
