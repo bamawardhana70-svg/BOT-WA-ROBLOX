@@ -42,6 +42,7 @@ import {
   type SendButtonsOptions,
 } from './commands.js';
 import { canConsumePlainGameReply } from './games.js';
+import { canConsumePlainLiveWebReply } from './liveWeb.js';
 import {
   fetchPrayerScheduleForDate,
   formatPrayerAnnouncementMessage,
@@ -1633,10 +1634,11 @@ class WhatsappBotManager {
 
           if (!text) return;
 
-          // Only react to valid dot commands, active batch replies, active .sa media, or active game replies
+          // Only react to valid dot commands, active batch replies, active .sa media, active game replies, or active .play live web replies
           if (
             !isBotCommandOrBatchReply(waPhone, text) &&
-            !canConsumePlainGameReply(remoteJid, waPhone, rawText)
+            !canConsumePlainGameReply(remoteJid, waPhone, rawText) &&
+            !canConsumePlainLiveWebReply(remoteJid, waPhone, rawText)
           ) {
             return;
           }
@@ -1776,6 +1778,26 @@ class WhatsappBotManager {
                 });
               }
             }
+            if (options.urlButtons && options.urlButtons.length > 0) {
+              for (const ub of options.urlButtons) {
+                try {
+                  const parsed = new URL(ub.url);
+                  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                    const safeHref = parsed.toString();
+                    nativeButtons.push({
+                      name: 'cta_url',
+                      buttonParamsJson: JSON.stringify({
+                        display_text: ub.text,
+                        url: safeHref,
+                        merchant_url: safeHref,
+                      }),
+                    });
+                  }
+                } catch {
+                  // skip invalid URL button
+                }
+              }
+            }
 
             if (nativeButtons.length === 0) {
               return sendWithPhoto(jid, options.body, options.imageBuffer, options.mentions, opts);
@@ -1798,7 +1820,10 @@ class WhatsappBotManager {
                 headerImage = await this.getOrUploadDefaultHeaderImage(sock);
               }
 
-              const buildAndRelay = async (hdrImg?: proto.Message.IImageMessage) => {
+              const buildAndRelay = async (
+                hdrImg?: proto.Message.IImageMessage,
+                buttonsList: Array<{ name: string; buttonParamsJson: string }> = nativeButtons,
+              ) => {
                 const interactiveContent = proto.Message.InteractiveMessage.create({
                   header: proto.Message.InteractiveMessage.Header.create({
                     title: options.title || '',
@@ -1813,7 +1838,7 @@ class WhatsappBotManager {
                     text: options.footer || 'BAXDEV BOT',
                   }),
                   nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
-                    buttons: nativeButtons,
+                    buttons: buttonsList,
                     messageParamsJson: '',
                     messageVersion: 1,
                   }),
@@ -1874,10 +1899,18 @@ class WhatsappBotManager {
               try {
                 return await buildAndRelay(headerImage);
               } catch (relayErr) {
+                const buttonsWithoutUrl = nativeButtons.filter((b) => b.name !== 'cta_url');
+                if (buttonsWithoutUrl.length > 0 && buttonsWithoutUrl.length < nativeButtons.length) {
+                  try {
+                    return await buildAndRelay(headerImage, buttonsWithoutUrl);
+                  } catch {
+                    // fall through to header refresh retry
+                  }
+                }
                 if (!usingCustomImage && headerImage) {
                   this.cachedDefaultHeaderImage = null;
                   const freshHeader = await this.getOrUploadDefaultHeaderImage(sock);
-                  return await buildAndRelay(freshHeader);
+                  return await buildAndRelay(freshHeader, buttonsWithoutUrl.length > 0 ? buttonsWithoutUrl : nativeButtons);
                 }
                 throw relayErr;
               }

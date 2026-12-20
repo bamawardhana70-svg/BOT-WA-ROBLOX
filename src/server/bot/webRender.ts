@@ -47,7 +47,7 @@ function releaseRenderSlot(): void {
   if (next) next();
 }
 
-function ensureRenderWorkDir(): string {
+export function ensureRenderWorkDir(): string {
   if (!fs.existsSync(TMP_RENDER_BASE)) {
     fs.mkdirSync(TMP_RENDER_BASE, { recursive: true });
   }
@@ -59,7 +59,7 @@ function ensureRenderWorkDir(): string {
   return jobDir;
 }
 
-function safeResolveInDir(baseDir: string, filename: string): string {
+export function safeResolveInDir(baseDir: string, filename: string): string {
   const safeBase = path.resolve(baseDir);
   const resolved = path.resolve(safeBase, path.basename(filename));
   if (!resolved.startsWith(safeBase + path.sep)) {
@@ -294,7 +294,7 @@ export function getBrowserEnvironmentStatus(): {
   };
 }
 
-function scheduleBrowserIdleShutdown(): void {
+export function scheduleBrowserIdleShutdown(): void {
   if (browserIdleTimer) clearTimeout(browserIdleTimer);
   browserIdleTimer = setTimeout(() => {
     if (activeRenderJobs === 0 && sharedBrowser) {
@@ -305,7 +305,7 @@ function scheduleBrowserIdleShutdown(): void {
   }, 120_000);
 }
 
-async function getChromiumBrowser(): Promise<Browser> {
+export async function getChromiumBrowser(): Promise<Browser> {
   if (sharedBrowser && sharedBrowser.isConnected()) {
     scheduleBrowserIdleShutdown();
     return sharedBrowser;
@@ -458,7 +458,7 @@ export async function validateSafePublicUrl(rawInput: string): Promise<URL> {
   return parsed;
 }
 
-async function attachSsrfRouteGuard(
+export async function attachSsrfRouteGuard(
   context: BrowserContext,
   options: { sandboxAllowedCdnOnly?: boolean } = {},
 ): Promise<void> {
@@ -528,7 +528,7 @@ async function attachSsrfRouteGuard(
   });
 }
 
-async function encodeFramesToMp4(framePaths: string[], fps: number, outMp4Path: string): Promise<Buffer> {
+export async function encodeFramesToMp4(framePaths: string[], fps: number, outMp4Path: string): Promise<Buffer> {
   if (framePaths.length === 0) {
     throw new Error('Tidak ada frame video yang berhasil dirender.');
   }
@@ -1830,3 +1830,348 @@ export async function renderHtmlToPdf(rawInput: string): Promise<{ buffer: Buffe
     scheduleBrowserIdleShutdown();
   }
 }
+
+export type HtmlFileRenderMode = 'desktop' | 'mobile' | 'full' | 'mp4' | 'pdf';
+
+export interface HtmlFileRenderResult {
+  kind: 'img' | 'mp4' | 'pdf';
+  buffer: Buffer;
+  mode: HtmlFileRenderMode;
+  title: string;
+  width: number;
+  height: number;
+  durationSec: number;
+  consoleErrors: string[];
+  elapsedMs: number;
+}
+
+export async function renderHtmlFileToMedia(
+  rawHtml: string,
+  options: {
+    mode?: HtmlFileRenderMode;
+    durationSec?: number;
+    width?: number;
+    height?: number;
+  } = {},
+): Promise<HtmlFileRenderResult> {
+  const startedAt = Date.now();
+  const trimmed = rawHtml.trim();
+  if (!trimmed) {
+    throw new Error('Isi file HTML tidak boleh kosong.');
+  }
+  if (trimmed.length > 1_500_000) {
+    throw new Error('Ukuran file HTML terlalu besar (maksimal 1,5 MB).');
+  }
+
+  const mode: HtmlFileRenderMode = options.mode || 'desktop';
+  const isMobile = mode === 'mobile';
+  const width = options.width || (isMobile ? 412 : mode === 'mp4' ? 960 : 1280);
+  const height = options.height || (isMobile ? 844 : mode === 'mp4' ? 540 : 800);
+  const durationSec = Math.max(2, Math.min(8, Math.round(options.durationSec || 4)));
+
+  const htmlDoc =
+    /^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)
+      ? trimmed
+      : `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; }
+</style>
+</head>
+<body>
+${trimmed}
+</body>
+</html>`;
+
+  await acquireRenderSlot();
+  let context: BrowserContext | null = null;
+  let workDir: string | null = null;
+
+  try {
+    const browser = await getChromiumBrowser();
+    context = await browser.newContext({
+      viewport: { width, height },
+      deviceScaleFactor: isMobile ? 2 : 1,
+      isMobile,
+      hasTouch: isMobile,
+    });
+    await attachSsrfRouteGuard(context, { sandboxAllowedCdnOnly: true });
+
+    const page = await context.newPage();
+    page.setDefaultTimeout(20_000);
+
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => {
+      if (consoleErrors.length < 5) consoleErrors.push(err.message.slice(0, 140));
+    });
+
+    await page.setContent(htmlDoc, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+    await page.waitForLoadState('networkidle', { timeout: 3_500 }).catch(() => {});
+    await page.waitForTimeout(450);
+
+    const title = (await page.title().catch(() => '')) || 'HTML Document';
+
+    if (mode === 'pdf') {
+      const pdfBuf = await page.pdf({
+        format: 'A4',
+        printBackground: true,
+        margin: { top: '12mm', right: '10mm', bottom: '12mm', left: '10mm' },
+      });
+      return {
+        kind: 'pdf',
+        buffer: Buffer.from(pdfBuf),
+        mode,
+        title,
+        width,
+        height,
+        durationSec: 0,
+        consoleErrors,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+
+    if (mode === 'mp4') {
+      workDir = ensureRenderWorkDir();
+      const fps = 15;
+      const totalFrames = durationSec * fps;
+      const framePaths: string[] = [];
+      for (let i = 0; i < totalFrames; i += 1) {
+        const frameFile = safeResolveInDir(workDir, `frame_${String(i + 1).padStart(4, '0')}.jpg`);
+        const frameBuf = await page.screenshot({ type: 'jpeg', quality: 88, animations: 'allow' });
+        fs.writeFileSync(frameFile, frameBuf);
+        framePaths.push(frameFile);
+        await page.waitForTimeout(Math.round(1000 / fps));
+      }
+      const outMp4 = safeResolveInDir(workDir, 'renderhtml.mp4');
+      const mp4Buffer = await encodeFramesToMp4(framePaths, fps, outMp4);
+      return {
+        kind: 'mp4',
+        buffer: mp4Buffer,
+        mode,
+        title,
+        width,
+        height,
+        durationSec,
+        consoleErrors,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+
+    const rawShot = await page.screenshot({
+      type: 'png',
+      fullPage: mode === 'full',
+      animations: 'allow',
+    });
+
+    let outBuffer: Buffer = rawShot;
+    let meta = await sharp(outBuffer).metadata();
+    if (mode === 'full' && (meta.height || 0) > 6500) {
+      outBuffer = await sharp(rawShot)
+        .extract({ left: 0, top: 0, width: meta.width || width, height: 6500 })
+        .jpeg({ quality: 90 })
+        .toBuffer();
+      meta = await sharp(outBuffer).metadata();
+    } else if (outBuffer.length > 4 * 1024 * 1024) {
+      outBuffer = await sharp(rawShot).jpeg({ quality: 90 }).toBuffer();
+      meta = await sharp(outBuffer).metadata();
+    }
+
+    return {
+      kind: 'img',
+      buffer: outBuffer,
+      mode,
+      title,
+      width: meta.width || width,
+      height: meta.height || height,
+      durationSec: 0,
+      consoleErrors,
+      elapsedMs: Date.now() - startedAt,
+    };
+  } finally {
+    if (context) await context.close().catch(() => {});
+    if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
+    releaseRenderSlot();
+    scheduleBrowserIdleShutdown();
+  }
+}
+
+export interface CloneWebResult {
+  htmlBuffer: Buffer;
+  previewBuffer: Buffer;
+  fileName: string;
+  title: string;
+  finalUrl: string;
+  sizeBytes: number;
+  inlinedStyles: number;
+  elementCount: number;
+  elapsedMs: number;
+}
+
+export async function cloneWebsiteToHtml(rawUrl: string): Promise<CloneWebResult> {
+  const startedAt = Date.now();
+  const safeUrl = await validateSafePublicUrl(rawUrl);
+
+  await acquireRenderSlot();
+  let context: BrowserContext | null = null;
+
+  try {
+    const browser = await getChromiumBrowser();
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      deviceScaleFactor: 1,
+      userAgent:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    });
+    await attachSsrfRouteGuard(context, { sandboxAllowedCdnOnly: false });
+
+    const page = await context.newPage();
+    page.setDefaultTimeout(25_000);
+
+    try {
+      await page.goto(safeUrl.toString(), { waitUntil: 'domcontentloaded', timeout: 24_000 });
+    } catch {
+      await page.goto(safeUrl.toString(), { waitUntil: 'commit', timeout: 15_000 });
+      await page.waitForTimeout(1_400);
+    }
+    await page.waitForLoadState('networkidle', { timeout: 6_000 }).catch(() => {});
+    await page.waitForTimeout(700);
+
+    const finalUrl = page.url();
+    const validatedFinal = await validateSafePublicUrl(finalUrl);
+    const title = (await page.title().catch(() => '')) || validatedFinal.hostname;
+
+    const previewBuffer = await page.screenshot({
+      type: 'jpeg',
+      quality: 80,
+      animations: 'allow',
+    });
+
+    // Pure JS string to avoid tsx/esbuild __name injection inside browser context
+    const cloneScript = `((baseUrl) => {
+      function absUrl(val) {
+        if (!val) return val;
+        const t = String(val).trim();
+        if (!t || /^(data:|blob:|mailto:|tel:|javascript:|#)/i.test(t)) return val;
+        try { return new URL(t, baseUrl).href; } catch { return val; }
+      }
+
+      const cloneDoc = document.documentElement.cloneNode(true);
+      const attrs = ['href', 'src', 'poster', 'action'];
+      for (let i = 0; i < attrs.length; i++) {
+        const attr = attrs[i];
+        const els = cloneDoc.querySelectorAll('[' + attr + ']');
+        for (let j = 0; j < els.length; j++) {
+          const el = els[j];
+          const raw = el.getAttribute(attr);
+          if (raw) el.setAttribute(attr, absUrl(raw));
+        }
+      }
+
+      const srcsetEls = cloneDoc.querySelectorAll('[srcset]');
+      for (let s = 0; s < srcsetEls.length; s++) {
+        const el = srcsetEls[s];
+        const rawSet = el.getAttribute('srcset') || '';
+        const rewritten = rawSet.split(',').map(function (part) {
+          const tokens = part.trim().split(/\\s+/);
+          if (!tokens[0]) return part;
+          tokens[0] = absUrl(tokens[0]);
+          return tokens.join(' ');
+        }).join(', ');
+        el.setAttribute('srcset', rewritten);
+      }
+
+      let inlinedStyles = 0;
+      const head = cloneDoc.querySelector('head') || cloneDoc.insertBefore(document.createElement('head'), cloneDoc.firstChild);
+      if (!cloneDoc.querySelector('meta[charset]')) {
+        const m = document.createElement('meta');
+        m.setAttribute('charset', 'utf-8');
+        head.insertBefore(m, head.firstChild);
+      }
+
+      const existingBase = cloneDoc.querySelector('base');
+      if (existingBase) existingBase.remove();
+
+      try {
+        const sheets = Array.from(document.styleSheets || []);
+        const linkEls = Array.from(cloneDoc.querySelectorAll('link[rel~="stylesheet"]'));
+        for (let k = 0; k < sheets.length; k++) {
+          const sh = sheets[k];
+          if (!sh.href) continue;
+          let cssText = '';
+          try {
+            const rules = sh.cssRules;
+            if (rules && rules.length) {
+              const parts = [];
+              for (let r = 0; r < rules.length; r++) {
+                parts.push(rules[r].cssText);
+              }
+              cssText = parts.join('\\n');
+            }
+          } catch {
+            cssText = '';
+          }
+          if (cssText && cssText.length < 400000) {
+            const styleEl = document.createElement('style');
+            styleEl.setAttribute('data-cloned-from', sh.href);
+            styleEl.textContent = cssText;
+            head.appendChild(styleEl);
+            inlinedStyles++;
+            for (let l = 0; l < linkEls.length; l++) {
+              if (linkEls[l].getAttribute('href') === sh.href) {
+                linkEls[l].remove();
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore stylesheet access issues
+      }
+
+      const elementCount = cloneDoc.querySelectorAll('*').length;
+      const serialized = '<!DOCTYPE html>\\n' + cloneDoc.outerHTML;
+      return {
+        html: serialized,
+        inlinedStyles: inlinedStyles,
+        elementCount: elementCount
+      };
+    })(${JSON.stringify(validatedFinal.toString())})`;
+
+    const extracted = (await page.evaluate(cloneScript)) as {
+      html: string;
+      inlinedStyles: number;
+      elementCount: number;
+    };
+
+    const maxBytes = 2_500_000;
+    let htmlStr = extracted.html || '';
+    if (Buffer.byteLength(htmlStr, 'utf8') > maxBytes) {
+      htmlStr = htmlStr.slice(0, maxBytes);
+    }
+    const htmlBuffer = Buffer.from(htmlStr, 'utf8');
+    const safeSlug = validatedFinal.hostname
+      .replace(/^www\./i, '')
+      .replace(/[^a-z0-9.-]/gi, '_')
+      .slice(0, 40) || 'website';
+
+    return {
+      htmlBuffer,
+      previewBuffer,
+      fileName: `clone-${safeSlug}.html`,
+      title,
+      finalUrl: validatedFinal.toString(),
+      sizeBytes: htmlBuffer.length,
+      inlinedStyles: extracted.inlinedStyles,
+      elementCount: extracted.elementCount,
+      elapsedMs: Date.now() - startedAt,
+    };
+  } finally {
+    if (context) await context.close().catch(() => {});
+    releaseRenderSlot();
+    scheduleBrowserIdleShutdown();
+  }
+}
+

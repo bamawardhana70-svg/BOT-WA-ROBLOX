@@ -201,23 +201,51 @@ import {
 } from './fun.js';
 import {
   captureWebsiteMedia,
+  cloneWebsiteToHtml,
   getBrowserEnvironmentStatus,
   installBrowserEngine,
   lookupWhoisDomain,
   readWebPageContent,
   RENDER_JS_DEMOS,
   renderCodeCardImage,
+  renderHtmlFileToMedia,
   renderHtmlToPdf,
   renderJsToMedia,
   renderWebPageToPdf,
+  type HtmlFileRenderMode,
   type InstallableBrowserTarget,
   type RenderJsFormat,
   type SsWebMode,
 } from './webRender.js';
 
+import {
+  canConsumePlainLiveWebReply,
+  clickLiveWebCoordinates,
+  closeLiveWebSession,
+  controlLiveWeb,
+  getActiveLiveWebSummary,
+  openLiveWebHtmlSession,
+  openLiveWebSession,
+  recordLiveWebClip,
+  tapLiveWebElement,
+  typeIntoLiveWebElement,
+  type LiveWebFrameResult,
+  type LiveWebMode,
+} from './liveWeb.js';
+import {
+  getAiChatTurnCount,
+  resetAiChatSession,
+  sendAiChatMessage,
+} from './aiChat.js';
+
 export interface QuickReplyButton {
   id: string;
   text: string;
+}
+
+export interface UrlButton {
+  text: string;
+  url: string;
 }
 
 export interface ListSection {
@@ -242,6 +270,7 @@ export interface SendButtonsOptions {
     sections: ListSection[];
   };
   buttons?: QuickReplyButton[];
+  urlButtons?: UrlButton[];
 }
 
 export interface GroupParticipantInfo {
@@ -732,6 +761,22 @@ export const DOT_COMMANDS = new Set([
   '.livephoto',
   '.livepic',
   '.tofotolive',
+  '.ai',
+  '.ask',
+  '.aichat',
+  '.tanya',
+  '.play',
+  '.liveweb',
+  '.weblive',
+  '.browserplay',
+  '.renderhtml',
+  '.html',
+  '.htmlrender',
+  '.playhtml',
+  '.cloneweb',
+  '.clone',
+  '.saveweb',
+  '.grabweb',
   '.ssweb',
   '.ss',
   '.ssmobile',
@@ -1231,6 +1276,11 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '╰────────────────────',
     '',
     '╭─「 *SS WEB, RENDER JS & DEVELOPER* 」',
+    '│ ▸ *.ai* `<pertanyaan>` · *.ai reset* — Chat AI pintar (bisa reply gambar)',
+    '│ ▸ *.play* `<url>` — Live Web interaktif bisa disentuh langsung di pesan WA',
+    '│ ▸ *.renderhtml* `[mobile|full|mp4|pdf|live]` — Reply file HTML/SVG/TXT jadi gambar, video, PDF, atau Live Web',
+    '│ ▸ *.playhtml* — Reply file HTML untuk langsung dibuka sebagai Live Web interaktif',
+    '│ ▸ *.cloneweb* `<url>` — Clone tampilan & CSS website jadi file `.html` siap pakai',
     '│ ▸ *.ssweb* `<url>` `[mobile|full|mp4]` — Screenshot website / video scroll MP4',
     '│ ▸ *.ssmobile* · *.ssfull* · *.ssvid* `<url>` — SS HP, Full Page, atau Video',
     '│ ▸ *.renderjs* `[img|mp4]` `<kode>` — Render JS / Remotion / JSX / HTML ke IMG atau MP4',
@@ -1416,6 +1466,10 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     {
       title: 'SS WEB, RENDER JS & WEB TOOLS',
       rows: [
+        { id: '.ai', title: 'Chat AI Pintar (.ai)', description: 'Tanya jawab AI multi-turn & analisis foto via Gemini' },
+        { id: '.play', title: 'Live Web Interaktif (.play)', description: 'Buka & sentuh website live langsung di dalam pesan WA' },
+        { id: '.renderhtml', title: 'Render File HTML (.renderhtml)', description: 'Reply file HTML jadi IMG, MP4, PDF, atau Live Web' },
+        { id: '.cloneweb', title: 'Clone Website (.cloneweb)', description: 'Ambil tampilan HTML & CSS website menjadi file .html' },
         { id: '.ssweb', title: 'Screenshot Web (.ssweb)', description: 'Tangkap layar website Desktop, Mobile, Full, atau Video MP4' },
         { id: '.ssmobile', title: 'Screenshot Web HP (.ssmobile)', description: 'Capture tampilan website dalam mode layar smartphone' },
         { id: '.ssvid', title: 'Video Scroll Web (.ssvid)', description: 'Rekam scroll halaman web langsung menjadi video MP4' },
@@ -2861,15 +2915,19 @@ async function executeIncomingWhatsappCommand(params: {
     }
   }
 
+  let effectiveRawText = rawText;
   if (!rawText.startsWith('.')) {
     const gameReply = submitGameReply(waJid, waPhone, senderName || formatUserId(waPhone), rawText);
     if (gameReply.matched && gameReply.replyText) {
       await sendText(waJid, gameReply.replyText);
       return 'success';
     }
+    if (canConsumePlainLiveWebReply(waJid, waPhone, rawText)) {
+      effectiveRawText = `.play ${rawText.trim()}`;
+    }
   }
 
-  const [cmdRaw, ...restParts] = rawText.split(/\s+/);
+  const [cmdRaw, ...restParts] = effectiveRawText.split(/\s+/);
   const cmd = cmdRaw.toLowerCase();
 
   if (cmd === '.start' || cmd === '.menu' || cmd === '.help') {
@@ -11627,6 +11685,808 @@ async function executeIncomingWhatsappCommand(params: {
     } catch (err) {
       await sendText(waJid, `Gagal membuat stiker ${cmd}: ${err instanceof Error ? err.message : 'error'}`);
       return 'failed';
+    }
+  }
+
+  if (
+    cmd === '.ai' ||
+    cmd === '.ask' ||
+    cmd === '.aichat' ||
+    cmd === '.tanya'
+  ) {
+    const inlinePrompt = effectiveRawText.replace(/^\.(ai|ask|aichat|tanya)\b/i, '').trim();
+    const lowArg = inlinePrompt.toLowerCase();
+
+    if (lowArg === 'reset' || lowArg === 'clear' || lowArg === 'baru' || lowArg === 'hapus') {
+      const hadHistory = resetAiChatSession(waJid, waPhone);
+      await sendText(
+        waJid,
+        hadHistory
+          ? '✅ Riwayat percakapan AI kamu sudah direset. Mulai obrolan baru dengan *.ai <pertanyaan>*.'
+          : 'ℹ️ Belum ada riwayat percakapan AI yang tersimpan.',
+      );
+      return 'success';
+    }
+
+    const imageBuffer = getImageBuffer ? await getImageBuffer().catch(() => null) : null;
+    const promptText =
+      inlinePrompt ||
+      quotedText?.trim() ||
+      (imageBuffer ? 'Jelaskan gambar ini secara singkat dan jelas dalam Bahasa Indonesia.' : '');
+
+    if (!promptText) {
+      const turnCount = getAiChatTurnCount(waJid, waPhone);
+      await sendButtons(waJid, {
+        title: 'BAXDEV AI CHAT (.ai)',
+        body: [
+          'Asisten AI pintar langsung di chat WhatsApp/Telegram! Mendukung percakapan nyambung (multi-turn hingga 8 giliran) dan analisis foto.',
+          '',
+          `💬 Riwayat aktif : ${turnCount} pesan`,
+          '',
+          '📌 *Cara Pakai:*',
+          '• *.ai Jelaskan apa itu API secara singkat*',
+          '• Reply foto + *.ai Ini gambar apa?*',
+          '• *.ai reset* — Hapus riwayat obrolan',
+        ].join('\n'),
+        footer: 'BAXDEV AI · Powered by Gemini',
+        buttons: [
+          { id: '.ai Jelaskan secara singkat apa itu API?', text: '🤖 Apa itu API?' },
+          { id: '.ai Buatkan pantun lucu 4 baris', text: '😄 Pantun Lucu' },
+          { id: '.ai reset', text: '🧹 Reset Chat' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(waJid, '🤖 AI sedang berpikir...');
+    try {
+      let jpegImage: Buffer | null = null;
+      if (imageBuffer && imageBuffer.length > 0) {
+        jpegImage = await sharp(imageBuffer)
+          .resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 82 })
+          .toBuffer();
+      }
+      const res = await sendAiChatMessage({
+        waJid,
+        waPhone,
+        prompt: promptText,
+        imageBuffer: jpegImage,
+        imageMimeType: 'image/jpeg',
+      });
+
+      const body = res.reply.slice(0, 3600);
+      await sendButtons(waJid, {
+        title: 'BAXDEV AI CHAT',
+        subtitle: `Riwayat ${res.turnCount}/8 · Reply untuk lanjut ngobrol`,
+        body,
+        footer: 'BAXDEV AI · Ketik .ai <lanjutan>',
+        buttons: [{ id: '.ai reset', text: '🧹 Reset Chat' }],
+      });
+      store.addLog('INFO', 'BOT_AI_CHAT', `[${platformLabel}] Answered .ai (${res.turnCount} turns, img=${Boolean(jpegImage)}) for ${waPhone}`);
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `❌ ${err instanceof Error ? err.message : 'Gagal menghubungi AI'}`,
+      );
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  const truncateSafe = (input: string, maxChars: number): string => {
+    const chars = Array.from(input);
+    return chars.length <= maxChars ? input : chars.slice(0, maxChars).join('');
+  };
+
+  const extractFirstHttpUrl = (text: string): string => {
+    const match = text.match(/https?:\/\/[^\s<>"']+/i);
+    if (!match) return '';
+    return match[0].replace(/[.,;:)>\]]+$/, '');
+  };
+
+  const sendLiveWebCard = async (frame: LiveWebFrameResult): Promise<void> => {
+    let hostLabel = frame.isLocalHtml ? 'HTML PREVIEW' : 'WEB';
+    if (!frame.isLocalHtml) {
+      try {
+        hostLabel = new URL(frame.url).hostname.replace(/^www\./i, '');
+      } catch {
+        // ignore hostname parse error
+      }
+    }
+    const maxScroll = Math.max(0, frame.scrollHeight - frame.viewportHeight);
+    const scrollPct = maxScroll > 0 ? Math.min(100, Math.round((frame.scrollY / maxScroll) * 100)) : 100;
+
+    const elementPreviewLines = frame.elements.slice(0, 6).map((el) => {
+      const icon = el.tag === 'input' || el.tag === 'textarea' ? '⌨️' : el.tag === 'a' ? '🔗' : '🔘';
+      return `${icon} *[${el.index}]* ${truncateSafe(el.label, 34)}`;
+    });
+
+    const canOpenExternal = !frame.isLocalHtml && /^https?:\/\//i.test(frame.url);
+    const bodyLines = [
+      `🌐 *${truncateSafe(frame.title, 72)}*`,
+      canOpenExternal
+        ? `🔗 ${truncateSafe(frame.url, 120)}`
+        : '📄 Sumber: File HTML Lokal (Sandboxed)',
+      `📱 ${frame.mode === 'mobile' ? 'HP' : 'Desktop'} · 📜 Scroll ${scrollPct}% · ⏱️ ${(frame.elapsedMs / 1000).toFixed(1)}s`,
+      `✨ ${frame.actionNote}`,
+      ...(elementPreviewLines.length > 0
+        ? ['', '*Elemen Sentuh Cepat:*', ...elementPreviewLines]
+        : []),
+      '',
+      canOpenExternal
+        ? `💡 Sentuh menu/tombol di bawah, balas angka *1–${Math.max(1, frame.elements.length)}*, ketik *.play type <no> <teks>*, atau klik *Buka Web Live*.`
+        : `💡 Sentuh menu/tombol di bawah, balas angka *1–${Math.max(1, frame.elements.length)}*, atau ketik *.play type <no> <teks>*.`,
+    ];
+
+    const elementRows = frame.elements.map((el) => {
+      const icon = el.tag === 'input' || el.tag === 'textarea' ? '⌨️' : el.tag === 'a' ? '🔗' : '🔘';
+      return {
+        id: `.play tap ${el.index}`,
+        title: truncateSafe(`[${el.index}] ${icon} ${el.label}`, 24),
+        description:
+          el.tag === 'input' || el.tag === 'textarea'
+            ? `Kolom input · ketik .play type ${el.index} <teks>`
+            : truncateSafe(el.href || el.role || el.tag, 70),
+      };
+    });
+
+    const controlRows = [
+      { id: '.play down', title: '⬇️ Scroll Bawah', description: 'Geser halaman live ke bawah' },
+      { id: '.play up', title: '⬆️ Scroll Atas', description: 'Geser halaman live ke atas' },
+      ...(frame.canGoBack
+        ? [{ id: '.play back', title: '⬅️ Kembali (Back)', description: 'Kembali ke halaman sebelumnya' }]
+        : []),
+      { id: '.play reload', title: '🔄 Refresh Halaman', description: 'Muat ulang halaman web live' },
+      { id: '.play anim 4', title: '🎬 Rekam Live MP4', description: 'Rekam animasi web berjalan (4 detik MP4)' },
+      {
+        id: frame.mode === 'mobile' ? '.play desktop' : '.play mobile',
+        title: frame.mode === 'mobile' ? '🖥️ Mode Desktop' : '📱 Mode HP',
+        description: 'Ganti ukuran layar web live',
+      },
+      {
+        id: frame.showPins ? '.play clean' : '.play pins',
+        title: frame.showPins ? '🧼 Sembunyikan Pin' : '📍 Tampilkan Pin',
+        description: 'Aktifkan/matikan angka sentuh di layar',
+      },
+      { id: '.play stop', title: '❌ Tutup Sesi Web', description: 'Hentikan browser live & bebaskan memori' },
+    ];
+
+    await sendButtons(waJid, {
+      title: truncateSafe(`LIVE WEB · ${hostLabel.toUpperCase()}`, 48),
+      subtitle: `${frame.mode.toUpperCase()} · ${frame.elements.length} elemen sentuh`,
+      body: bodyLines.join('\n'),
+      footer: 'BAXDEV LIVE WEB · Sentuh langsung di WA',
+      imageBuffer: frame.imageBuffer,
+      listButton: {
+        title: '👆 Sentuh & Kontrol',
+        sections: [
+          ...(elementRows.length > 0
+            ? [{ title: 'Sentuh Elemen di Layar', rows: elementRows.slice(0, 18) }]
+            : []),
+          { title: 'Kontrol Browser Live', rows: controlRows },
+        ],
+      },
+      // Keep max 3 native_flow buttons total (1 single_select + 1 quick_reply + 1 cta_url/refresh)
+      buttons: canOpenExternal
+        ? [{ id: '.play down', text: '⬇️ Scroll' }]
+        : [
+            { id: '.play down', text: '⬇️ Scroll' },
+            { id: '.play reload', text: '🔄 Refresh' },
+          ],
+      ...(canOpenExternal
+        ? { urlButtons: [{ text: '🌐 Buka Web Live', url: frame.url }] }
+        : {}),
+    });
+  };
+
+  if (
+    cmd === '.renderhtml' ||
+    cmd === '.html' ||
+    cmd === '.htmlrender' ||
+    cmd === '.playhtml'
+  ) {
+    const rawBody = effectiveRawText.replace(/^\.(renderhtml|html|htmlrender|playhtml)\b/i, '').trim();
+    const isPlayShortcut = cmd === '.playhtml';
+    const renderOpts: {
+      mode: HtmlFileRenderMode | 'live';
+      liveViewport: LiveWebMode;
+      durationSec: number;
+    } = {
+      mode: isPlayShortcut ? 'live' : 'desktop',
+      liveViewport: 'mobile',
+      durationSec: 4,
+    };
+    let remainingInline = rawBody;
+
+    const consumeFlagToken = (tok: string): boolean => {
+      const low = tok.toLowerCase();
+      if (low === 'mobile' || low === '--mobile' || low === 'hp') {
+        if (renderOpts.mode === 'live') renderOpts.liveViewport = 'mobile';
+        else renderOpts.mode = 'mobile';
+        return true;
+      }
+      if (low === 'desktop' || low === '--desktop' || low === 'pc') {
+        if (renderOpts.mode === 'live') renderOpts.liveViewport = 'desktop';
+        else renderOpts.mode = 'desktop';
+        return true;
+      }
+      if (low === 'full' || low === '--full' || low === 'fullpage') {
+        renderOpts.mode = 'full';
+        return true;
+      }
+      if (low === 'mp4' || low === '--mp4' || low === 'video' || low === 'vid') {
+        renderOpts.mode = 'mp4';
+        return true;
+      }
+      if (low === 'pdf' || low === '--pdf') {
+        renderOpts.mode = 'pdf';
+        return true;
+      }
+      if (low === 'live' || low === '--live' || low === 'play' || low === 'interaktif') {
+        renderOpts.mode = 'live';
+        return true;
+      }
+      const durMatch = low.match(/^([2-8])s$/);
+      if (durMatch) {
+        renderOpts.durationSec = Number.parseInt(durMatch[1], 10);
+        return true;
+      }
+      return false;
+    };
+
+    if (rawBody) {
+      const codeStartIdx = rawBody.search(/<|```/);
+      if (codeStartIdx === -1) {
+        const toks = rawBody.split(/\s+/).filter(Boolean);
+        const kept: string[] = [];
+        for (const t of toks) {
+          if (!consumeFlagToken(t)) kept.push(t);
+        }
+        remainingInline = kept.join(' ').trim();
+      } else {
+        const prefix = rawBody.slice(0, codeStartIdx).trim();
+        const codePart = rawBody.slice(codeStartIdx).trim();
+        if (prefix) {
+          const toks = prefix.split(/\s+/).filter(Boolean);
+          const kept: string[] = [];
+          for (const t of toks) {
+            if (!consumeFlagToken(t)) kept.push(t);
+          }
+          remainingInline = [kept.join(' ').trim(), codePart].filter(Boolean).join('\n').trim();
+        } else {
+          remainingInline = codePart;
+        }
+      }
+    }
+
+    const resolvedHtml = await resolveTextOrRepliedFile(remainingInline, 500_000);
+    if (resolvedHtml.binaryRejected) {
+      await sendText(waJid, `❌ ${resolvedHtml.binaryRejected}`);
+      return 'failed';
+    }
+
+    let htmlInput = resolvedHtml.text.trim();
+    const fenceMatch = htmlInput.match(/^```(?:html|htm|svg|xml|txt)?\s*\n([\s\S]*?)\n?```$/i);
+    if (fenceMatch) {
+      htmlInput = fenceMatch[1].trim();
+    }
+
+    if (!htmlInput) {
+      await sendButtons(waJid, {
+        title: 'RENDER FILE HTML (.renderhtml)',
+        body: [
+          'Reply file *.html / .htm / .svg / .txt* (maks 500 KB) atau tempel kode HTML langsung untuk dirender jadi Gambar, Video MP4, PDF A4, atau *Live Web Interaktif* yang bisa disentuh di WA!',
+          '',
+          '📌 *Cara Pakai (Reply File HTML):*',
+          '• *.renderhtml* — Screenshot Desktop HD',
+          '• *.renderhtml mobile* — Screenshot tampilan HP',
+          '• *.renderhtml full* — Screenshot Full Page panjang',
+          '• *.renderhtml mp4 5s* — Rekam animasi HTML jadi MP4 (2–8d)',
+          '• *.renderhtml pdf* — Cetak HTML jadi file PDF A4',
+          '• *.renderhtml live* / *.playhtml* — Buka HTML jadi *Live Web* bisa diklik!',
+          '',
+          '💡 Bisa juga langsung ketik: *.renderhtml <h1>Halo Dunia!</h1>*',
+        ].join('\n'),
+        footer: 'BAXDEV HTML ENGINE',
+        buttons: [
+          {
+            id: '.renderhtml <div style="padding:48px;background:linear-gradient(135deg,#0f172a,#1e293b);color:#fff;font-family:sans-serif;text-align:center;min-height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:center"><h1 style="font-size:48px;margin:0;color:#8cfe00">BAXDEV HTML LIVE</h1><p style="font-size:20px;opacity:.85">Contoh render HTML langsung dari WhatsApp</p></div>',
+            text: '🖼️ Tes Render HTML',
+          },
+          {
+            id: '.playhtml <div style="padding:36px;background:#0f172a;color:#fff;font-family:sans-serif;text-align:center;min-height:100vh"><h2>Demo HTML Interaktif</h2><p id="cnt" style="font-size:28px;color:#8cfe00">Klik: 0</p><button onclick="window.c=(window.c||0)+1;document.getElementById(\'cnt\').textContent=\'Klik: \'+window.c" style="padding:16px 28px;font-size:18px;border:none;border-radius:12px;background:#8cfe00;color:#000;font-weight:700">Sentuh Saya</button></div>',
+            text: '👆 Tes Live HTML',
+          },
+        ],
+      });
+      return 'failed';
+    }
+
+    if (renderOpts.mode === 'live') {
+      const waitKey = await sendText(
+        waJid,
+        `👆 Membuka *HTML Live Interaktif* (${renderOpts.liveViewport.toUpperCase()})${resolvedHtml.fileName ? ` dari *${resolvedHtml.fileName}*` : ''}...`,
+      );
+      try {
+        const frame = await openLiveWebHtmlSession(
+          waJid,
+          waPhone,
+          htmlInput,
+          resolvedHtml.fileName || 'HTML Live Preview',
+          renderOpts.liveViewport,
+        );
+        await sendLiveWebCard(frame);
+        store.addLog(
+          'INFO',
+          'BOT_RENDERHTML',
+          `[${platformLabel}] Opened HTML live preview (${renderOpts.liveViewport}, ${frame.elements.length} pins) for ${waPhone}`,
+        );
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          `❌ Gagal membuka HTML live: ${err instanceof Error ? err.message : 'terjadi kesalahan'}`,
+        );
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    const waitKey = await sendText(
+      waJid,
+      renderOpts.mode === 'mp4'
+        ? `🎬 Merender HTML menjadi video MP4 (${renderOpts.durationSec}d)...`
+        : renderOpts.mode === 'pdf'
+          ? `📄 Mencetak HTML menjadi dokumen PDF A4...`
+          : `🖼️ Merender HTML (${renderOpts.mode.toUpperCase()})${resolvedHtml.fileName ? ` · *${resolvedHtml.fileName}*` : ''}...`,
+    );
+
+    try {
+      const res = await renderHtmlFileToMedia(htmlInput, {
+        mode: renderOpts.mode,
+        durationSec: renderOpts.durationSec,
+      });
+      const caption = [
+        res.kind === 'mp4'
+          ? '🎬 *RENDER HTML → MP4*'
+          : res.kind === 'pdf'
+            ? '📄 *RENDER HTML → PDF*'
+            : '🖼️ *RENDER HTML → GAMBAR*',
+        `📝 Judul : *${truncateSafe(res.title || resolvedHtml.fileName || 'HTML Preview', 80)}*`,
+        ...(resolvedHtml.fileName ? [`📎 File  : ${resolvedHtml.fileName}`] : []),
+        `📐 Mode  : ${res.mode.toUpperCase()} (${res.width}×${res.height}) · ⏱️ ${(res.elapsedMs / 1000).toFixed(1)}s`,
+        ...(res.consoleErrors.length > 0
+          ? [`⚠️ Catatan: ${res.consoleErrors.length} pesan error script di halaman`]
+          : []),
+      ].join('\n');
+
+      if (res.kind === 'pdf') {
+        const baseName = (resolvedHtml.fileName || 'render-html')
+          .replace(/\.(html?|svg|txt)$/i, '')
+          .replace(/[^a-z0-9._-]/gi, '_')
+          .slice(0, 48) || 'render-html';
+        await sendDocument(waJid, res.buffer, `${baseName}.pdf`, 'application/pdf', caption);
+      } else if (res.kind === 'mp4') {
+        if (sendVideo) {
+          await sendVideo(waJid, res.buffer, caption);
+        } else {
+          await sendDocument(waJid, res.buffer, 'render-html.mp4', 'video/mp4', caption);
+        }
+      } else if (sendImage) {
+        await sendImage(waJid, res.buffer, caption);
+      } else {
+        await sendDocument(waJid, res.buffer, 'render-html.png', 'image/png', caption);
+      }
+      store.addLog(
+        'INFO',
+        'BOT_RENDERHTML',
+        `[${platformLabel}] Rendered HTML (${res.mode}/${res.kind}) in ${res.elapsedMs}ms for ${waPhone}`,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `❌ Gagal merender HTML: ${err instanceof Error ? err.message : 'terjadi kesalahan'}`,
+      );
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (
+    cmd === '.cloneweb' ||
+    cmd === '.clone' ||
+    cmd === '.saveweb' ||
+    cmd === '.grabweb'
+  ) {
+    const inlineCloneArg = effectiveRawText.replace(/^\.(cloneweb|clone|saveweb|grabweb)\b/i, '').trim();
+    const resolvedClone = inlineCloneArg
+      ? { text: inlineCloneArg, binaryRejected: false }
+      : await resolveTextOrRepliedFile('', 16_000);
+    const cloneText = resolvedClone.binaryRejected ? '' : resolvedClone.text.trim();
+    const targetCloneUrl = extractFirstHttpUrl(cloneText) || (cloneText.split(/\s+/)[0] || '');
+
+    if (!targetCloneUrl) {
+      await sendButtons(waJid, {
+        title: 'CLONE WEBSITE (.cloneweb)',
+        body: [
+          'Ambil halaman website publik beserta tampilan DOM & stylesheet CSS yang bisa di-inline menjadi satu file *.html* siap dibuka atau dirender ulang dengan *.renderhtml*.',
+          '',
+          '📌 *Cara Pakai:*',
+          '• *.cloneweb https://example.com*',
+          '• *.clone https://news.ycombinator.com*',
+          '• Atau reply pesan berisi link lalu ketik *.cloneweb*',
+          '',
+          '💡 Hasil berupa file *.html* + gambar preview + tombol cepat ke *.play*, *.ssfull*, dan *.web2pdf*.',
+        ].join('\n'),
+        footer: 'BAXDEV WEB CLONER',
+        buttons: [
+          { id: '.cloneweb https://example.com', text: '🧪 Tes example.com' },
+          { id: '.cloneweb https://news.ycombinator.com', text: '📰 Tes Hacker News' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(
+      waJid,
+      `🧬 Meng-clone tampilan & CSS dari *${targetCloneUrl}*...`,
+    );
+    try {
+      const res = await cloneWebsiteToHtml(targetCloneUrl);
+      const sizeKb = (res.sizeBytes / 1024).toFixed(1);
+      const docCaption = [
+        '🧬 *CLONE WEBSITE (.html)*',
+        `🌐 Judul  : *${truncateSafe(res.title, 80)}*`,
+        `🔗 Sumber : ${res.finalUrl}`,
+        `📦 Ukuran : ${sizeKb} KB · 🎨 ${res.inlinedStyles} CSS di-inline · 🧩 ${res.elementCount} elemen`,
+        `⏱️ Waktu  : ${(res.elapsedMs / 1000).toFixed(1)}s`,
+        '',
+        '💡 Reply file ini dengan *.renderhtml mobile* / *.renderhtml pdf* / *.playhtml* untuk melihat atau menyentuh hasilnya!',
+      ].join('\n');
+
+      await sendDocument(
+        waJid,
+        res.htmlBuffer,
+        res.fileName,
+        'text/html; charset=utf-8',
+        docCaption,
+      );
+
+      await sendButtons(waJid, {
+        title: truncateSafe(`PREVIEW CLONE · ${res.title}`, 48),
+        subtitle: `${sizeKb} KB · ${res.inlinedStyles} CSS di-inline`,
+        body: `✅ Berhasil meng-clone *${truncateSafe(res.title, 70)}*\n🔗 ${res.finalUrl}\n📎 File *${res.fileName}* sudah dikirim di atas.`,
+        footer: 'BAXDEV WEB CLONER',
+        imageBuffer: res.previewBuffer,
+        buttons: [
+          { id: `.play ${res.finalUrl}`, text: '👆 Live Web' },
+          { id: `.ssfull ${res.finalUrl}`, text: '📸 SS Full' },
+          { id: `.web2pdf ${res.finalUrl}`, text: '📄 PDF' },
+        ],
+      });
+
+      store.addLog(
+        'INFO',
+        'BOT_CLONEWEB',
+        `[${platformLabel}] Cloned ${res.finalUrl} (${sizeKb} KB, ${res.inlinedStyles} styles) in ${res.elapsedMs}ms for ${waPhone}`,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `❌ Gagal clone website: ${err instanceof Error ? err.message : 'URL gagal diakses'}`,
+      );
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (
+    cmd === '.play' ||
+    cmd === '.liveweb' ||
+    cmd === '.weblive' ||
+    cmd === '.browserplay'
+  ) {
+    const inlinePlayArg = effectiveRawText.replace(/^\.(play|liveweb|weblive|browserplay)\b/i, '').trim();
+    const resolvedPlay = inlinePlayArg
+      ? { text: inlinePlayArg, fileName: undefined, binaryRejected: false }
+      : await resolveTextOrRepliedFile('', 500_000);
+    const argStr = resolvedPlay.binaryRejected ? '' : resolvedPlay.text.trim();
+    const activeSummary = getActiveLiveWebSummary(waJid, waPhone);
+
+    // If user replied to an HTML/SVG file directly with ".play", open it in sandboxed live mode
+    const repliedLooksHtml =
+      !inlinePlayArg &&
+      Boolean(argStr) &&
+      (/\.(html?|svg)$/i.test(resolvedPlay.fileName || '') ||
+        /^<!doctype\s+html/i.test(argStr) ||
+        /^<html[\s>]/i.test(argStr));
+
+    if (repliedLooksHtml) {
+      const waitKey = await sendText(
+        waJid,
+        `👆 Membuka file HTML *${resolvedPlay.fileName || 'HTML Preview'}* dalam mode *Live Web*...`,
+      );
+      try {
+        const frame = await openLiveWebHtmlSession(
+          waJid,
+          waPhone,
+          argStr,
+          resolvedPlay.fileName || 'HTML Live Preview',
+          'mobile',
+        );
+        await sendLiveWebCard(frame);
+        store.addLog(
+          'INFO',
+          'BOT_LIVEWEB',
+          `[${platformLabel}] Opened replied HTML live (${frame.elements.length} pins) for ${waPhone}`,
+        );
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          `❌ Gagal membuka HTML live: ${err instanceof Error ? err.message : 'error'}`,
+        );
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    if (!argStr) {
+      if (activeSummary) {
+        try {
+          const frame = await controlLiveWeb(waJid, waPhone, 'reload');
+          await sendLiveWebCard(frame);
+          return 'success';
+        } catch (err) {
+          await sendText(waJid, `❌ Gagal menyegarkan sesi web: ${err instanceof Error ? err.message : 'error'}`);
+          return 'failed';
+        }
+      }
+      await sendButtons(waJid, {
+        title: 'LIVE WEB INTERAKTIF (.play)',
+        body: [
+          'Tampilkan & *sentuh langsung* halaman web live di dalam pesan WhatsApp — lengkap dengan pin sentuh, klik link/tombol, ketik input, scroll, animasi MP4, dan tombol *Buka Web Live* di browser in-app WA!',
+          '',
+          '📌 *Cara Pakai:*',
+          '• *.play https://wikipedia.org* — Buka web live mode HP',
+          '• *.play https://github.com desktop* — Mode layar Desktop',
+          '• Reply file *.html* lalu ketik *.play* — Buka HTML lokal live!',
+          '• *.play tap 3* (atau balas *3*) — Sentuh elemen nomor 3',
+          '• *.play type 1 jakarta* — Ketik teks ke kolom input 1',
+          '• *.play search 1 berita* — Ketik + tekan Enter otomatis',
+          '• *.play down* / *up* / *back* / *reload* — Navigasi halaman',
+          '• *.play click 50% 35%* — Sentuh titik koordinat layar',
+          '• *.play anim 4* — Rekam web berjalan jadi MP4 (2–6d)',
+          '• *.play stop* — Tutup sesi browser live',
+        ].join('\n'),
+        footer: 'BAXDEV LIVE WEB',
+        buttons: [
+          { id: '.play https://id.wikipedia.org', text: '🌐 Wikipedia Live' },
+          { id: '.play https://github.com', text: '💻 GitHub Live' },
+          { id: '.play https://news.ycombinator.com', text: '📰 Hacker News' },
+        ],
+      });
+      return 'failed';
+    }
+
+    // If user replied to a text message with ".play" (no inline arg), extract first URL from quoted text
+    const effectivePlayArg = !inlinePlayArg ? extractFirstHttpUrl(argStr) || argStr : argStr;
+    const parts = effectivePlayArg.split(/\s+/).filter(Boolean);
+    const firstLow = (parts[0] || '').toLowerCase();
+
+    // Stop / close session
+    if (firstLow === 'stop' || firstLow === 'close' || firstLow === 'tutup' || firstLow === 'keluar') {
+      const closed = await closeLiveWebSession(waJid, waPhone);
+      await sendText(
+        waJid,
+        closed
+          ? '✅ Sesi *Live Web* ditutup dan memori browser sudah dibersihkan.'
+          : 'ℹ️ Tidak ada sesi Live Web yang sedang aktif.',
+      );
+      return 'success';
+    }
+
+    // Record live animation MP4 clip
+    if (firstLow === 'anim' || firstLow === 'live' || firstLow === 'video' || firstLow === 'mp4') {
+      const sec = Number.parseInt(parts[1] || '4', 10) || 4;
+      const waitKey = await sendText(waJid, `🎬 Merekam tampilan live web berjalan (${Math.max(2, Math.min(6, sec))} detik MP4)...`);
+      try {
+        const clip = await recordLiveWebClip(waJid, waPhone, sec);
+        const caption = [
+          '🎬 *LIVE WEB CLIP (MP4)*',
+          `🌐 ${truncateSafe(clip.title, 80)}`,
+          `🔗 ${clip.url}`,
+          `⏱️ Durasi ${clip.durationSec}s · ${clip.mode.toUpperCase()}`,
+        ].join('\n');
+        if (sendVideo) {
+          await sendVideo(waJid, clip.videoBuffer, caption);
+        } else {
+          await sendText(waJid, caption);
+        }
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `❌ Gagal merekam live web: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Navigation / display actions on active session
+    const controlMap: Record<string, Parameters<typeof controlLiveWeb>[2]> = {
+      down: 'down',
+      scroll: 'down',
+      bawah: 'down',
+      up: 'up',
+      atas: 'up',
+      top: 'top',
+      bottom: 'bottom',
+      back: 'back',
+      kembali: 'back',
+      fwd: 'fwd',
+      forward: 'fwd',
+      maju: 'fwd',
+      reload: 'reload',
+      refresh: 'reload',
+      pins: 'pins',
+      pin: 'pins',
+      clean: 'clean',
+      bersih: 'clean',
+      mobile: 'mobile',
+      hp: 'mobile',
+      desktop: 'desktop',
+      pc: 'desktop',
+    };
+
+    const normalizedTwoWord = `${firstLow} ${(parts[1] || '').toLowerCase()}`.trim();
+    const mappedControl =
+      normalizedTwoWord === 'scroll down' || normalizedTwoWord === 'scroll bawah'
+        ? 'down'
+        : normalizedTwoWord === 'scroll up' || normalizedTwoWord === 'scroll atas'
+          ? 'up'
+          : normalizedTwoWord === 'muat ulang'
+            ? 'reload'
+            : controlMap[firstLow];
+
+    if (mappedControl && !(firstLow === 'mobile' || firstLow === 'desktop' ? parts.length >= 2 && /[./]/.test(parts[1]) : false)) {
+      const waitKey = await sendText(waJid, '⏳ Memperbarui layar web live...');
+      try {
+        const frame = await controlLiveWeb(waJid, waPhone, mappedControl);
+        await sendLiveWebCard(frame);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `❌ ${err instanceof Error ? err.message : 'Gagal mengontrol sesi web live'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Tap numbered element: ".play tap 3" or ".play 3"
+    if (firstLow === 'tap' || firstLow === 'klik' || /^\d{1,2}$/.test(firstLow)) {
+      const idxRaw = /^\d{1,2}$/.test(firstLow) ? firstLow : parts[1] || '';
+      const idx = Number.parseInt(idxRaw, 10);
+      if (!Number.isFinite(idx) || idx < 1) {
+        await sendText(waJid, 'Format: *.play tap <nomor>*\nContoh: *.play tap 3*');
+        return 'failed';
+      }
+      const waitKey = await sendText(waJid, `👆 Menyentuh elemen *[${idx}]* di web live...`);
+      try {
+        const frame = await tapLiveWebElement(waJid, waPhone, idx);
+        await sendLiveWebCard(frame);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `❌ ${err instanceof Error ? err.message : 'Gagal menyentuh elemen'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Click coordinates: ".play click 200 350" or ".play click 50% 30%"
+    if (firstLow === 'click' || firstLow === 'xy') {
+      if (parts.length < 3) {
+        await sendText(waJid, 'Format: *.play click <x> <y>*\nContoh: *.play click 50% 40%* atau *.play click 200 320*');
+        return 'failed';
+      }
+      const waitKey = await sendText(waJid, `👆 Menyentuh titik (${parts[1]}, ${parts[2]})...`);
+      try {
+        const frame = await clickLiveWebCoordinates(waJid, waPhone, parts[1], parts[2]);
+        await sendLiveWebCard(frame);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `❌ ${err instanceof Error ? err.message : 'Gagal menyentuh koordinat'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Type / search into input element
+    if (firstLow === 'type' || firstLow === 'ketik' || firstLow === 'isi' || firstLow === 'search' || firstLow === 'cari') {
+      const pressEnter = firstLow === 'search' || firstLow === 'cari';
+      let targetIdx: number | undefined;
+      let textPayload = '';
+      if (parts.length >= 3 && /^\d{1,2}$/.test(parts[1])) {
+        targetIdx = Number.parseInt(parts[1], 10);
+        textPayload = parts.slice(2).join(' ');
+      } else {
+        textPayload = parts.slice(1).join(' ');
+      }
+      if (!textPayload) {
+        await sendText(waJid, `Format: *.play ${firstLow} [nomor] <teks>*\nContoh: *.play search 1 cuaca hari ini*`);
+        return 'failed';
+      }
+      const waitKey = await sendText(waJid, `⌨️ Mengetik "${truncateSafe(textPayload, 32)}" di web live...`);
+      try {
+        const frame = await typeIntoLiveWebElement(waJid, waPhone, textPayload, {
+          index: targetIdx,
+          pressEnter,
+        });
+        await sendLiveWebCard(frame);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `❌ ${err instanceof Error ? err.message : 'Gagal mengetik ke input'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Open a new URL (supports optional "desktop"/"mobile" flag or "go"/"url"/"open" prefix)
+    const strippedParts =
+      firstLow === 'url' || firstLow === 'go' || firstLow === 'open' || firstLow === 'buka'
+        ? parts.slice(1)
+        : parts;
+
+    let openMode: LiveWebMode = 'mobile';
+    let targetUrl = '';
+    for (const tok of strippedParts) {
+      const low = tok.toLowerCase();
+      if (low === 'desktop' || low === '--desktop' || low === 'pc') {
+        openMode = 'desktop';
+      } else if (low === 'mobile' || low === '--mobile' || low === 'hp') {
+        openMode = 'mobile';
+      } else if (!targetUrl) {
+        targetUrl = tok;
+      }
+    }
+
+    if (!targetUrl) {
+      await sendText(waJid, 'Format: *.play <link web>* `[mobile|desktop]`\nContoh: *.play https://wikipedia.org*');
+      return 'failed';
+    }
+
+    const waitKey = await sendText(
+      waJid,
+      `🌐 Membuka *Live Web Interaktif* (${openMode.toUpperCase()}) untuk *${targetUrl}*...`,
+    );
+    try {
+      const frame = await openLiveWebSession(waJid, waPhone, targetUrl, openMode);
+      await sendLiveWebCard(frame);
+      store.addLog(
+        'INFO',
+        'BOT_LIVEWEB',
+        `[${platformLabel}] Opened live web ${frame.url} (${frame.mode}, ${frame.elements.length} pins) for ${waPhone}`,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `❌ Gagal membuka live web: ${err instanceof Error ? err.message : 'URL gagal diakses'}`,
+      );
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
     }
   }
 

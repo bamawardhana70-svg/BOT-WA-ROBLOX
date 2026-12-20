@@ -17,6 +17,7 @@ import {
   type SendButtonsOptions,
 } from './commands.js';
 import { canConsumePlainGameReply } from './games.js';
+import { canConsumePlainLiveWebReply } from './liveWeb.js';
 import {
   fetchPrayerScheduleForDate,
   formatPrayerAnnouncementMessage,
@@ -151,7 +152,8 @@ interface TelegramUpdate {
 
 interface TelegramInlineButton {
   text: string;
-  callback_data: string;
+  callback_data?: string;
+  url?: string;
 }
 
 class TelegramApiError extends Error {
@@ -479,6 +481,26 @@ export class TelegramBotManager {
         for (let i = 0; i < btns.length; i += 2) {
           rows.push(btns.slice(i, i + 2));
         }
+      }
+    }
+
+    if (opts.urlButtons && opts.urlButtons.length > 0) {
+      const urlRow: TelegramInlineButton[] = [];
+      for (const ub of opts.urlButtons) {
+        try {
+          const parsed = new URL(ub.url);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            urlRow.push({
+              text: ub.text.slice(0, 48),
+              url: parsed.toString(),
+            });
+          }
+        } catch {
+          // skip invalid URL
+        }
+      }
+      if (urlRow.length > 0) {
+        rows.push(urlRow);
       }
     }
 
@@ -979,7 +1001,8 @@ export class TelegramBotManager {
 
     if (
       !isBotCommandOrBatchReply(userId, rawText, botUsername || undefined) &&
-      !canConsumePlainGameReply(chatId, userId, rawText)
+      !canConsumePlainGameReply(chatId, userId, rawText) &&
+      !canConsumePlainLiveWebReply(chatId, userId, rawText)
     ) {
       return;
     }
