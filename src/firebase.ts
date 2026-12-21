@@ -16,7 +16,8 @@ try {
   firestoreInstance = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
+      ignoreUndefinedProperties: true,
     },
     firebaseConfig.firestoreDatabaseId,
   );
@@ -81,20 +82,31 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
       await getDocFromServer(doc(db, 'test', 'connection'));
       return true;
     } catch (error) {
-      const isOffline = error instanceof Error && error.message.includes('the client is offline');
-      if (!isOffline) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      const isTransient =
+        msg.includes('the client is offline') ||
+        code === 'unavailable' ||
+        msg.toLowerCase().includes('unavailable');
+      if (!isTransient) {
         return true;
       }
       if (attempt < 2) {
-        await new Promise((resolve) => setTimeout(resolve, 800));
+        await new Promise((resolve) => setTimeout(resolve, 1200));
         continue;
       }
-      console.warn('Firestore connection check timed out; retrying automatically when online.');
+      console.warn('Firestore backend temporarily unavailable; operating in offline mode until reconnected.');
       return false;
     }
   }
@@ -102,7 +114,9 @@ export async function testConnection(): Promise<boolean> {
 }
 
 if (typeof window !== 'undefined') {
-  void testConnection();
+  window.setTimeout(() => {
+    void testConnection();
+  }, 500);
 }
 
 export async function signInWithGoogle() {

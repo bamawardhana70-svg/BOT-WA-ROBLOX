@@ -1,5 +1,5 @@
 export type PlaybackSpeed = '1x' | '1.25x' | '1.5x' | '2x' | '3x' | '4x';
-export type MediaPlatform = 'youtube' | 'tiktok' | 'image' | 'mesh';
+export type MediaPlatform = 'youtube' | 'tiktok' | 'local' | 'image' | 'mesh';
 
 export type QueueStatus =
   | 'WAITING'

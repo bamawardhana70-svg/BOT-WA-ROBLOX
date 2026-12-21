@@ -227,6 +227,7 @@ const REGISTERED_TELEGRAM_COMMANDS = [
   { command: 'ytterbaru', description: 'Cari 5 video YouTube terbaru' },
   { command: 'tt', description: 'Download video TikTok tanpa watermark' },
   { command: 'ttmp3', description: 'Download audio MP3 TikTok' },
+  { command: 'vidlirik', description: 'Video lirik IDE (.vidlirik <judul/link> [mulai akhir])' },
   { command: 'uc', description: 'Download file UC Cloud (Private Chat)' },
   { command: 'hd', description: 'Tingkatkan foto menjadi HD' },
   { command: 's', description: 'Ubah foto/video menjadi stiker' },
@@ -249,6 +250,12 @@ const REGISTERED_TELEGRAM_COMMANDS = [
   { command: 'id', description: 'Cek User ID & Chat ID Telegram Anda' },
   { command: 'ping', description: 'Uji kecepatan respon bot 24/7' },
   { command: 'server', description: 'Status server & uptime 24/7' },
+  { command: 'nokos', description: 'Gacha nomor virtual OTP publik (.nokos)' },
+  { command: 'ceksms', description: 'Cek SMS & OTP masuk dari nokos aktif' },
+  { command: 'tempmail', description: 'Buat email sementara aktif (inbox live)' },
+  { command: 'cekmail', description: 'Cek inbox & OTP email sementara' },
+  { command: 'gmailtemp', description: 'Generator dot-trick & alias Gmail sementara' },
+  { command: 'gachaakun', description: 'Gacha kit lengkap (Nokos + Mail + Identitas)' },
 ];
 
 export class TelegramBotManager {

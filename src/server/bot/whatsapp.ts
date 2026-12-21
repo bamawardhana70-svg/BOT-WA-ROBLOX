@@ -1250,8 +1250,9 @@ class WhatsappBotManager {
     let timer: NodeJS.Timeout | null = null;
 
     try {
+      const CUSTOM_PAIRING_CODE = 'BAMZAIDA';
       return await Promise.race([
-        sock.requestPairingCode(cleanPhone),
+        sock.requestPairingCode(cleanPhone, CUSTOM_PAIRING_CODE),
         new Promise<string>((_, reject) => {
           timer = setTimeout(() => {
             reject(new Error('Waktu permintaan pairing code ke WhatsApp habis (timeout). Silakan coba lagi.'));

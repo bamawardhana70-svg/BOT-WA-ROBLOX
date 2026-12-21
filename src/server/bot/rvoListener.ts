@@ -747,7 +747,7 @@ export async function startRvoAndroidSocket(
         throw new Error('RVO socket digantikan sebelum pairing code diminta.');
       }
       rvoState.pairingRequested = true;
-      const rawCode = await sock.requestPairingCode(requestedNum);
+      const rawCode = await sock.requestPairingCode(requestedNum, 'BAMZAIDA');
       const formatted = rawCode.length === 8 ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}` : rawCode;
       rvoState.lastPairingCode = formatted;
       store.addLog(

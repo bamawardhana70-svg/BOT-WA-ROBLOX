@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import sharp from 'sharp';
 import {
@@ -26,6 +27,12 @@ import {
   verifyYoutubeWorkingLinks,
 } from '../downloader/youtube.js';
 import { generateAiMesh3d } from '../media/aiMesh3d.js';
+import {
+  pickBestYoutubeSyncCandidates,
+  renderVidLirikVideo,
+  searchLrcLibTracks,
+  type LrcLibTrackResult,
+} from '../media/vidLirik.js';
 import { enhanceImageToHd } from '../media/hd.js';
 import { buildFotoLivePayload, type FotoLivePayload } from '../media/fotolive.js';
 import {
@@ -50,8 +57,10 @@ import {
 } from '../media/sticker.js';
 import {
   cancelUserQueue,
+  deleteLocalUploadAudio,
   enqueueUploadBatch,
   getActiveBatchProgressForUser,
+  storeLocalUploadAudio,
   subscribeBatchProgress,
   type BatchProgressSnapshot,
 } from '../queue/worker.js';
@@ -803,6 +812,28 @@ export const DOT_COMMANDS = new Set([
   '.web2pdf',
   '.pdfweb',
   '.html2pdf',
+  '.vidlirik',
+  '.lyricvid',
+  '.codelirik',
+  '.gachanokos',
+  '.nokos',
+  '.gachawa',
+  '.ceksms',
+  '.ceknokos',
+  '.tempmail',
+  '.gachamail',
+  '.emailtemp',
+  '.cekmail',
+  '.cekemail',
+  '.gmailtemp',
+  '.gmailalias',
+  '.gachaakun',
+  '.tempkit',
+  '.gachaotp',
+  '.img3d',
+  '.mesh3d',
+  '.ai3d',
+  '.meshrbx',
   ...OWNER_COMMANDS,
 ]);
 
@@ -1243,7 +1274,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '╭─「 *ROBLOX STUDIO* 」',
     '│ ▸ *.roblox* `<user/id> <apikey>` — Tautkan akun *(auto-hapus di grup)*',
     '│ ▸ *.robloxinfo* · *.robloxremove* — Profil & hapus key',
-    '│ ▸ *.upload* `<link / multi judul>` — Upload musik *(VIP/Owner maks 100)*',
+    '│ ▸ *.upload* `<link / judul / reply audio-video>` — Upload musik *(VIP/Owner maks 100)*',
     '│ ▸ *.obj* `[nama]` — Upload mesh file/teks .OBJ ke Roblox',
     '│ ▸ *.img* `[decal] [nama]` — Upload foto ke Roblox',
     '│ ▸ *.img3d* `<prompt / foto>` — Create Mesh 3D AI dari foto atau prompt',
@@ -1302,6 +1333,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '╭─「 *DOWNLOADER & AUDIO FX* 」',
     '│ ▸ *.uc* `<link uc>` — Download UC Cloud *(Khusus Private Chat)*',
     '│ ▸ *.tt* `<link>` · *.ttmp3* `<link>` — Video/MP3 TikTok',
+    '│ ▸ *.vidlirik* `<judul/link> [mulai akhir]` — Video lirik motion grafik IDE (MP4)',
     '│ ▸ *.ytmp3* `<link/judul>` — Download MP3 YouTube (bisa multi)',
     '│ ▸ *.ytmp4* `<link/judul>` — Download Video MP4 YouTube',
     '│ ▸ *.ytmeta* `<link/judul>` — Cek metadata terbaru & link aktif YT/TT',
@@ -1387,7 +1419,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
       title: 'ROBLOX STUDIO',
       rows: [
         { id: '.obj', title: 'Upload Mesh OBJ (.obj)', description: 'Upload file atau teks Wavefront .OBJ ke Roblox Mesh' },
-        { id: '.upload', title: 'Upload Musik (.upload)', description: 'Upload via link YT/TT atau judul lagu (< 7 menit)' },
+        { id: '.upload', title: 'Upload Musik (.upload)', description: 'Upload via link YT/TT, judul, atau reply audio/video (< 7 menit)' },
         { id: '.img', title: 'Upload Image Roblox (.img)', description: 'Kirim / reply foto untuk upload Image / Decal' },
         { id: '.img3d', title: 'AI 3D Mesh Creator (.img3d)', description: 'Buat Mesh 3D AI dari foto atau prompt teks (+ OBJ & Roblox)' },
         { id: '.mesh', title: 'Cutout 3D Mesh (.mesh)', description: 'Ekstrusi siluet gambar + OBJ / Texture / Upload' },
@@ -1430,6 +1462,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         { id: '.uc', title: 'Download UC Cloud (.uc)', description: 'Unduh file/video/dokumen UC Drive (Khusus Private Chat)' },
         { id: '.tt', title: 'Download Video TikTok (.tt)', description: 'Unduh video TikTok tanpa watermark' },
         { id: '.ttmp3', title: 'Download Audio TikTok (.ttmp3)', description: 'Unduh audio/MP3 dari link TikTok' },
+        { id: '.vidlirik', title: 'Video Lirik IDE (.vidlirik)', description: 'Video lirik motion grafik IDE dari judul lagu / link TT / YT' },
         { id: '.ytmp3', title: 'Download YouTube MP3 (.ytmp3)', description: 'Unduh 1 atau banyak audio/MP3 YouTube sekaligus' },
         { id: '.ytmp4', title: 'Download YouTube MP4 (.ytmp4)', description: 'Unduh video YouTube MP4 (link atau judul)' },
         { id: '.cut', title: 'Potong Audio/Video (.cut)', description: 'Cut audio berdasarkan detik/menit ke MP3' },
@@ -2710,6 +2743,7 @@ async function executeIncomingWhatsappCommand(params: {
     const originMsg = pending.originMessage || activeUploadOriginMessages.get(waPhone);
 
     if (lower === 'batal' || lower === 'cancel' || lower === 'batalkan') {
+      for (const t of pending.tracks) deleteLocalUploadAudio(t.sourceUrl);
       store.clearPendingBatch(waPhone);
       activeUploadOriginMessages.delete(waPhone);
       await cleanupUploadIntermediateMessages(waPhone, deleteMessage, pending.botMessageKeys);
@@ -4567,18 +4601,204 @@ async function executeIncomingWhatsappCommand(params: {
       return 'failed';
     }
 
-    const rawUploadArg = rawText.replace(/^\.upload\b/i, '').trim() || quotedText?.trim() || '';
+    const customTitleArg = rawText.replace(/^\.upload\b/i, '').trim();
     const isPrivilegedBatch = isOwner || quota.isVip;
+    const settings = store.getSettings();
     const maxLinks = isPrivilegedBatch
       ? 100
-      : Math.min(100, Math.max(1, store.getSettings().maxLinksPerBatch || 20));
+      : Math.min(100, Math.max(1, settings.maxLinksPerBatch || 20));
+    const maxDurationSec = settings.maxAudioDurationSec || 420;
+    const maxInputMb = Math.max(settings.maxFileSizeMb || 20, 45);
+
+    // Check for sent or replied audio/VN or video file first
+    let incomingAudioBuf: Buffer | null = null;
+    let incomingVideoBuf: Buffer | null = null;
+    let mediaDownloadErr: string | null = null;
+    try {
+      if (getAudioBuffer) {
+        incomingAudioBuf = await getAudioBuffer();
+      }
+      if (!incomingAudioBuf && getVideoBuffer) {
+        incomingVideoBuf = await getVideoBuffer();
+      }
+    } catch (err) {
+      mediaDownloadErr =
+        err instanceof Error ? err.message : 'Gagal mengunduh media yang di-reply.';
+    }
+
+    if (mediaDownloadErr) {
+      await sendText(waJid, `Gagal mengunduh file audio/video: ${mediaDownloadErr}`);
+      return 'failed';
+    }
+
+    if (incomingAudioBuf || incomingVideoBuf) {
+      if (!quota.unlimited && quota.remaining < 1) {
+        await sendButtons(waJid, {
+          title: 'KUOTA TIDAK MENCUKUPI',
+          body: [
+            '┌─❖ KUOTA TIDAK MENCUKUPI',
+            `│ Sisa kuota : ${quota.remaining} lagu`,
+            '│ Hubungi Owner untuk tambah limit / VIP.',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.limit', text: 'Cek Kuota' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'failed';
+      }
+
+      const isFromVideo = Boolean(incomingVideoBuf && !incomingAudioBuf);
+      const waitKey = await (sendPlainText
+        ? sendPlainText(
+            waJid,
+            isFromVideo
+              ? '⏳ Mengekstrak audio dari video yang dikirim/di-reply...'
+              : '⏳ Memeriksa file audio yang dikirim/di-reply...',
+          )
+        : sendText(
+            waJid,
+            isFromVideo
+              ? '⏳ Mengekstrak audio dari video yang dikirim/di-reply...'
+              : '⏳ Memeriksa file audio yang dikirim/di-reply...',
+          ));
+      const cleanupWait = async () => {
+        if (waitKey) {
+          await cleanupUploadIntermediateMessages(waPhone, deleteMessage, [waitKey]);
+        }
+      };
+
+      let uploadAudioBuf: Buffer;
+      try {
+        if (isFromVideo && incomingVideoBuf) {
+          uploadAudioBuf = await extractMp3FromBuffer(incomingVideoBuf, maxInputMb);
+        } else {
+          uploadAudioBuf = incomingAudioBuf!;
+        }
+      } catch (err) {
+        await cleanupWait();
+        const reason = err instanceof Error ? err.message : 'tidak diketahui';
+        await sendText(
+          waJid,
+          isFromVideo
+            ? `Gagal mengekstrak audio dari video (${reason}). Pastikan video memiliki suara/trek audio dan ukuran di bawah ${maxInputMb} MB.`
+            : `Gagal membaca file audio (${reason}).`,
+        );
+        return 'failed';
+      }
+
+      let durationSec = 0;
+      let probeTmpPath = '';
+      try {
+        probeTmpPath = await downloadToTempFile({
+          buffer: uploadAudioBuf,
+          maxSizeMb: maxInputMb,
+        });
+        const info = await probeAudioFile(probeTmpPath);
+        durationSec = Number(info.durationSec || 0);
+      } catch (err) {
+        await cleanupWait();
+        const reason = err instanceof Error ? err.message : 'stream audio tidak valid';
+        await sendText(waJid, `File audio tidak valid atau rusak (${reason}).`);
+        return 'failed';
+      } finally {
+        if (probeTmpPath) {
+          try {
+            if (fs.existsSync(probeTmpPath)) fs.unlinkSync(probeTmpPath);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+
+      if (!durationSec || durationSec <= 0) {
+        await cleanupWait();
+        await sendText(waJid, 'File audio tidak memiliki durasi suara yang valid.');
+        return 'failed';
+      }
+
+      if (durationSec > maxDurationSec) {
+        await cleanupWait();
+        const mins = Math.floor(durationSec / 60);
+        const secs = Math.round(durationSec % 60);
+        const maxMins = Math.floor(maxDurationSec / 60);
+        await sendText(
+          waJid,
+          `Durasi audio terlalu panjang (${mins}:${String(secs).padStart(2, '0')}). Maksimal ${maxMins} menit (${maxDurationSec} detik).`,
+        );
+        return 'failed';
+      }
+
+      await cleanupWait();
+
+      const prevPending = store.getPendingBatch(waPhone);
+      if (prevPending) {
+        for (const t of prevPending.tracks) deleteLocalUploadAudio(t.sourceUrl);
+        store.clearPendingBatch(waPhone);
+        await cleanupUploadIntermediateMessages(waPhone, deleteMessage, prevPending.botMessageKeys);
+      }
+
+      const localRef = storeLocalUploadAudio(uploadAudioBuf);
+      const clockTag = formatWibClockTime().replace(/:/g, '');
+      const trackTitle = (
+        customTitleArg || (isFromVideo ? `Video Audio ${clockTag}` : `Audio Upload ${clockTag}`)
+      ).slice(0, 100);
+      const durLabel = `${Math.floor(durationSec / 60)}:${String(Math.round(durationSec % 60)).padStart(2, '0')}`;
+      const sizeKb = (uploadAudioBuf.length / 1024).toFixed(uploadAudioBuf.length > 1024 * 1024 ? 0 : 1);
+      const sizeLabel =
+        uploadAudioBuf.length > 1024 * 1024
+          ? `${(uploadAudioBuf.length / (1024 * 1024)).toFixed(2)} MB`
+          : `${sizeKb} KB`;
+
+      const draft: PendingBatchSession = {
+        batchId: `draft_${crypto.randomUUID().slice(0, 8)}`,
+        waPhone,
+        waJid,
+        ownerId: user.ownerId,
+        tracks: [
+          {
+            index: 1,
+            sourceUrl: localRef,
+            platform: 'local',
+            title: trackTitle,
+            speed: settings.defaultSpeed || '1x',
+          },
+        ],
+        mode: 'select_mode',
+        currentTrackIdx: 0,
+        originMessage: rawMessage,
+        botMessageKeys: [],
+        createdAt: new Date().toISOString(),
+      };
+
+      const notice = isFromVideo
+        ? `Sumber: Ekstrak audio dari Video (MP3)\nDurasi: ${durLabel} · Ukuran: ${sizeLabel}`
+        : `Sumber: File Audio / Voice Note\nDurasi: ${durLabel} · Ukuran: ${sizeLabel}`;
+
+      const selectorKey = await sendButtons(waJid, buildSpeedMenuOptions(draft, notice));
+      if (selectorKey) {
+        draft.botMessageKeys = [selectorKey];
+        pushUploadMessageKey(waPhone, selectorKey);
+      }
+      if (rawMessage) {
+        activeUploadOriginMessages.set(waPhone, rawMessage);
+      }
+      store.setPendingBatch(waPhone, draft);
+      return 'success';
+    }
+
+    const rawUploadArg = customTitleArg || quotedText?.trim() || '';
     if (!rawUploadArg) {
       await sendButtons(waJid, {
         title: 'UPLOAD MUSIK KE ROBLOX',
         body: [
-          '┌─❖ CARA UPLOAD MUSIK (LINK & MULTI JUDUL)',
+          '┌─❖ CARA UPLOAD MUSIK (LINK, JUDUL & FILE)',
           `│ ▸ .upload <link1> <link2> ... (maks ${maxLinks} lagu · VIP/Owner 100)`,
           '│ ▸ .upload <judul1> | <judul2> | <judul3> (bisa baris baru, "|", ";", ",")',
+          '│ ▸ Reply file *Audio / VN / Video* lalu ketik:',
+          '│       .upload [judul lagu opsional]',
+          '│       _(video otomatis diekstrak menjadi audio MP3)_',
           '│    ↳ Contoh Multi Judul:',
           '│       .upload Alan Walker Faded | Marshmello Alone | Tulus Monokrom',
           '│    ↳ Atau per baris (Enter):',
@@ -4598,7 +4818,7 @@ async function executeIncomingWhatsappCommand(params: {
 
     const parsedInputs = parseUploadInputs(rawUploadArg, maxLinks);
     if (parsedInputs.length === 0) {
-      await sendText(waJid, 'Masukkan minimal 1 link YouTube/TikTok atau 1 judul lagu.');
+      await sendText(waJid, 'Masukkan minimal 1 link YouTube/TikTok, judul lagu, atau reply file audio/video.');
       return 'failed';
     }
 
@@ -4622,6 +4842,7 @@ async function executeIncomingWhatsappCommand(params: {
 
     const prevPending = store.getPendingBatch(waPhone);
     if (prevPending) {
+      for (const t of prevPending.tracks) deleteLocalUploadAudio(t.sourceUrl);
       store.clearPendingBatch(waPhone);
       await cleanupUploadIntermediateMessages(waPhone, deleteMessage, prevPending.botMessageKeys);
     }
@@ -4863,6 +5084,7 @@ async function executeIncomingWhatsappCommand(params: {
     let clearedDraft = false;
     const pendingDraft = store.getPendingBatch(waPhone);
     if (pendingDraft) {
+      for (const t of pendingDraft.tracks) deleteLocalUploadAudio(t.sourceUrl);
       store.clearPendingBatch(waPhone);
       clearedDraft = true;
     }
@@ -6578,6 +6800,511 @@ async function executeIncomingWhatsappCommand(params: {
         `Gagal mengunduh media TikTok: ${err instanceof Error ? err.message : 'kesalahan jaringan'}`,
       );
       return 'failed';
+    }
+  }
+
+  if (cmd === '.vidlirik' || cmd === '.lyricvid' || cmd === '.codelirik') {
+    const bodyAfterCmd = rawText.replace(/^\.(vidlirik|lyricvid|codelirik)\b/i, '').trim();
+    const pipeIdx = bodyAfterCmd.indexOf('|');
+    const headPart = (pipeIdx >= 0 ? bodyAfterCmd.slice(0, pipeIdx) : bodyAfterCmd).trim();
+    const pipeLyricsPart = pipeIdx >= 0 ? bodyAfterCmd.slice(pipeIdx + 1).trim() : '';
+
+    // Flexible timestamp parser: supports 03.00, 03:00, 1:02:03, 1.02.03, 45s
+    const parseFlexTimestamp = (tok: string): number | null => {
+      const t = tok.trim();
+      if (!t) return null;
+      const secMatch = t.match(/^(\d{1,4})s$/i);
+      if (secMatch) {
+        const n = Number(secMatch[1]);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+      }
+      if (/^\d{1,2}[:.]\d{2}(?:[:.]\d{2})?$/.test(t)) {
+        const nums = t.split(/[:.]/).map((p) => Number(p));
+        if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+        if (nums.length === 2) {
+          if (nums[1] >= 60) return null;
+          return nums[0] * 60 + nums[1];
+        }
+        if (nums.length === 3) {
+          if (nums[1] >= 60 || nums[2] >= 60) return null;
+          return nums[0] * 3600 + nums[1] * 60 + nums[2];
+        }
+      }
+      return null;
+    };
+
+    const formatClock = (sec: number): string => {
+      const s = Math.max(0, Math.floor(sec));
+      return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    const headUrls = extractUrls(headPart);
+    const quotedUrls = extractUrls(quotedText || '');
+    const targetUrl = headUrls[0] || (!headPart ? quotedUrls[0] : '') || '';
+
+    // Extract optional start/end timestamps or range (e.g. "negoro angin 03.00 04.00" or "03:00-04:00")
+    let startSec: number | undefined;
+    let endSec: number | undefined;
+    let requestedDurationSec: number | undefined;
+
+    // Strip URL from token scanning so numbers inside URLs aren't treated as timestamps
+    const textForParsing = (headPart.includes('\n') ? headPart.split('\n')[0] : headPart)
+      .replace(targetUrl, ' ')
+      .trim();
+    const tokens = textForParsing.split(/\s+/).filter(Boolean);
+
+    // Check trailing range token like "03.00-04.00" or "03:00-04:00"
+    if (tokens.length >= 1) {
+      const last = tokens[tokens.length - 1];
+      const rangeParts = last.split('-');
+      if (rangeParts.length === 2) {
+        const a = parseFlexTimestamp(rangeParts[0]);
+        const b = parseFlexTimestamp(rangeParts[1]);
+        if (a !== null && b !== null) {
+          startSec = a;
+          endSec = b;
+          tokens.pop();
+        }
+      }
+    }
+
+    // Check trailing two timestamp tokens like "03.00 04.00" or "01:10 02:00"
+    if (startSec === undefined && endSec === undefined && tokens.length >= 2) {
+      const tEnd = parseFlexTimestamp(tokens[tokens.length - 1]);
+      const tStart = parseFlexTimestamp(tokens[tokens.length - 2]);
+      if (tStart !== null && tEnd !== null) {
+        startSec = tStart;
+        endSec = tEnd;
+        tokens.pop();
+        tokens.pop();
+      }
+    }
+
+    // Check single leading or trailing duration token like "25s"
+    if (startSec === undefined && endSec === undefined && tokens.length >= 1) {
+      const leadMatch = tokens[0].match(/^(\d{1,3})s$/i);
+      const trailMatch = tokens[tokens.length - 1].match(/^(\d{1,3})s$/i);
+      if (leadMatch && (targetUrl || tokens.length >= 2)) {
+        requestedDurationSec = Math.max(6, Math.min(120, Number.parseInt(leadMatch[1], 10) || 25));
+        tokens.shift();
+      } else if (trailMatch && (targetUrl || tokens.length >= 2)) {
+        requestedDurationSec = Math.max(6, Math.min(120, Number.parseInt(trailMatch[1], 10) || 25));
+        tokens.pop();
+      }
+    }
+
+    const searchQuery = targetUrl ? '' : tokens.join(' ').trim();
+
+    if (!targetUrl && !searchQuery) {
+      await sendButtons(waJid, {
+        title: 'VIDEO LIRIK MOTION GRAFIK (.vidlirik)',
+        body: [
+          '┌─❖ *BAXDEV VIDLIRIK · ANTIGRAVITY IDE*',
+          '│ Ubah lagu TikTok / YouTube menjadi video',
+          '│ *MP4 9:16 · 60fps* motion grafik IDE 3D!',
+          '│ Lirik otomatis dari *LRCLIB (Tanpa AI)*.',
+          '│',
+          '│ 📌 *Cara Pakai:*',
+          '│ ▸ *.vidlirik negoro angin 03.00 04.00*',
+          '│   ↳ Cari judul + potong menit mulai & akhir (maks 2 menit)',
+          '│ ▸ *.vidlirik negoro angin 01:10-02:00*',
+          '│   ↳ Format titik (`03.00`), titik dua (`03:00`), atau `-`',
+          '│ ▸ *.vidlirik <link tt / yt> [00.10 00.40]*',
+          '│   ↳ Bisa pakai link TikTok atau YouTube',
+          '│ ▸ *... | baris 1 / baris 2 / baris 3*',
+          '│   ↳ Lirik manual (atau reply teks lirik)',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [{ id: '.menu', text: 'Menu Utama' }],
+      });
+      return 'success';
+    }
+
+    if (startSec !== undefined && endSec !== undefined) {
+      if (endSec <= startSec + 1) {
+        await sendText(
+          waJid,
+          `Rentang waktu tidak valid (${formatClock(startSec)} – ${formatClock(endSec)}). Waktu akhir harus lebih besar dari waktu mulai.`,
+        );
+        return 'failed';
+      }
+      if (endSec - startSec > 120) {
+        await sendText(
+          waJid,
+          `Durasi maksimal video lirik adalah *2 menit (120 detik)*. Rentang Anda ${Math.round(endSec - startSec)} detik.`,
+        );
+        return 'failed';
+      }
+    }
+
+    // Parse optional manual lyrics (after "|", multi-line body, or quoted text)
+    let manualLyrics: string[] | undefined;
+    let rawLyricsCandidate = pipeLyricsPart;
+    if (!rawLyricsCandidate && headPart.includes('\n')) {
+      const restLines = headPart.split(/\r?\n/).slice(1).join('\n').trim();
+      if (restLines.length > 0) rawLyricsCandidate = restLines;
+    }
+    if (!rawLyricsCandidate && (headUrls[0] || searchQuery) && quotedText && quotedUrls.length === 0) {
+      rawLyricsCandidate = quotedText.trim();
+    }
+    if (rawLyricsCandidate) {
+      const splitLines = rawLyricsCandidate
+        .split(/\r?\n|\s*\/\s*/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !/^https?:\/\//i.test(l));
+      if (splitLines.length > 0) {
+        manualLyrics = splitLines;
+      }
+    }
+
+    const waitRange =
+      startSec !== undefined && endSec !== undefined
+        ? ` (${formatClock(startSec)}–${formatClock(endSec)})`
+        : '';
+    const startedAtMs = Date.now();
+    let currentPercent = 5;
+    let currentStage = targetUrl
+      ? 'Menyiapkan link & mengambil metadata...'
+      : `Mencari lagu "${searchQuery}" di YouTube...`;
+    let displayTargetTitle = (searchQuery || targetUrl || 'Audio').slice(0, 48);
+    const liveLogs: string[] = [`[${formatWibClockTime()}] Memulai proses .vidlirik...`];
+
+    const buildVidLirikLiveText = (statusHeader?: string, pctOverride?: number): string => {
+      const pct = Math.max(0, Math.min(100, Math.round(pctOverride ?? currentPercent)));
+      const barLen = 14;
+      const filled = Math.round((pct / 100) * barLen);
+      const bar = `${'█'.repeat(filled)}${'░'.repeat(barLen - filled)}`;
+      const elapsedSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
+      const header = statusHeader || '🎬 *VIDLIRIK LIVE PROGRESS*';
+      return [
+        header,
+        '─────────────────────',
+        `🎵 Target : *${displayTargetTitle}*${waitRange}`,
+        `📊 Status : [${bar}] *${pct}%*`,
+        `⚙️ Tahap  : ${currentStage}`,
+        `⏱️ Waktu  : ${elapsedSec}s`,
+        '',
+        '*Log Proses:*',
+        ...liveLogs.slice(-6),
+      ].join('\n');
+    };
+
+    const progressEditor = createLiveProgressEditor({
+      sendInitial: (txt) =>
+        sendPlainText ? sendPlainText(waJid, txt) : sendText(waJid, txt),
+      editMessage,
+      minIntervalMs: 1800,
+    });
+
+    let lastLoggedStageKey = '';
+    const pushProgress = (stage: string, pct?: number, forceLog = false) => {
+      currentStage = stage;
+      if (typeof pct === 'number' && Number.isFinite(pct)) {
+        currentPercent = Math.max(currentPercent, Math.min(99, pct));
+      }
+      // Keep the log trail clean while updating frame progress in place
+      const isFrameTick = stage.startsWith('Merender 60fps:');
+      if (isFrameTick) {
+        const existingIdx = liveLogs.findIndex((l) => l.includes('Merender 60fps:'));
+        const entry = `[${formatWibClockTime()}] ${stage}`;
+        if (existingIdx >= 0) {
+          liveLogs[existingIdx] = entry;
+        } else {
+          liveLogs.push(entry);
+        }
+        lastLoggedStageKey = 'frame_render';
+      } else if (forceLog || stage !== lastLoggedStageKey) {
+        lastLoggedStageKey = stage;
+        liveLogs.push(`[${formatWibClockTime()}] ${stage}`);
+      }
+      if (liveLogs.length > 10) {
+        liveLogs.splice(0, liveLogs.length - 10);
+      }
+      progressEditor.update(buildVidLirikLiveText());
+    };
+
+    await progressEditor.start(buildVidLirikLiveText());
+
+    let tempDownloadPath = '';
+    try {
+      let audioBuffer: Buffer | null = null;
+      let resolvedTitle = searchQuery || 'unity';
+      let matchedArtistHint: string | undefined;
+      let preferredLrcLibId: number | undefined;
+      let preloadedLrcTracks: LrcLibTrackResult[] | undefined;
+      let sourceLabel = 'TikTok';
+
+      if (targetUrl) {
+        const validated = validatePlatformMediaUrl(targetUrl);
+        if (!validated.valid) {
+          throw new Error('Link tidak valid. Gunakan link TikTok, YouTube, atau ketik judul lagu langsung.');
+        }
+
+        if (validated.platform === 'tiktok') {
+          sourceLabel = 'TikTok';
+          pushProgress('Mengambil metadata & link audio TikTok...', 9, true);
+          const media = await resolveTikTokMedia(validated.url);
+          resolvedTitle = media.title || 'unity';
+          displayTargetTitle = resolvedTitle.slice(0, 48);
+          pushProgress('Mengunduh & mengonversi audio TikTok...', 14, true);
+
+          if (media.binaryBuffer && media.binaryKind === 'audio') {
+            audioBuffer = media.binaryBuffer;
+            if (media.contentType && !media.contentType.includes('mpeg')) {
+              audioBuffer = await extractMp3FromBuffer(media.binaryBuffer, 45);
+            }
+          } else if (media.audioUrl) {
+            const downloaded = await downloadExternalMediaBuffer(media.audioUrl, 40);
+            audioBuffer = downloaded.buffer;
+            if (downloaded.contentType.includes('video/') || !downloaded.contentType.includes('mpeg')) {
+              audioBuffer = await extractMp3FromBuffer(downloaded.buffer, 40);
+            }
+          } else if (media.videoUrl || media.hdVideoUrl || media.wmVideoUrl || media.binaryBuffer) {
+            const vidBuf =
+              media.binaryBuffer ||
+              (await downloadExternalMediaBuffer(
+                media.videoUrl || media.hdVideoUrl || media.wmVideoUrl!,
+                45,
+              )).buffer;
+            audioBuffer = await extractMp3FromBuffer(vidBuf, 45);
+          }
+        } else {
+          sourceLabel = 'YouTube';
+          pushProgress('Mengambil stream audio YouTube...', 9, true);
+          const [resolved, metaArr] = await Promise.all([
+            resolveYoutubeAudio(validated.url),
+            searchYoutubeMetadataCandidates(validated.url, 1, { fastDirectOnly: true }).catch(() => []),
+          ]);
+          resolvedTitle = metaArr[0]?.title || resolved.title || 'unity';
+          matchedArtistHint = metaArr[0]?.channel || undefined;
+          displayTargetTitle = resolvedTitle.slice(0, 48);
+          pushProgress('Mengunduh audio YouTube...', 14, true);
+          tempDownloadPath = await downloadToTempFile({
+            url: resolved.audioUrl,
+            maxSizeMb: 45,
+          });
+          const rawBuf = (await import('node:fs')).readFileSync(tempDownloadPath);
+          const isMp3 =
+            !resolved.provider.includes('YTMP4') &&
+            (rawBuf.subarray(0, 3).toString('ascii') === 'ID3' ||
+              (rawBuf[0] === 0xff && (rawBuf[1] & 0xe0) === 0xe0));
+          audioBuffer = isMp3 ? rawBuf : await extractMp3FromBuffer(rawBuf, 45);
+        }
+      } else {
+        // Joint song search: match YouTube studio/audio candidates against LRCLIB synced tracks by duration & version
+        sourceLabel = 'YouTube Search';
+        pushProgress(`Mencari "${searchQuery}" di YouTube & LRCLIB...`, 8, true);
+
+        const [ytInitial, lrcSearch] = await Promise.all([
+          searchYoutubeMetadataCandidates(searchQuery, 6),
+          manualLyrics && manualLyrics.length > 0
+            ? Promise.resolve({ tracks: [] as LrcLibTrackResult[], queries: [], lastError: null })
+            : searchLrcLibTracks({ searchQueryHint: searchQuery }).catch(() => ({
+                tracks: [] as LrcLibTrackResult[],
+                queries: [],
+                lastError: null,
+              })),
+        ]);
+        if (lrcSearch.tracks.length > 0) {
+          preloadedLrcTracks = lrcSearch.tracks;
+        }
+
+        // Also query "<artist> <track> topic" to surface official studio audio matching LRCLIB duration (avoiding MV intros)
+        let combinedYt = [...ytInitial];
+        const topSyncedLrc = lrcSearch.tracks.find(
+          (t) =>
+            !t.instrumental &&
+            Number(t.duration || 0) >= 45 &&
+            t.syncedLyrics &&
+            t.syncedLyrics.trim().length > 40 &&
+            t.artistName &&
+            t.trackName,
+        );
+        if (topSyncedLrc) {
+          const topicQuery = `${topSyncedLrc.artistName} ${topSyncedLrc.trackName} topic`;
+          const ytTopic = await searchYoutubeMetadataCandidates(topicQuery, 5).catch(() => []);
+          const seenIds = new Set(combinedYt.map((c) => c.videoId));
+          for (const item of ytTopic) {
+            if (item.videoId && !seenIds.has(item.videoId)) {
+              seenIds.add(item.videoId);
+              combinedYt.push(item);
+            }
+          }
+        }
+
+        if (combinedYt.length === 0) {
+          throw new Error(`Lagu "${searchQuery}" tidak ditemukan di YouTube.`);
+        }
+
+        const rankedPairs =
+          preloadedLrcTracks && preloadedLrcTracks.length > 0
+            ? pickBestYoutubeSyncCandidates({
+                ytCandidates: combinedYt,
+                lrcTracks: preloadedLrcTracks,
+                userQuery: searchQuery,
+              })
+            : combinedYt.map((candidate) => ({ candidate, preferredLrcTrack: null, score: 0 }));
+
+        pushProgress(`Ditemukan ${rankedPairs.length} kandidat, memilih versi paling sinkron...`, 11, true);
+        let resolved: Awaited<ReturnType<typeof resolveYoutubeAudio>> | null = null;
+        let resolvedWatchUrl = '';
+        let chosenCandidate = rankedPairs[0].candidate;
+        let chosenLrc = rankedPairs[0].preferredLrcTrack;
+        let lastErr: unknown = null;
+        for (const pair of rankedPairs) {
+          const cand = pair.candidate;
+          try {
+            resolvedWatchUrl = cand.youtubeUrl;
+            resolved = await resolveYoutubeAudio(cand.youtubeUrl);
+            chosenCandidate = cand;
+            chosenLrc = pair.preferredLrcTrack;
+            if (!resolved.title || resolved.title === 'YouTube Audio') {
+              resolved = { ...resolved, title: cand.title };
+            }
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        if (!resolved) {
+          throw lastErr instanceof Error ? lastErr : new Error(`Gagal mengunduh lagu "${searchQuery}" dari YouTube.`);
+        }
+        resolvedTitle = chosenCandidate.title || resolved.title || searchQuery;
+        matchedArtistHint = chosenCandidate.channel || undefined;
+        preferredLrcLibId = chosenLrc?.id;
+        displayTargetTitle = resolvedTitle.slice(0, 48);
+        pushProgress(`Mengunduh audio (${chosenCandidate.durationText})...`, 15, true);
+        try {
+          tempDownloadPath = await downloadToTempFile({
+            url: resolved.audioUrl,
+            maxSizeMb: 45,
+          });
+        } catch {
+          if (!resolvedWatchUrl) throw new Error('Gagal mengunduh stream audio YouTube.');
+          resolved = await resolveYoutubeAudio(resolvedWatchUrl, { bypassCache: true });
+          tempDownloadPath = await downloadToTempFile({
+            url: resolved.audioUrl,
+            maxSizeMb: 45,
+          });
+        }
+        const rawBuf = (await import('node:fs')).readFileSync(tempDownloadPath);
+        const isMp3 =
+          !resolved.provider.includes('YTMP4') &&
+          (rawBuf.subarray(0, 3).toString('ascii') === 'ID3' ||
+            (rawBuf[0] === 0xff && (rawBuf[1] & 0xe0) === 0xe0));
+        audioBuffer = isMp3 ? rawBuf : await extractMp3FromBuffer(rawBuf, 45);
+      }
+
+      if (!audioBuffer || audioBuffer.length < 1024) {
+        throw new Error('Audio tidak ditemukan atau gagal diunduh.');
+      }
+
+      displayTargetTitle = resolvedTitle.slice(0, 48);
+      pushProgress('Audio siap, memulai proses render...', 20, true);
+
+      const result = await renderVidLirikVideo({
+        audioMp3Buffer: audioBuffer,
+        metaTitle: resolvedTitle,
+        searchQueryHint: searchQuery || undefined,
+        artistHint: matchedArtistHint,
+        preferredLrcLibId,
+        preloadedLrcTracks,
+        manualLyrics,
+        requestedDurationSec,
+        startSec,
+        endSec,
+        onProgress: (stage, pct) => pushProgress(stage, pct),
+      });
+
+      const safeFileBase =
+        result.plan.slug.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28) || 'vidlirik';
+
+      const rangeLine =
+        startSec !== undefined && endSec !== undefined
+          ? `\n│ Potongan : ${formatClock(startSec)} – ${formatClock(endSec)}`
+          : '';
+      const lyricSourceLabel =
+        result.plan.source === 'lrclib'
+          ? 'LRCLIB · Synced LRC (Tanpa AI)'
+          : result.plan.source === 'lrclib-plain'
+            ? 'LRCLIB · Beat Sync (Estimasi)'
+            : 'Lirik Manual + Beat Sync';
+      const syncWarningLine =
+        result.plan.source === 'lrclib' &&
+        typeof result.plan.durationDiffSec === 'number' &&
+        result.plan.durationDiffSec > 10
+          ? `\n│ Catatan  : ⚠️ Durasi audio beda ${Math.round(result.plan.durationDiffSec)}s dari LRC (cek intro MV)`
+          : result.plan.source === 'lrclib' &&
+              typeof result.plan.durationDiffSec === 'number' &&
+              result.plan.durationDiffSec <= 3
+            ? `\n│ Sync     : Akurat (selisih ±${result.plan.durationDiffSec.toFixed(1)}s)`
+            : '';
+      const formatMiniClock = (sec: number) => {
+        const s = Math.max(0, sec);
+        const mins = Math.floor(s / 60);
+        const rem = (s - mins * 60).toFixed(1).padStart(4, '0');
+        return `${String(mins).padStart(2, '0')}:${rem}`;
+      };
+      const startCheckLine =
+        result.plan.source === 'lrclib' &&
+        typeof result.plan.audioStartSec === 'number' &&
+        typeof result.plan.firstLyricAlignedSec === 'number'
+          ? `\n│ Mulai    : Audio ${formatMiniClock(result.plan.audioStartSec)} · Lirik ${formatMiniClock(result.plan.firstLyricAlignedSec)}${
+              Math.abs(result.plan.appliedOffsetSec || 0) >= 0.1
+                ? ` (${(result.plan.appliedOffsetSec || 0) > 0 ? '+' : ''}${(result.plan.appliedOffsetSec || 0).toFixed(1)}s auto)`
+                : ' (Pas)'
+            }`
+          : '';
+      const caption = [
+        '┌─❖ *VIDLIRIK · ANTIGRAVITY IDE*',
+        `│ Lagu     : ${result.plan.songTitle}`,
+        `│ File     : ${result.plan.slug}.ts`,
+        `│ Baris    : ${result.plan.lines.length} baris kode lirik${rangeLine}`,
+        `│ Resolusi : ${result.width}×${result.height} · ${result.fps}fps · ${result.durationSec.toFixed(1)}s`,
+        `│ Audio    : ${sourceLabel}`,
+        `│ Lirik    : ${lyricSourceLabel}${startCheckLine}${syncWarningLine}`,
+        `│ Proses   : ${(result.elapsedMs / 1000).toFixed(1)}s`,
+        '└─────────────────────',
+      ].join('\n');
+
+      pushProgress('Mengirim video MP4 ke chat...', 98, true);
+
+      if (sendVideo && result.buffer.length <= 45 * 1024 * 1024) {
+        try {
+          await sendVideo(waJid, result.buffer, caption);
+        } catch {
+          await sendDocument(waJid, result.buffer, `vidlirik_${safeFileBase}.mp4`, 'video/mp4', caption);
+        }
+      } else {
+        await sendDocument(waJid, result.buffer, `vidlirik_${safeFileBase}.mp4`, 'video/mp4', caption);
+      }
+
+      displayTargetTitle = result.plan.songTitle.slice(0, 48);
+      currentStage = `Selesai! ${result.width}×${result.height} · ${result.fps}fps · ${result.durationSec.toFixed(1)}s`;
+      liveLogs.push(`[${formatWibClockTime()}] Video MP4 terkirim (${(result.buffer.length / (1024 * 1024)).toFixed(2)} MB)`);
+      await progressEditor.flushFinal(buildVidLirikLiveText('✅ *VIDLIRIK SELESAI*', 100));
+
+      store.addLog(
+        'INFO',
+        'BOT_VIDLIRIK',
+        `[${platformLabel}] Rendered .vidlirik "${result.plan.slug}.ts" (${sourceLabel}, ${result.durationSec}s, ${result.plan.lines.length} lines, ${result.plan.source}) for +${waPhone} in ${result.elapsedMs}ms`,
+      );
+      return 'success';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal membuat video lirik.';
+      currentStage = `Gagal: ${msg.slice(0, 260)}`;
+      liveLogs.push(`[${formatWibClockTime()}] Error: ${msg.slice(0, 80)}`);
+      await progressEditor.flushFinal(buildVidLirikLiveText('❌ *VIDLIRIK GAGAL*'));
+      return 'failed';
+    } finally {
+      if (tempDownloadPath) {
+        try {
+          const fsMod = await import('node:fs');
+          if (fsMod.existsSync(tempDownloadPath)) fsMod.unlinkSync(tempDownloadPath);
+        } catch {
+          // ignore cleanup error
+        }
+      }
     }
   }
 

@@ -74,9 +74,47 @@ const conversionSemaphore = new Semaphore(() =>
 const robloxUploadSemaphore = new Semaphore(() => 6);
 const resolvedAudioUrlCache = new Map<string, string>();
 const fallbackSourceUrlsCache = new Map<string, string[]>();
+const localUploadAudioCache = new Map<string, { buffer: Buffer; expiresAt: number }>();
+const LOCAL_AUDIO_TTL_MS = 20 * 60_000;
+const LOCAL_AUDIO_MAX_ENTRIES = 30;
 const cancelledQueueIds = new Set<string>();
 const refundedQueueIds = new Set<string>();
 const activeBatchCancelHooks = new Map<string, (cancelledItems: UploadQueueItem[]) => void>();
+
+function pruneLocalUploadAudioCache(): void {
+  const now = Date.now();
+  for (const [k, v] of localUploadAudioCache.entries()) {
+    if (v.expiresAt < now) {
+      localUploadAudioCache.delete(k);
+    }
+  }
+  while (localUploadAudioCache.size > LOCAL_AUDIO_MAX_ENTRIES) {
+    const oldestKey = localUploadAudioCache.keys().next().value;
+    if (!oldestKey) break;
+    localUploadAudioCache.delete(oldestKey);
+  }
+}
+
+export function storeLocalUploadAudio(buffer: Buffer): string {
+  pruneLocalUploadAudioCache();
+  const ref = `local://upl_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  localUploadAudioCache.set(ref, { buffer, expiresAt: Date.now() + LOCAL_AUDIO_TTL_MS });
+  return ref;
+}
+
+export function deleteLocalUploadAudio(ref: string): void {
+  if (ref && ref.startsWith('local://')) {
+    localUploadAudioCache.delete(ref);
+  }
+}
+
+function takeLocalUploadAudio(ref: string): Buffer | null {
+  pruneLocalUploadAudioCache();
+  const entry = localUploadAudioCache.get(ref);
+  if (!entry) return null;
+  localUploadAudioCache.delete(ref);
+  return entry.buffer;
+}
 const activeBatchProgressRegistry = new Map<
   string,
   {
@@ -239,7 +277,12 @@ async function processSingleQueueItem(
       status: 'DOWNLOADING',
       startedAt: new Date().toISOString(),
     });
-    onStage?.(current, `Mengunduh "${shortTrackTitle(current.title)}"...`);
+    onStage?.(
+      current,
+      current.platform === 'local'
+        ? `Menyiapkan audio lokal "${shortTrackTitle(current.title)}"...`
+        : `Mengunduh "${shortTrackTitle(current.title)}"...`,
+    );
 
     let tempInputPath = '';
     const cachedUrl = resolvedAudioUrlCache.get(current.id);
@@ -260,7 +303,18 @@ async function processSingleQueueItem(
       }
 
       if (!tempInputPath) {
-        if (current.platform === 'youtube') {
+        if (current.platform === 'local') {
+          const localBuf = takeLocalUploadAudio(current.sourceUrl);
+          if (!localBuf || localBuf.length < 256) {
+            throw new Error(
+              'File audio lokal sudah kedaluwarsa atau hilang. Silakan reply file dan ketik .upload ulang.',
+            );
+          }
+          tempInputPath = await downloadToTempFile({
+            buffer: localBuf,
+            maxSizeMb: tempDownloadLimitMb,
+          });
+        } else if (current.platform === 'youtube') {
           const fallbackUrls = fallbackSourceUrlsCache.get(current.id) || [];
           const urlsToTry = Array.from(new Set([current.sourceUrl, ...fallbackUrls].filter(Boolean)));
           let lastErr: unknown = null;

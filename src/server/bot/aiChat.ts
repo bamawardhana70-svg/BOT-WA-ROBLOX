@@ -145,6 +145,11 @@ export async function sendAiChatMessage(params: {
     });
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
+    if (/free tier is not available|set up billing|paid tier|billing/i.test(rawMsg)) {
+      throw new Error(
+        'Project Gemini API ini tidak memiliki akses free tier (403). Aktifkan billing/paid tier di Google AI Studio (https://aistudio.google.com/billing).',
+      );
+    }
     if (/API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(rawMsg)) {
       throw new Error(
         'API key AI tidak valid atau tidak memiliki izin. Silakan periksa GEMINI_API_KEY di panel Settings > Secrets.',

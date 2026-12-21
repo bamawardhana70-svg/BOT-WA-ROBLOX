@@ -30,7 +30,7 @@ const jobWaiters: Array<() => void> = [];
 
 export type InstallableBrowserTarget = 'chromium-headless-shell' | 'chromium' | 'firefox';
 
-async function acquireRenderSlot(): Promise<void> {
+export async function acquireRenderSlot(): Promise<void> {
   if (activeRenderJobs < MAX_CONCURRENT_JOBS) {
     activeRenderJobs += 1;
     return;
@@ -41,7 +41,7 @@ async function acquireRenderSlot(): Promise<void> {
   activeRenderJobs += 1;
 }
 
-function releaseRenderSlot(): void {
+export function releaseRenderSlot(): void {
   activeRenderJobs = Math.max(0, activeRenderJobs - 1);
   const next = jobWaiters.shift();
   if (next) next();
@@ -247,7 +247,7 @@ export async function installBrowserEngine(
   };
 }
 
-async function ensureChromiumExecutable(): Promise<string> {
+export async function ensureChromiumExecutable(): Promise<string> {
   const existing = findInstalledBrowserExecutable();
   if (existing) return existing;
 
