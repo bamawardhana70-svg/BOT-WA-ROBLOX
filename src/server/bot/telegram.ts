@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import sharp from 'sharp';
 import { store } from '../database/store.js';
 import type {
   BotSendOptions,
@@ -227,7 +228,8 @@ const REGISTERED_TELEGRAM_COMMANDS = [
   { command: 'ytterbaru', description: 'Cari 5 video YouTube terbaru' },
   { command: 'tt', description: 'Download video TikTok tanpa watermark' },
   { command: 'ttmp3', description: 'Download audio MP3 TikTok' },
-  { command: 'vidlirik', description: 'Video lirik IDE (.vidlirik <judul/link> [mulai akhir])' },
+  { command: 'song', description: 'Video lirik Apple Music style (.song <judul> [mulai akhir] [9:16])' },
+  { command: 'vidlirik', description: 'Video lirik IDE (.vidlirik <judul/link yt> [mulai akhir])' },
   { command: 'uc', description: 'Download file UC Cloud (Private Chat)' },
   { command: 'hd', description: 'Tingkatkan foto menjadi HD' },
   { command: 's', description: 'Ubah foto/video menjadi stiker' },
@@ -250,11 +252,31 @@ const REGISTERED_TELEGRAM_COMMANDS = [
   { command: 'id', description: 'Cek User ID & Chat ID Telegram Anda' },
   { command: 'ping', description: 'Uji kecepatan respon bot 24/7' },
   { command: 'server', description: 'Status server & uptime 24/7' },
-  { command: 'nokos', description: 'Gacha nomor virtual OTP publik (.nokos)' },
-  { command: 'ceksms', description: 'Cek SMS & OTP masuk dari nokos aktif' },
+  { command: 'motionjsx', description: 'Render Motion JSX (motion/react) jadi video MP4' },
+  { command: 'renderjsx', description: 'Render kode JSX/TSX/React jadi video MP4' },
+  { command: 'jsxmp4', description: 'Paksa render kode JSX/Remotion ke MP4' },
+  { command: 'nokos', description: 'Gacha nokos fresh Indonesia (+62) & negara lain' },
+  { command: 'nokosid', description: 'Gacha cepat nokos fresh Indonesia (+62)' },
+  { command: 'nokosapp', description: 'Menu nokos fresh WA, Google, FB, IG, TG, dll' },
+  { command: 'nokoslist', description: 'Daftar banyak nomor fresh per negara' },
+  { command: 'ceksms', description: 'Cek SMS & OTP masuk (<= 5 menit terakhir)' },
   { command: 'tempmail', description: 'Buat email sementara aktif (inbox live)' },
   { command: 'cekmail', description: 'Cek inbox & OTP email sementara' },
   { command: 'gmailtemp', description: 'Generator dot-trick & alias Gmail sementara' },
+  { command: 'tourl', description: 'Upload foto/video/media menjadi link publik' },
+  { command: 'qrlink', description: 'Upload media menjadi link sekaligus QR Code' },
+  { command: 'blurbg', description: 'Bingkai foto estetik blur background (9:16/1:1)' },
+  { command: 'vid2gif', description: 'Ubah video pendek jadi animasi GIF/MP4 looping' },
+  { command: 'lacak', description: 'Metadata nomor telepon, operator, area & IP/URL' },
+  { command: 'gitclone', description: 'Clone repository GitHub menjadi file ZIP' },
+  { command: 'gitfile', description: 'Ambil 1 file raw dari repo GitHub' },
+  { command: 'public', description: 'Hosting file HTML/ZIP/GitHub ke domain tes gratis' },
+  { command: 'updatesite', description: 'Perbarui isi web .public tanpa ganti URL' },
+  { command: 'mysite', description: 'Lihat daftar web .public aktif milikmu' },
+  { command: 'delsite', description: 'Hapus web .public berdasarkan slug' },
+  { command: 'dracin', description: 'Info, trending, sinopsis & link resmi Drama China' },
+  { command: 'stiker', description: 'Buat stiker dari foto atau cari pack Sticker.ly' },
+  { command: 'stikerly', description: 'Cari & download sticker pack dari Sticker.ly' },
   { command: 'gachaakun', description: 'Gacha kit lengkap (Nokos + Mail + Identitas)' },
 ];
 
@@ -743,6 +765,109 @@ export class TelegramBotManager {
     return this.toMessageKey(chatId, sent);
   }
 
+  public async sendStickerPackSet(
+    chatId: string,
+    ownerUserId: string,
+    botUsername: string,
+    payload: {
+      name: string;
+      publisher: string;
+      description?: string;
+      packId?: string;
+      stickers: Array<{ data: Buffer; emojis?: string[] }>;
+    },
+    opts?: BotSendOptions,
+  ): Promise<WaMessageKeyLike | null> {
+    const numericOwner = Number.parseInt(ownerUserId, 10);
+    const cleanBotUser = botUsername.replace(/^@/, '').trim();
+    if (!Number.isFinite(numericOwner) || !cleanBotUser) {
+      throw new Error('Username bot atau user Telegram tidak valid untuk membuat sticker pack.');
+    }
+
+    const suffix = (payload.packId || crypto.randomBytes(4).toString('hex'))
+      .replace(/[^A-Za-z0-9_]/g, '_')
+      .replace(/_+/g, '_')
+      .slice(0, 20);
+    const shortRand = crypto.randomBytes(2).toString('hex');
+    const shortName = `bx_${suffix}_${shortRand}_by_${cleanBotUser}`.toLowerCase();
+    const title = `${payload.name}`.slice(0, 60);
+
+    // Telegram static sticker sets require 512px PNG/WEBP <= 512 KB
+    const prepareTgStickerPng = async (raw: Buffer): Promise<Buffer> => {
+      return sharp(raw, { animated: false, page: 0 })
+        .resize(512, 512, {
+          fit: 'contain',
+          background: { r: 0, g: 0, b: 0, alpha: 0 },
+        })
+        .webp({ quality: 80 })
+        .toBuffer();
+    };
+
+    const items = payload.stickers.slice(0, 25);
+    const preparedStickers: Array<{ buf: Buffer; emoji: string }> = [];
+    for (const s of items) {
+      try {
+        const buf = await prepareTgStickerPng(s.data);
+        if (buf.length > 0 && buf.length <= 512 * 1024) {
+          preparedStickers.push({ buf, emoji: s.emojis?.[0] || '😄' });
+        }
+      } catch {
+        // skip broken frame
+      }
+    }
+    if (preparedStickers.length === 0) {
+      throw new Error('Tidak ada stiker valid untuk dibuat sticker pack Telegram.');
+    }
+
+    const first = preparedStickers[0];
+    const createForm = new FormData();
+    createForm.append('user_id', String(numericOwner));
+    createForm.append('name', shortName);
+    createForm.append('title', title);
+    createForm.append('sticker_format', 'static');
+    createForm.append('sticker_0', new Blob([new Uint8Array(first.buf)], { type: 'image/webp' }), 's0.webp');
+    createForm.append(
+      'stickers',
+      JSON.stringify([
+        {
+          sticker: 'attach://sticker_0',
+          format: 'static',
+          emoji_list: [first.emoji],
+        },
+      ]),
+    );
+    await this.apiCall('createNewStickerSet', createForm, { timeoutMs: 30_000 });
+
+    for (let i = 1; i < preparedStickers.length; i += 1) {
+      const item = preparedStickers[i];
+      const addForm = new FormData();
+      addForm.append('user_id', String(numericOwner));
+      addForm.append('name', shortName);
+      addForm.append('sticker_file', new Blob([new Uint8Array(item.buf)], { type: 'image/webp' }), `s${i}.webp`);
+      addForm.append(
+        'sticker',
+        JSON.stringify({
+          sticker: 'attach://sticker_file',
+          format: 'static',
+          emoji_list: [item.emoji],
+        }),
+      );
+      await this.apiCall('addStickerToSet', addForm, { timeoutMs: 25_000 }).catch(() => null);
+    }
+
+    const packLink = `https://t.me/addstickers/${shortName}`;
+    await this.sendPlainText(
+      chatId,
+      [
+        `Sticker Pack siap dipasang (${preparedStickers.length} stiker):`,
+        `${payload.name} — ${payload.publisher}`,
+        packLink,
+      ].join('\n'),
+      opts,
+    );
+    return this.sendStickerBuffer(chatId, first.buf, false, { skipQuote: true });
+  }
+
   private async getGroupMetadataForChat(chatId: string): Promise<GroupMetadataInfo | null> {
     try {
       const chatInfo = await this.apiCall<TelegramChatObj>('getChat', { chat_id: chatId });
@@ -1092,6 +1217,8 @@ export class TelegramBotManager {
           this.sendButtonsMessage(jid, options, resolveOpts(opts)),
         sendSticker: async (jid, stickerBuffer, isAnimated, opts) =>
           this.sendStickerBuffer(jid, stickerBuffer, isAnimated, resolveOpts(opts)),
+        sendStickerPack: async (jid, payload, opts) =>
+          this.sendStickerPackSet(jid, userId, botUsername || '', payload, resolveOpts(opts)),
         sendAudioSticker: async (jid, payload, opts) => {
           const activeOpts = resolveOpts(opts);
           const stickerKey = await this.sendStickerBuffer(

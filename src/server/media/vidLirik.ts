@@ -17,9 +17,12 @@ const TMP_VIDLIRIK_DIR = '/tmp/baxdev-vidlirik';
 
 const DEFAULT_WIDTH = 720;
 const DEFAULT_HEIGHT = 1280;
-const DEFAULT_FPS = 60;
+const DEFAULT_FPS = 30;
+const LONG_CLIP_FPS = 30;
+const LONG_CLIP_FPS_THRESHOLD_SEC = 120;
 const DEFAULT_MAX_DURATION_SEC = 35;
-const HARD_MAX_DURATION_SEC = 120;
+export const VIDLIRIK_MAX_DURATION_SEC = 300;
+const HARD_MAX_DURATION_SEC = VIDLIRIK_MAX_DURATION_SEC;
 const LRCLIB_USER_AGENT = 'BAXDEV-Bot/1.0 (https://github.com/bamawardhana70-svg/BOT-WA-ROBLOX)';
 
 export interface VidLirikLine {
@@ -35,7 +38,9 @@ export interface VidLirikPlan {
   fnName: string;
   comment: string;
   lines: VidLirikLine[];
-  source: 'lrclib' | 'lrclib-plain' | 'manual';
+  source: 'lrclib' | 'lrclib-plain' | 'manual' | 'lyrics-motion';
+  lyricsProvider?: string;
+  hasWordTiming?: boolean;
   matchedDurationSec?: number;
   audioDurationSec?: number;
   durationDiffSec?: number;
@@ -60,6 +65,9 @@ export interface VidLirikRenderResult {
   height: number;
   fps: number;
   durationSec: number;
+  trimStartSec?: number;
+  actualEndSec?: number;
+  wasClampedToEnd?: boolean;
   frameCount: number;
   elapsedMs: number;
   plan: VidLirikPlan;
@@ -505,7 +513,7 @@ export function alignManualLyricsToAudio(
   const cleanedLines = rawLines
     .map((l) => l.trim())
     .filter(Boolean)
-    .slice(0, 30);
+    .slice(0, 120);
 
   if (cleanedLines.length === 0) {
     throw new Error('Teks lirik tidak boleh kosong.');
@@ -1070,14 +1078,14 @@ async function fetchLyricsPlanFromLrcLib(params: {
 
   if (queries.length === 0) {
     throw new Error(
-      'Judul lagu tidak terbaca untuk dicari di LRCLIB. Kirim lirik manual dengan format: *.vidlirik <judul/link> | baris 1 / baris 2*',
+      'Judul lagu tidak terbaca untuk dicari di LRCLIB. Kirim lirik manual dengan format: *.vidlirik <judul/link yt> | baris 1 / baris 2*',
     );
   }
 
   if (tracks.length === 0) {
     const suffix = lastNetworkErr ? ` (${lastNetworkErr.slice(0, 80)})` : '';
     throw new Error(
-      `Lirik "${queries[0]}" tidak ditemukan di LRCLIB${suffix}. Tambahkan lirik manual: *.vidlirik <judul/link> | baris 1 / baris 2*`,
+      `Lirik "${queries[0]}" tidak ditemukan di LRCLIB${suffix}. Tambahkan lirik manual: *.vidlirik <judul/link yt> | baris 1 / baris 2*`,
     );
   }
 
@@ -1107,7 +1115,7 @@ async function fetchLyricsPlanFromLrcLib(params: {
 
   if (!bestTrack || bestScore < -200) {
     throw new Error(
-      `Tidak ditemukan lirik yang cocok untuk "${queries[0]}" di LRCLIB. Tambahkan lirik manual: *.vidlirik <judul/link> | baris 1 / baris 2*`,
+      `Tidak ditemukan lirik yang cocok untuk "${queries[0]}" di LRCLIB. Tambahkan lirik manual: *.vidlirik <judul/link yt> | baris 1 / baris 2*`,
     );
   }
 
@@ -1166,7 +1174,7 @@ async function fetchLyricsPlanFromLrcLib(params: {
 
       if (windowLines.length > 0) {
         const normalized: VidLirikLine[] = [];
-        for (let i = 0; i < windowLines.length && i < 40; i += 1) {
+        for (let i = 0; i < windowLines.length && i < 160; i += 1) {
           const item = windowLines[i];
           const nextItem = windowLines[i + 1];
           const rawStart = Math.max(0.08, item.timeSec - params.trimStartSec);
@@ -1232,11 +1240,11 @@ async function fetchLyricsPlanFromLrcLib(params: {
   const plainLines = extractPlainLines(bestTrack.plainLyrics || bestTrack.syncedLyrics || '');
   if (plainLines.length === 0) {
     throw new Error(
-      `Lirik "${displayTitle}" kosong di LRCLIB. Kirim lirik manual: *.vidlirik <judul/link> | baris 1 / baris 2*`,
+      `Lirik "${displayTitle}" kosong di LRCLIB. Kirim lirik manual: *.vidlirik <judul/link yt> | baris 1 / baris 2*`,
     );
   }
 
-  const maxAutoLines = Math.min(24, Math.max(5, Math.round(params.targetDurationSec / 2.8)));
+  const maxAutoLines = Math.min(100, Math.max(5, Math.round(params.targetDurationSec / 2.8)));
   const selectedPlain = plainLines.slice(0, maxAutoLines);
   const aligned = alignManualLyricsToAudio(selectedPlain, params.analysis, displayTitle);
   return {
@@ -1774,6 +1782,7 @@ function buildIdeMotionHtml(params: {
 
   /* Bottom Terminal Panel */
   .terminal-panel {
+    position: relative;
     height: 170px;
     flex-shrink: 0;
     background: #07080b;
@@ -1948,12 +1957,12 @@ function buildIdeMotionHtml(params: {
               <span class="term-tab">Playwright</span>
             </div>
             <div class="term-body" id="termBody">
-              <div class="term-next">▲ Next.js 14.2.35</div>
+              <div class="term-next">▲ BAXDEV Studio 14.2.35</div>
               <div>- Local:&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;http://localhost:3000</div>
-              <div>- Environments: .env.local</div>
+              <div>- Engine:&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;@baxdev/vidlirik</div>
               <div style="height:8px;"></div>
               <div class="term-ok">✓ Starting...</div>
-              <div class="term-dim" id="termReady">✓ Ready in 2.4s</div>
+              <div class="term-dim" id="termReady">✓ Ready in 2.4s · BAXDEV</div>
               <div id="termCompile"></div>
             </div>
           </div>
@@ -2090,6 +2099,10 @@ function buildIdeMotionHtml(params: {
     const c = clamp(t, 0, 1);
     return c * c * (3 - 2 * c);
   }
+  function smootherstep(t) {
+    const c = clamp(t, 0, 1);
+    return c * c * c * (c * (c * 6 - 15) + 10);
+  }
   function easeOutCubic(t) {
     const c = clamp(t, 0, 1);
     return 1 - Math.pow(1 - c, 3);
@@ -2104,6 +2117,17 @@ function buildIdeMotionHtml(params: {
     if (idx >= arr.length - 1) return arr[arr.length - 1];
     const frac = pos - idx;
     return arr[idx] * (1 - frac) + arr[idx + 1] * frac;
+  }
+
+  // Smooth Gaussian-like energy filter so audio glow & breathing never jitter per frame
+  function sampleSmoothEnergy(tSec) {
+    return (
+      sampleEnergy(tSec - 0.16) * 0.12 +
+      sampleEnergy(tSec - 0.08) * 0.22 +
+      sampleEnergy(tSec) * 0.32 +
+      sampleEnergy(tSec + 0.08) * 0.22 +
+      sampleEnergy(tSec + 0.16) * 0.12
+    );
   }
 
   const codeLinesEl = document.getElementById('codeLines');
@@ -2174,39 +2198,69 @@ function buildIdeMotionHtml(params: {
     return { lineStates, activeIdx, lastStartedIdx, showSuggest, suggestWords };
   }
 
-  // Smooth camera zoom weight: 1 when actively typing a line, smoothly easing to 0 on pauses/intro/outro
+  // C2-continuous camera curve: pure function of tSec so parallel workers stay identical with zero snaps
+  function estimateLineFocus(i, line, tSec) {
+    const dur = Math.max(0.4, line.endSec - line.startSec);
+    const prog = smootherstep((tSec - line.startSec) / Math.max(0.8, dur));
+    const maxVisibleLyrics = 9;
+    // Match visual scroll position smoothly (rows settle near the center of the IDE editor pane)
+    const visualRow = Math.min(i, maxVisibleLyrics - 1) + (i >= 2 ? 1 : 0);
+    const targetY = 235 + visualRow * 29;
+    // Gentle left-to-right pan proportional to code length (clamped so camera never whips back)
+    const approxWidth = clamp((line.codeLine || '').length * 10.2, 160, 560);
+    const startX = 240;
+    const endX = startX + approxWidth * 0.55;
+    const targetX = lerp(startX, endX, prog);
+    return { targetX, targetY, prog };
+  }
+
   function computeCameraTarget(tSec) {
     const lines = DATA.lines;
     if (lines.length === 0) {
-      return { zoomW: 0, focusLineIdx: 0, lineProg: 0 };
+      return { zoomW: 0, targetX: 460, targetY: 320, lineProg: 0 };
     }
 
-    const rampIn = 0.26;
-    const rampOut = 0.34;
-    let bestW = 0;
-    let focusIdx = 0;
-    let lineProg = 0;
+    // Generous quintic ramps so camera accelerates & settles like a real gimbal (no double-easing compression)
+    const rampIn = 0.95;
+    const rampOut = 1.15;
+    let sumW = 0;
+    let sumX = 0;
+    let sumY = 0;
+    let sumProg = 0;
 
+    // Wide-bridge weight: keep zoom comfortably engaged during short gaps (<1.8s) so camera doesn't pump
     for (let i = 0; i < lines.length; i += 1) {
       const l = lines[i];
-      const wIn = smoothstep((tSec - (l.startSec - 0.14)) / rampIn);
-      const wOut = 1 - smoothstep((tSec - (l.endSec + 0.04)) / rampOut);
+      const prevEnd = i > 0 ? lines[i - 1].endSec : -999;
+      const nextStart = i < lines.length - 1 ? lines[i + 1].startSec : 999999;
+      const shortGapBefore = l.startSec - prevEnd < 1.8;
+      const shortGapAfter = nextStart - l.endSec < 1.8;
+
+      const leadIn = shortGapBefore ? 0.65 : 0.55;
+      const trailOut = shortGapAfter ? 0.65 : 0.35;
+
+      const wIn = smootherstep((tSec - (l.startSec - leadIn)) / rampIn);
+      const wOut = 1 - smootherstep((tSec - (l.endSec + trailOut)) / rampOut);
       const w = wIn * wOut;
-      if (w >= bestW) {
-        bestW = w;
-        focusIdx = i;
-        lineProg = clamp((tSec - l.startSec) / Math.max(0.25, l.endSec - l.startSec), 0, 1);
-      }
-      if (tSec >= l.startSec && i > focusIdx && bestW < 0.1) {
-        focusIdx = i;
-      }
+      if (w <= 0.0005) continue;
+
+      const focus = estimateLineFocus(i, l, tSec);
+      sumW += w;
+      sumX += focus.targetX * w;
+      sumY += focus.targetY * w;
+      sumProg += focus.prog * w;
     }
 
-    // Before first line, keep wide establishing shot
-    if (tSec < lines[0].startSec - 0.2) {
-      return { zoomW: 0, focusLineIdx: 0, lineProg: 0 };
+    const zoomW = clamp(sumW, 0, 1);
+    if (sumW <= 0.0005) {
+      return { zoomW: 0, targetX: 460, targetY: 320, lineProg: 0 };
     }
-    return { zoomW: bestW, focusLineIdx: focusIdx, lineProg };
+    return {
+      zoomW,
+      targetX: sumX / sumW,
+      targetY: sumY / sumW,
+      lineProg: sumProg / sumW,
+    };
   }
 
   let lastDomKey = '';
@@ -2310,11 +2364,11 @@ function buildIdeMotionHtml(params: {
       } else if (activeIdx >= 0) {
         const dots = '.'.repeat(dotsCount);
         termCompileEl.innerHTML =
-          '<div class="term-spin">○ Compiling /studio/' + esc(DATA.slug) + ' ' + dots + '</div>';
+          '<div class="term-spin">○ Compiling /baxdev/' + esc(DATA.slug) + ' ' + dots + '</div>';
       } else {
         const ms = 128 + ((compileCount * 37) % 85);
         termCompileEl.innerHTML =
-          '<div class="term-ok">✓ Compiled /studio/' + esc(DATA.slug) + ' in ' + ms + 'ms</div>';
+          '<div class="term-ok">✓ Compiled /baxdev/' + esc(DATA.slug) + ' in ' + ms + 'ms</div>';
       }
 
       // Measure caret coordinates relative to the 1120x740 IDE window
@@ -2356,34 +2410,33 @@ function buildIdeMotionHtml(params: {
     const caretIdeX = cachedCaretX;
     const caretIdeY = cachedCaretY;
 
-    // Compute 3D Camera Motion Graphics matching the reference video!
+    // Compute smooth C2-continuous 3D camera motion (zero discrete jumps across lines or workers)
+    const smoothEnergy = sampleSmoothEnergy(tSec);
     const cam = computeCameraTarget(tSec);
-    const beatPunch = (energy - 0.35) * 0.022;
-    const microDriftX = Math.sin(tSec * 0.9) * 5;
-    const microDriftY = Math.cos(tSec * 0.72) * 4;
+    const beatBreath = clamp((smoothEnergy - 0.36) * 0.016, -0.008, 0.014);
+    const microDriftX = Math.sin(tSec * 0.52) * 5.5;
+    const microDriftY = Math.cos(tSec * 0.41) * 4.2;
 
-    // Wide shot framing (shows entire IDE window tilted gracefully in 3D space inside the black room)
-    const wideScale = 0.62 + Math.sin(tSec * 0.55) * 0.012;
+    // Wide establishing framing (entire IDE tilted gently in 3D space)
+    const wideScale = 0.625 + Math.sin(tSec * 0.38) * 0.01;
     const wideTx = 6 + microDriftX;
-    const wideTy = 12 + microDriftY;
-    const wideRx = 6.8 + Math.sin(tSec * 0.48) * 0.9;
-    const wideRy = -11.5 + Math.cos(tSec * 0.42) * 1.4;
-    const wideRz = -1.35 + Math.sin(tSec * 0.35) * 0.35;
+    const wideTy = 10 + microDriftY;
+    const wideRx = 6.6 + Math.sin(tSec * 0.34) * 0.85;
+    const wideRy = -11.2 + Math.cos(tSec * 0.29) * 1.25;
+    const wideRz = -1.25 + Math.sin(tSec * 0.25) * 0.32;
 
-    // Close-up tracking framing (zooms onto the active typing line & pans right with caret!)
-    const closeScale = 1.12 + (cam.lineProg * 0.09) + Math.max(0, beatPunch);
-    // Offset IDE coordinates relative to center (560, 370) so caret sits near the middle of the 9:16 frame
-    const targetShiftX = (IDE_W * 0.5 - caretIdeX) * 0.78 - 10;
-    const targetShiftY = (IDE_H * 0.5 - caretIdeY) * 0.62 - 6;
-    const closeTx = clamp(targetShiftX, -360, 320);
-    const closeTy = clamp(targetShiftY, -160, 200);
-    const closeRx = 4.0 + Math.sin(tSec * 0.85) * 0.8;
-    // Slight sweep across Y axis left->right as line progresses
-    const closeRy = lerp(-12.5, -7.8, easeOutCubic(cam.lineProg)) + (cam.focusLineIdx % 2 === 0 ? 0 : 1.2);
-    const closeRz = lerp(-1.55, -0.7, cam.lineProg);
+    // Close-up gimbal framing (blended smoothly across lines, never snaps on caret or line index!)
+    const closeScale = 1.07 + cam.lineProg * 0.045 + Math.max(0, beatBreath) * 0.6;
+    const rawShiftX = (IDE_W * 0.5 - cam.targetX) * 0.52;
+    const rawShiftY = (IDE_H * 0.5 - cam.targetY) * 0.52;
+    const closeTx = clamp(rawShiftX, -210, 210) + Math.sin(tSec * 0.44) * 4;
+    const closeTy = clamp(rawShiftY, -135, 165) + Math.cos(tSec * 0.36) * 3.5;
+    const closeRx = 4.2 + Math.sin(tSec * 0.48) * 0.65;
+    const closeRy = lerp(-11.8, -8.2, cam.lineProg) + Math.sin(tSec * 0.24) * 1.1;
+    const closeRz = lerp(-1.35, -0.65, cam.lineProg) + Math.cos(tSec * 0.22) * 0.25;
 
     const w = cam.zoomW;
-    const scale = lerp(wideScale, closeScale, w) + beatPunch * 0.65;
+    const scale = lerp(wideScale, closeScale, w) + beatBreath * 0.35;
     const tx = lerp(wideTx, closeTx, w);
     const ty = lerp(wideTy, closeTy, w);
     const rx = lerp(wideRx, closeRx, w);
@@ -2397,14 +2450,14 @@ function buildIdeMotionHtml(params: {
       'rotateZ(' + rz.toFixed(3) + 'deg) ' +
       'translate3d(' + tx.toFixed(2) + 'px, ' + ty.toFixed(2) + 'px, 0px)';
 
-    // Audio-reactive subtle OLED room glow
-    const glowOpacity = clamp(0.54 + energy * 0.42 + w * 0.14, 0.35, 1.0);
+    // Audio-reactive subtle OLED room glow (smoothed)
+    const glowOpacity = clamp(0.54 + smoothEnergy * 0.4 + w * 0.14, 0.35, 1.0);
     roomGlowEl.style.opacity = glowOpacity.toFixed(3);
 
-    // Clean cinema fade-in (0 -> 0.42s) and fade-out (last 0.65s)
-    const fadeIn = tSec < 0.42 ? 1 - smoothstep(tSec / 0.42) : 0;
+    // Clean cinema fade-in (0 -> 0.45s) and fade-out (last 0.65s)
+    const fadeIn = tSec < 0.45 ? 1 - smootherstep(tSec / 0.45) : 0;
     const fadeOutStart = Math.max(0.5, DATA.durationSec - 0.65);
-    const fadeOut = tSec > fadeOutStart ? smoothstep((tSec - fadeOutStart) / 0.65) : 0;
+    const fadeOut = tSec > fadeOutStart ? smootherstep((tSec - fadeOutStart) / 0.65) : 0;
     blackFadeEl.style.opacity = Math.max(fadeIn, fadeOut).toFixed(3);
   };
 
@@ -2416,9 +2469,16 @@ function buildIdeMotionHtml(params: {
 }
 
 /**
- * Renders the final 9:16 MP4 motion-graphics lyric video with the TikTok audio muxed in.
+ * Renders the final 9:16 MP4 motion-graphics lyric video with the YouTube audio muxed in.
  * Streams CDP JPEG frames directly into FFmpeg stdin to avoid heavy disk I/O.
  */
+export interface VidLirikPreSyncedLyrics {
+  lines: Array<{ start: number; end: number; text: string }>;
+  source: string;
+  hasWordTiming: boolean;
+  songTitle?: string;
+}
+
 export async function renderVidLirikVideo(params: {
   audioMp3Buffer: Buffer;
   metaTitle: string;
@@ -2426,6 +2486,7 @@ export async function renderVidLirikVideo(params: {
   artistHint?: string;
   preferredLrcLibId?: number;
   preloadedLrcTracks?: LrcLibTrackResult[];
+  preSyncedLyrics?: VidLirikPreSyncedLyrics;
   manualLyrics?: string[];
   requestedDurationSec?: number;
   startSec?: number;
@@ -2466,6 +2527,7 @@ export async function renderVidLirikVideo(params: {
 
     const availableAfterStart = Math.max(0, probe.durationSec - trimStartSec);
     let targetDurationSec: number;
+    let wasClampedToEnd = false;
 
     if (params.endSec !== undefined && Number.isFinite(params.endSec)) {
       if (params.endSec <= trimStartSec + 1) {
@@ -2473,67 +2535,141 @@ export async function renderVidLirikVideo(params: {
       }
       const requestedSpan = params.endSec - trimStartSec;
       if (requestedSpan > HARD_MAX_DURATION_SEC) {
+        const maxMin = Math.round(HARD_MAX_DURATION_SEC / 60);
         throw new Error(
-          `Rentang durasi maksimal ${HARD_MAX_DURATION_SEC} detik (2 menit). Saat ini ${Math.round(requestedSpan)} detik.`,
+          `Rentang durasi maksimal ${HARD_MAX_DURATION_SEC} detik (${maxMin} menit). Saat ini ${Math.round(requestedSpan)} detik.`,
         );
       }
-      targetDurationSec = Number(Math.min(availableAfterStart, requestedSpan).toFixed(2));
+      if (requestedSpan > availableAfterStart + 0.25) {
+        wasClampedToEnd = true;
+      }
+      targetDurationSec = Number(Math.min(availableAfterStart, requestedSpan).toFixed(3));
     } else if (params.requestedDurationSec) {
       const maxAllowed = Math.min(HARD_MAX_DURATION_SEC, Math.max(6, params.requestedDurationSec));
-      targetDurationSec = Number(Math.min(availableAfterStart, maxAllowed).toFixed(2));
+      if (maxAllowed > availableAfterStart + 0.25) {
+        wasClampedToEnd = true;
+      }
+      targetDurationSec = Number(Math.min(availableAfterStart, maxAllowed).toFixed(3));
     } else {
-      targetDurationSec = Number(Math.min(availableAfterStart, DEFAULT_MAX_DURATION_SEC).toFixed(2));
+      targetDurationSec = Number(Math.min(availableAfterStart, DEFAULT_MAX_DURATION_SEC).toFixed(3));
     }
 
     if (targetDurationSec < 2) {
       throw new Error('Durasi potongan lagu terlalu pendek (minimal 2 detik).');
     }
 
-    const fps = DEFAULT_FPS;
+    const fps =
+      params.fps ||
+      (targetDurationSec > LONG_CLIP_FPS_THRESHOLD_SEC ? LONG_CLIP_FPS : DEFAULT_FPS);
 
-    // Trim audio cleanly to exact start..end segment with subtle fade-in/out
+    // Sample-accurate audio trim via atrim + asetpts so start/end timestamps & fades match exactly
     const trimmedAudioPath = path.join(workDir, 'clip.mp3');
+    const trimEndSec = trimStartSec + targetDurationSec;
     const wasCutStart = trimStartSec > 0.3;
     const wasCutEnd = availableAfterStart > targetDurationSec + 0.5;
-    const audioFilters: string[] = [];
+    const audioFilters: string[] = [
+      `atrim=start=${trimStartSec.toFixed(3)}:end=${trimEndSec.toFixed(3)}`,
+      'asetpts=PTS-STARTPTS',
+    ];
     if (wasCutStart) {
       audioFilters.push('afade=t=in:st=0:d=0.45');
     }
     if (wasCutEnd) {
-      audioFilters.push(`afade=t=out:st=${Math.max(0.5, targetDurationSec - 0.7).toFixed(2)}:d=0.7`);
+      audioFilters.push(`afade=t=out:st=${Math.max(0.5, targetDurationSec - 0.7).toFixed(3)}:d=0.7`);
     }
 
     const ffmpeg = resolveFfmpegPath();
     const trimArgs = [
       '-y',
-      ...(trimStartSec > 0 ? ['-ss', trimStartSec.toFixed(2)] : []),
       '-i', rawAudioPath,
-      '-t', String(targetDurationSec),
       '-vn',
-      ...(audioFilters.length > 0 ? ['-af', audioFilters.join(',')] : []),
+      '-af', audioFilters.join(','),
+      '-t', targetDurationSec.toFixed(3),
       '-acodec', 'libmp3lame',
       '-b:a', '128k',
       '-ac', '2',
       '-ar', '44100',
       trimmedAudioPath,
     ];
-    params.onProgress?.(`Memotong audio (${targetDurationSec.toFixed(1)}s)...`, 22);
-    await execFileAsync(ffmpeg, trimArgs, { timeout: 45_000 });
+    params.onProgress?.(
+      `Memotong audio ${formatSecLabel(trimStartSec)}–${formatSecLabel(trimEndSec)} (${targetDurationSec.toFixed(1)}s)...`,
+      22,
+    );
+    await execFileAsync(ffmpeg, trimArgs, { timeout: 90_000 });
 
-    // 1. Analyze real audio energy envelope + check full-audio leading start time in parallel
-    params.onProgress?.('Mengecek durasi mulai audio & energi beat...', 28);
+    // 1. Analyze real audio energy envelope (+ skip heuristic start detection when using lyrics-motion synced timestamps)
+    const hasPreSynced = Boolean(
+      !params.manualLyrics?.length &&
+        params.preSyncedLyrics?.lines &&
+        params.preSyncedLyrics.lines.length > 0,
+    );
+    params.onProgress?.(
+      hasPreSynced
+        ? 'Menganalisis energi beat & menyelaraskan lirik lyrics-motion...'
+        : 'Mengecek durasi mulai audio & energi beat...',
+      28,
+    );
     const [analysis, leadingAudioStart] = await Promise.all([
       analyzeAudioEnergyEnvelope(trimmedAudioPath, targetDurationSec),
-      params.manualLyrics && params.manualLyrics.length > 0
+      params.manualLyrics?.length || hasPreSynced
         ? Promise.resolve(undefined)
         : detectLeadingAudioStart(rawAudioPath, probe.durationSec).catch(() => undefined),
     ]);
 
-    // 2. Build timestamped lyric-code plan (manual override or LRCLIB — no AI required)
+    // 2. Build timestamped lyric-code plan (manual override > lyrics-motion 4-provider synced > LRCLIB fallback)
     let plan: VidLirikPlan;
     if (params.manualLyrics && params.manualLyrics.length > 0) {
       params.onProgress?.('Menyusun lirik manual & beat sync...', 34);
       plan = alignManualLyricsToAudio(params.manualLyrics, analysis, params.metaTitle);
+    } else if (hasPreSynced && params.preSyncedLyrics) {
+      const pre = params.preSyncedLyrics;
+      const clippedLines: VidLirikLine[] = [];
+      for (const rawLine of pre.lines) {
+        if (rawLine.end <= trimStartSec || rawLine.start >= trimEndSec) continue;
+        const text = String(rawLine.text || '').trim();
+        if (!text) continue;
+        const relStart = Math.max(0, Number((rawLine.start - trimStartSec).toFixed(2)));
+        const rawRelEnd = Math.min(targetDurationSec, Number((rawLine.end - trimStartSec).toFixed(2)));
+        const relEnd = Math.max(relStart + 0.35, rawRelEnd);
+        if (relStart >= targetDurationSec - 0.1) continue;
+        clippedLines.push({
+          startSec: relStart,
+          endSec: Number(Math.min(targetDurationSec, relEnd).toFixed(2)),
+          lyricText: text.slice(0, 90),
+          codeLine: formatLyricLineToCode(text, clippedLines.length),
+        });
+        if (clippedLines.length >= 160) break;
+      }
+
+      if (clippedLines.length === 0) {
+        throw new Error(
+          `Tidak ada baris lirik pada rentang ${formatSecLabel(trimStartSec)} – ${formatSecLabel(trimEndSec)}.`,
+        );
+      }
+
+      const displayTitle = (pre.songTitle || params.metaTitle || 'Lagu').slice(0, 60);
+      const slug = sanitizeSlug(displayTitle);
+      const syncTag = pre.hasWordTiming ? 'word-synced' : 'line-synced';
+      plan = {
+        songTitle: displayTitle,
+        slug,
+        fnName: slug,
+        comment: `Synced via ${pre.source} (${syncTag})`,
+        lines: clippedLines,
+        source: 'lyrics-motion',
+        lyricsProvider: pre.source,
+        hasWordTiming: pre.hasWordTiming,
+        audioDurationSec: Number(probe.durationSec.toFixed(1)),
+        durationDiffSec: 0,
+        firstLyricRawSec: pre.lines[0]?.start,
+        firstLyricAlignedSec: clippedLines[0]?.startSec,
+        appliedOffsetSec: 0,
+        offsetReason: trimStartSec > 0 ? 'trimmed-start' : 'aligned',
+      };
+      params.onProgress?.(
+        `Lirik sinkron siap dari ${pre.source} (${clippedLines.length} baris · ${syncTag})`,
+        36,
+      );
     } else {
       params.onProgress?.('Mencari lirik sinkron & menyelaraskan start...', 34);
       plan = await fetchLyricsPlanFromLrcLib({
@@ -2564,16 +2700,24 @@ export async function renderVidLirikVideo(params: {
     }
 
     // 4. Render HTML motion graphics frames in parallel Chromium contexts -> concat chunks with FFmpeg
+    const sourceTag =
+      plan.source === 'lyrics-motion'
+        ? `${plan.lyricsProvider || 'lyrics-motion'} · ${plan.hasWordTiming ? 'Word-synced' : 'Line-synced'}`
+        : plan.source === 'lrclib'
+          ? 'Synced LRC'
+          : plan.source === 'lrclib-plain'
+            ? 'Beat Sync'
+            : 'Manual';
     params.onProgress?.(
-      `Ditemukan ${plan.lines.length} baris lirik (${plan.source === 'lrclib' ? 'Synced LRC' : plan.source === 'lrclib-plain' ? 'Beat Sync' : 'Manual'})`,
+      `Ditemukan ${plan.lines.length} baris lirik (${sourceTag})`,
       38,
     );
     const html = buildIdeMotionHtml({ plan, analysis, width, height });
     const outMp4Path = path.join(workDir, 'vidlirik.mp4');
-    const totalFrames = Math.max(60, Math.ceil(targetDurationSec * fps));
+    const totalFrames = Math.max(60, Math.round(targetDurationSec * fps));
     const workerCount = totalFrames >= 480 ? 4 : totalFrames >= 180 ? 2 : 1;
     params.onProgress?.(
-      `Membuka engine render 60fps (${totalFrames} frame · ${workerCount}x paralel)...`,
+      `Membuka engine render ${fps}fps (${totalFrames} frame · ${workerCount}x paralel)...`,
       40,
     );
 
@@ -2604,7 +2748,7 @@ export async function renderVidLirikVideo(params: {
           ? `${rateFps.toFixed(1)} f/s · ETA ~${remainingSec}s`
           : 'menyiapkan worker...';
       params.onProgress?.(
-        `Merender 60fps: ${done}/${totalFrames} frame (${Math.round(ratio * 100)}%) · ${tail}`,
+        `Merender ${fps}fps: ${done}/${totalFrames} frame (${Math.round(ratio * 100)}%) · ${tail}`,
         overallPct,
       );
     };
@@ -2812,7 +2956,7 @@ export async function renderVidLirikVideo(params: {
       }
 
       emitAggregateProgress(true);
-      params.onProgress?.('Menggabungkan chunk & muxing audio AAC (60fps)...', 96);
+      params.onProgress?.(`Menggabungkan chunk & muxing audio AAC (${fps}fps)...`, 96);
 
       const concatListPath = path.join(jobDir, 'concat.txt');
       fs.writeFileSync(
@@ -2835,11 +2979,12 @@ export async function renderVidLirikVideo(params: {
           '-b:a', '128k',
           '-ar', '44100',
           '-ac', '2',
+          '-t', targetDurationSec.toFixed(3),
           '-movflags', '+faststart',
           '-shortest',
           outMp4Path,
         ],
-        { timeout: 60_000, cwd: jobDir },
+        { timeout: 180_000, cwd: jobDir },
       );
     } finally {
       for (const proc of activeFfmpegProcs) {
@@ -2867,7 +3012,10 @@ export async function renderVidLirikVideo(params: {
       width,
       height,
       fps,
-      durationSec: targetDurationSec,
+      durationSec: Number(targetDurationSec.toFixed(2)),
+      trimStartSec: Number(trimStartSec.toFixed(2)),
+      actualEndSec: Number((trimStartSec + targetDurationSec).toFixed(2)),
+      wasClampedToEnd,
       frameCount: totalFrames,
       elapsedMs: Date.now() - startedAt,
       plan,

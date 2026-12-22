@@ -100,6 +100,7 @@ export async function getRemotionImportMapHtml(): Promise<string> {
   `);
 
   const remotionShimUrl = toJsDataUrl(REMOTION_BROWSER_SHIM_SOURCE);
+  const motionShimUrl = toJsDataUrl(MOTION_BROWSER_SHIM_SOURCE);
 
   const importMap = {
     imports: {
@@ -109,6 +110,9 @@ export async function getRemotionImportMapHtml(): Promise<string> {
       'react-dom': reactDomUrl,
       'react-dom/client': reactDomClientUrl,
       remotion: remotionShimUrl,
+      motion: motionShimUrl,
+      'motion/react': motionShimUrl,
+      'framer-motion': motionShimUrl,
     },
   };
 
@@ -118,9 +122,9 @@ export async function getRemotionImportMapHtml(): Promise<string> {
 
 export function looksLikeRemotionOrReactCode(code: string): boolean {
   if (
-    /\bfrom\s+['"](?:remotion|@remotion\/[^'"]+|react|react-dom(?:\/client)?)['"]/.test(code) ||
-    /\b(?:useCurrentFrame|useVideoConfig|AbsoluteFill|registerRoot|interpolateColors)\b/.test(code) ||
-    /<(?:AbsoluteFill|Composition|Still|Sequence|Series\.Sequence|Loop|Freeze)\b/.test(code)
+    /\bfrom\s+['"](?:remotion|@remotion\/[^'"]+|react|react-dom(?:\/client)?|motion|motion\/react|framer-motion)['"]/.test(code) ||
+    /\b(?:useCurrentFrame|useVideoConfig|AbsoluteFill|registerRoot|interpolateColors|AnimatePresence)\b/.test(code) ||
+    /<(?:AbsoluteFill|Composition|Still|Sequence|Series\.Sequence|Loop|Freeze|AnimatePresence|motion\.[a-zA-Z0-9]+)\b/.test(code)
   ) {
     return true;
   }
@@ -129,6 +133,10 @@ export function looksLikeRemotionOrReactCode(code: string): boolean {
 
 export function looksLikeTsOrJsxCode(code: string): boolean {
   if (looksLikeRemotionOrReactCode(code)) return true;
+  // Detect React JSX attributes even on root HTML-like tags (e.g. <div style={{...}} className="...">)
+  if (/(?:\bstyle\s*=\s*\{\{|\bclassName\s*=|\{\/\*|\bon(?:Click|Change|Submit|Load)\s*=\s*\{)/.test(code)) {
+    return true;
+  }
   // Detect JSX elements inside JS code (not plain HTML starting with <div/<!doctype)
   const trimmed = code.trim();
   const startsAsHtml =
@@ -660,3 +668,247 @@ export function __mountBaxdevRemotion({ mod, fallbackWidth, fallbackHeight, fall
   return compConfig;
 }
 `;
+
+export const MOTION_BROWSER_SHIM_SOURCE = `
+import React, { forwardRef } from 'react';
+import { useCurrentFrame, useVideoConfig, spring as remotionSpring } from 'remotion';
+
+function clamp01(v) {
+  return Math.max(0, Math.min(1, v));
+}
+
+function applyEase(t, ease) {
+  const x = clamp01(t);
+  if (!ease || ease === 'easeOut') return 1 - Math.pow(1 - x, 3);
+  if (ease === 'linear') return x;
+  if (ease === 'easeIn') return x * x * x;
+  if (ease === 'easeInOut') {
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  }
+  if (Array.isArray(ease) && ease.length === 4) {
+    // Smooth approximation for cubic-bezier easing
+    return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
+  }
+  return 1 - Math.pow(1 - x, 3);
+}
+
+function resolveProgress(frame, fps, transition) {
+  const tr = transition && typeof transition === 'object' ? transition : {};
+  const delaySec = Number(tr.delay || 0);
+  const durationSec = Math.max(0.05, Number(tr.duration ?? 0.6));
+  const localSec = frame / Math.max(1, fps) - delaySec;
+  if (localSec <= 0) return 0;
+
+  const repeat = tr.repeat === Infinity ? Infinity : Math.max(0, Number(tr.repeat || 0));
+  const repeatType = tr.repeatType || 'loop';
+
+  let cycleT;
+  if (repeat === Infinity || repeat > 0) {
+    const rawCycles = localSec / durationSec;
+    if (repeat !== Infinity && rawCycles >= repeat + 1) {
+      cycleT = repeatType === 'reverse' && repeat % 2 === 1 ? 0 : 1;
+    } else {
+      const idx = Math.floor(rawCycles);
+      const frac = rawCycles - idx;
+      cycleT = (repeatType === 'reverse' || repeatType === 'mirror') && idx % 2 === 1 ? 1 - frac : frac;
+    }
+  } else {
+    cycleT = clamp01(localSec / durationSec);
+  }
+
+  if (tr.type === 'spring' || tr.ease === 'spring') {
+    const spFrame = Math.max(0, cycleT * durationSec * fps);
+    return remotionSpring({
+      frame: spFrame,
+      fps,
+      config: {
+        stiffness: Number(tr.stiffness || 140),
+        damping: Number(tr.damping || 16),
+        mass: Number(tr.mass || 1),
+      },
+    });
+  }
+  return applyEase(cycleT, tr.ease);
+}
+
+function toNum(v, fallback = 0) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const parsed = parseFloat(v);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function lerpValue(fromVal, toVal, p) {
+  if (Array.isArray(toVal) && toVal.length > 0) {
+    if (toVal.length === 1) return toVal[0];
+    const scaled = clamp01(p) * (toVal.length - 1);
+    const i0 = Math.floor(scaled);
+    const i1 = Math.min(toVal.length - 1, i0 + 1);
+    const localP = scaled - i0;
+    if (typeof toVal[i0] === 'number' && typeof toVal[i1] === 'number') {
+      return toVal[i0] + (toVal[i1] - toVal[i0]) * localP;
+    }
+    return localP < 0.5 ? toVal[i0] : toVal[i1];
+  }
+  if (typeof toVal === 'number') {
+    const start = fromVal !== undefined ? toNum(fromVal, toVal) : toVal;
+    return start + (toVal - start) * p;
+  }
+  return p >= 0.5 ? toVal : (fromVal !== undefined ? fromVal : toVal);
+}
+
+function formatLen(val) {
+  if (typeof val === 'string') return val;
+  return \`\${Number(val).toFixed(2)}px\`;
+}
+
+function buildMotionStyle(baseStyle, initialObj, animateObj, progress) {
+  const style = { ...(baseStyle || {}) };
+  if (!animateObj || typeof animateObj !== 'object') return style;
+  const init = initialObj && typeof initialObj === 'object' ? initialObj : {};
+
+  const transforms = [];
+  const keys = new Set([...Object.keys(init), ...Object.keys(animateObj)]);
+  let tx = null, ty = null, tz = null;
+  let sx = null, sy = null, sc = null;
+  let rot = null, rotX = null, rotY = null, skewX = null, skewY = null;
+  let blurPx = null;
+
+  for (const key of keys) {
+    if (key === 'transition') continue;
+    const val = animateObj[key] !== undefined
+      ? lerpValue(init[key], animateObj[key], progress)
+      : init[key];
+    if (val === undefined) continue;
+
+    if (key === 'x') tx = val;
+    else if (key === 'y') ty = val;
+    else if (key === 'z') tz = val;
+    else if (key === 'scale') sc = val;
+    else if (key === 'scaleX') sx = val;
+    else if (key === 'scaleY') sy = val;
+    else if (key === 'rotate') rot = val;
+    else if (key === 'rotateX') rotX = val;
+    else if (key === 'rotateY') rotY = val;
+    else if (key === 'skewX') skewX = val;
+    else if (key === 'skewY') skewY = val;
+    else if (key === 'blur') blurPx = val;
+    else if (key === 'opacity') style.opacity = clamp01(toNum(val, 1));
+    else style[key] = val;
+  }
+
+  if (tx !== null) transforms.push(\`translateX(\${formatLen(tx)})\`);
+  if (ty !== null) transforms.push(\`translateY(\${formatLen(ty)})\`);
+  if (tz !== null) transforms.push(\`translateZ(\${formatLen(tz)})\`);
+  if (sc !== null) transforms.push(\`scale(\${Number(sc).toFixed(4)})\`);
+  if (sx !== null) transforms.push(\`scaleX(\${Number(sx).toFixed(4)})\`);
+  if (sy !== null) transforms.push(\`scaleY(\${Number(sy).toFixed(4)})\`);
+  if (rot !== null) transforms.push(\`rotate(\${typeof rot === 'string' ? rot : \`\${Number(rot).toFixed(2)}deg\`})\`);
+  if (rotX !== null) transforms.push(\`rotateX(\${typeof rotX === 'string' ? rotX : \`\${Number(rotX).toFixed(2)}deg\`})\`);
+  if (rotY !== null) transforms.push(\`rotateY(\${typeof rotY === 'string' ? rotY : \`\${Number(rotY).toFixed(2)}deg\`})\`);
+  if (skewX !== null) transforms.push(\`skewX(\${typeof skewX === 'string' ? skewX : \`\${Number(skewX).toFixed(2)}deg\`})\`);
+  if (skewY !== null) transforms.push(\`skewY(\${typeof skewY === 'string' ? skewY : \`\${Number(skewY).toFixed(2)}deg\`})\`);
+
+  if (transforms.length > 0) {
+    style.transform = [baseStyle?.transform, ...transforms].filter(Boolean).join(' ');
+  }
+  if (blurPx !== null) {
+    const b = typeof blurPx === 'string' ? blurPx : \`blur(\${Math.max(0, Number(blurPx)).toFixed(2)}px)\`;
+    style.filter = [baseStyle?.filter, b].filter(Boolean).join(' ');
+  }
+  return style;
+}
+
+const tagCache = new Map();
+function createMotionComponent(tag) {
+  if (tagCache.has(tag)) return tagCache.get(tag);
+  const Comp = forwardRef(function MotionEl(props, ref) {
+    const {
+      initial,
+      animate,
+      exit,
+      transition,
+      whileHover,
+      whileTap,
+      whileInView,
+      whileFocus,
+      variants,
+      viewport,
+      layout,
+      layoutId,
+      style,
+      children,
+      ...rest
+    } = props || {};
+    const frame = useCurrentFrame();
+    const { fps } = useVideoConfig();
+
+    const resolveVariant = (val) => {
+      if (typeof val === 'string' && variants && typeof variants[val] === 'object') return variants[val];
+      return val && typeof val === 'object' ? val : null;
+    };
+
+    const initObj = resolveVariant(initial);
+    const animObj = resolveVariant(animate || whileInView);
+    const mergedTransition = animObj?.transition ? { ...(transition || {}), ...animObj.transition } : transition;
+    const progress = resolveProgress(frame, fps, mergedTransition);
+    const computedStyle = buildMotionStyle(style, initObj, animObj, progress);
+
+    return React.createElement(tag, { ref, ...rest, style: computedStyle }, children);
+  });
+  Comp.displayName = 'motion.' + String(tag);
+  tagCache.set(tag, Comp);
+  return Comp;
+}
+
+export const motion = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      return createMotionComponent(String(prop));
+    },
+  },
+);
+
+export const m = motion;
+
+export function AnimatePresence({ children }) {
+  return React.createElement(React.Fragment, null, children);
+}
+
+export function MotionConfig({ children }) {
+  return React.createElement(React.Fragment, null, children);
+}
+
+export function useAnimation() {
+  return { start: async () => {}, stop: () => {}, set: () => {} };
+}
+
+export const useAnimationControls = useAnimation;
+
+export function useSpring(value) {
+  return value;
+}
+
+export function useTransform(value, inputRange, outputRange) {
+  const frame = useCurrentFrame();
+  const { durationInFrames } = useVideoConfig();
+  if (Array.isArray(inputRange) && Array.isArray(outputRange) && inputRange.length >= 2 && outputRange.length >= 2) {
+    const p = clamp01(frame / Math.max(1, durationInFrames - 1));
+    return lerpValue(outputRange[0], outputRange[outputRange.length - 1], p);
+  }
+  return value;
+}
+
+export function useScroll() {
+  const frame = useCurrentFrame();
+  const { durationInFrames } = useVideoConfig();
+  const p = clamp01(frame / Math.max(1, durationInFrames - 1));
+  return { scrollYProgress: p, scrollXProgress: p, scrollY: p * 1000, scrollX: 0 };
+}
+
+export default { motion, m, AnimatePresence, MotionConfig, useAnimation, useSpring, useTransform, useScroll };
+`;
+

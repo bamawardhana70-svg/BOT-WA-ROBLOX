@@ -12,6 +12,7 @@ import { normalizeWaPhone, store } from './src/server/database/store.js';
 import { resolveTikTokAudio } from './src/server/downloader/tiktok.js';
 import { resolveYoutubeAudio } from './src/server/downloader/youtube.js';
 import { cancelUserQueue, enqueueUploadBatch, resumePendingRobloxOperations } from './src/server/queue/worker.js';
+import { createPublicSitesRouter } from './src/server/tools/publicHost.js';
 import {
   grantRobloxAssetPermission,
   inspectRobloxAsset,
@@ -1014,6 +1015,9 @@ async function startServer(): Promise<void> {
       res.status(401).json({ authenticated: false });
     }
   });
+
+  // Public static sites hosted via .public bot command (/site/:slug/ & /s/:slug)
+  app.use(createPublicSitesRouter());
 
   // Frontend serving (Vite dev middleware in development, static dist in production)
   if (NODE_ENV !== 'production') {

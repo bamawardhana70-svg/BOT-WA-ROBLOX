@@ -802,6 +802,7 @@ export async function renderTulisBukuPng(text: string): Promise<Buffer> {
       ${holes}
       <text x="115" y="96" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" font-weight="700" fill="#475569">Tanggal: ${escapeXml(dateLabel)}</text>
       ${textEls}
+      <text x="${width - 28}" y="${height - 22}" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="700" letter-spacing="3" fill="#64748b" opacity="0.45">BAXDEV</text>
     </svg>`,
     'utf8',
   );

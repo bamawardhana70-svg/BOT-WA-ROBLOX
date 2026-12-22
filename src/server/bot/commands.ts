@@ -28,11 +28,20 @@ import {
 } from '../downloader/youtube.js';
 import { generateAiMesh3d } from '../media/aiMesh3d.js';
 import {
+  VIDLIRIK_MAX_DURATION_SEC,
   pickBestYoutubeSyncCandidates,
   renderVidLirikVideo,
   searchLrcLibTracks,
   type LrcLibTrackResult,
+  type VidLirikPreSyncedLyrics,
 } from '../media/vidLirik.js';
+import {
+  SONG_DEFAULT_CLIP_SEC,
+  SONG_MAX_DURATION_SEC,
+  renderSongLyricsMotion,
+  resolveSongTrackAndLyrics,
+  type SongMotionRatio,
+} from '../media/lyricsMotion/index.js';
 import { enhanceImageToHd } from '../media/hd.js';
 import { buildFotoLivePayload, type FotoLivePayload } from '../media/fotolive.js';
 import {
@@ -137,15 +146,66 @@ import {
   traceShortLink,
 } from '../tools/utilities.js';
 import {
+  NOKOS_MAX_SMS_AGE_MINUTES,
   createLiveTempMail,
-  fetchNokosInboxMessages,
+  fetchNokosInboxFiltered,
   fetchTempMailInbox,
   gachaLiveNokos,
+  gachaNokosForApp,
   generateGmailAliases,
   generateTempIdentityKit,
+  getLastNokosAppForUser,
   getLastNokosForUser,
   getLastTempMailForUser,
+  listNokosApps,
+  listNokosNumbersByCountry,
+  listSupportedNokosCountries,
+  resolveNokosApp,
 } from '../tools/tempAccountGacha.js';
+import {
+  convertVideoToLoopGifMp4,
+  parseBlurAspect,
+  renderBlurBackgroundImage,
+  uploadMediaToPublicLink,
+} from '../tools/mediaTools.js';
+import {
+  formatPhoneLookupBody,
+  lookupPhoneMetadata,
+} from '../tools/phoneLookup.js';
+import {
+  cloneGitHubRepoToZip,
+  fetchGitHubRawFile,
+  getLastClonedRepoForUser,
+} from '../tools/gitClone.js';
+import {
+  deleteSiteForOwner,
+  deployHtmlSite,
+  deployZipSite,
+  getPublicSiteBaseUrl,
+  listSitesForOwner,
+} from '../tools/publicHost.js';
+import {
+  downloadDracinPoster,
+  fetchDracinDetail,
+  fetchDracinSeasonal,
+  formatDracinDetailCaption,
+  formatDracinListCaption,
+  getLastDracinList,
+  rememberDracinList,
+  searchDracin,
+} from '../tools/dracin.js';
+import {
+  STICKERLY_DEFAULT_SEND_LIMIT,
+  STICKERLY_MAX_SEND_LIMIT,
+  buildStickerlyPackBundle,
+  downloadStickerlyPack,
+  formatStickerlyPreviewCaption,
+  getStickerlySession,
+  isStickerlyUrl,
+  rememberStickerlySession,
+  renderStickerlyPreviewGrid,
+  searchStickerlyPacks,
+} from '../tools/stickerly.js';
 import {
   claimDailyCoins,
   createSuitDuel,
@@ -321,6 +381,19 @@ export type SendWaSticker = (
   isAnimated?: boolean,
   opts?: BotSendOptions,
 ) => Promise<WaMessageKeyLike | null | void>;
+export interface StickerPackPayload {
+  name: string;
+  publisher: string;
+  description?: string;
+  coverPng: Buffer;
+  stickers: Array<{ data: Buffer; emojis?: string[] }>;
+  packId?: string;
+}
+export type SendWaStickerPack = (
+  jid: string,
+  payload: StickerPackPayload,
+  opts?: BotSendOptions,
+) => Promise<WaMessageKeyLike | null | void>;
 export type SendWaAudioSticker = (
   jid: string,
   payload: NativeAudioStickerPayload,
@@ -485,6 +558,9 @@ export const DOT_COMMANDS = new Set([
   '.s',
   '.sticker',
   '.stiker',
+  '.stickerly',
+  '.stikerly',
+  '.stikerlypick',
   '.sa',
   '.stikeraudio',
   '.smeme',
@@ -793,9 +869,25 @@ export const DOT_COMMANDS = new Set([
   '.ssvid',
   '.ssmp4',
   '.renderjs',
+  '.renderjsx',
+  '.jsx',
+  '.jsximg',
+  '.jsxmp4',
+  '.motionjsx',
+  '.motionmp4',
+  '.jsxmotion',
+  '.framermp4',
+  '.tsx',
+  '.tsximg',
+  '.tsxmp4',
+  '.reactmp4',
   '.remotion',
   '.remotionimg',
   '.remotionmp4',
+  '.song',
+  '.songmotion',
+  '.lyricsmotion',
+  '.lirikmotion',
   '.runjs',
   '.jsimg',
   '.jsmp4',
@@ -816,7 +908,15 @@ export const DOT_COMMANDS = new Set([
   '.lyricvid',
   '.codelirik',
   '.gachanokos',
+  '.gachanokosid',
   '.nokos',
+  '.nokosid',
+  '.nokosapp',
+  '.nokosapps',
+  '.appnokos',
+  '.menunokos',
+  '.nokoslist',
+  '.listnokos',
   '.gachawa',
   '.ceksms',
   '.ceknokos',
@@ -830,6 +930,45 @@ export const DOT_COMMANDS = new Set([
   '.gachaakun',
   '.tempkit',
   '.gachaotp',
+  '.tourl',
+  '.tolink',
+  '.img2link',
+  '.vid2link',
+  '.imglink',
+  '.vidlink',
+  '.linkmedia',
+  '.qrlink',
+  '.link2qr',
+  '.blurbg',
+  '.storybg',
+  '.vid2gif',
+  '.lacak',
+  '.lacakno',
+  '.lacaknomor',
+  '.cekno',
+  '.ceknomor',
+  '.phonelookup',
+  '.gitclone',
+  '.clone',
+  '.ghclone',
+  '.githubdl',
+  '.gitfile',
+  '.ghfile',
+  '.ghraw',
+  '.public',
+  '.host',
+  '.hosting',
+  '.deploy',
+  '.pubhtml',
+  '.webhost',
+  '.updatesite',
+  '.mysite',
+  '.mysites',
+  '.listsites',
+  '.delsite',
+  '.dracin',
+  '.cdrama',
+  '.dramachina',
   '.img3d',
   '.mesh3d',
   '.ai3d',
@@ -1291,6 +1430,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '╭─「 *STIKER, HD & VIEW ONCE* 」',
     '│ ▸ *.hd* `[2x|4x] [doc]` · *.upscale* — Tingkatkan foto jadi HD (iLoveIMG HD)',
     '│ ▸ *.s* · *.smeme* `<atas|bawah>` — Stiker & meme',
+    '│ ▸ *.stiker* `<nama stiker>` · *.stikerly* — Cari pack Sticker.ly + preview & download',
     '│ ▸ *.sa* `[full|30] [link tiktok]` — Stiker bersuara',
     '│ ▸ *.qc* `<teks>` · *.brat* `<teks>` — Stiker quote & brat',
     '│ ▸ *.toimg* · *.tomp4* — Ubah stiker ke PNG / MP4',
@@ -1315,6 +1455,8 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '│ ▸ *.ssweb* `<url>` `[mobile|full|mp4]` — Screenshot website / video scroll MP4',
     '│ ▸ *.ssmobile* · *.ssfull* · *.ssvid* `<url>` — SS HP, Full Page, atau Video',
     '│ ▸ *.renderjs* `[img|mp4]` `<kode>` — Render JS / Remotion / JSX / HTML ke IMG atau MP4',
+    '│ ▸ *.renderjsx* / *.jsxmp4* `[5s]` `<kode>` — Render kode JSX / TSX / React jadi MP4',
+    '│ ▸ *.motionjsx* / *.motionmp4* `[5s]` `<kode>` — Render Motion JSX (`motion/react`) jadi MP4',
     '│ ▸ *.remotion* · *.jsimg* · *.jsmp4* · *.html2img* · *.html2mp4* — Shortcut IMG/MP4',
     '│ ▸ *.codeimg* `<kode>` / *.carbon* — Render kode jadi gambar estetik',
     '│ ▸ *.web2pdf* `<url>` · *.html2pdf* `<html/teks>` — Simpan web/HTML ke PDF A4',
@@ -1333,7 +1475,8 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '╭─「 *DOWNLOADER & AUDIO FX* 」',
     '│ ▸ *.uc* `<link uc>` — Download UC Cloud *(Khusus Private Chat)*',
     '│ ▸ *.tt* `<link>` · *.ttmp3* `<link>` — Video/MP3 TikTok',
-    '│ ▸ *.vidlirik* `<judul/link> [mulai akhir]` — Video lirik motion grafik IDE (MP4)',
+    '│ ▸ *.song* `<judul/link yt> [mulai akhir] [9:16]` — Video lirik Apple Music style (lyrics-motion)',
+    '│ ▸ *.vidlirik* `<judul/link yt> [mulai akhir]` — Video lirik motion grafik IDE (MP4)',
     '│ ▸ *.ytmp3* `<link/judul>` — Download MP3 YouTube (bisa multi)',
     '│ ▸ *.ytmp4* `<link/judul>` — Download Video MP4 YouTube',
     '│ ▸ *.ytmeta* `<link/judul>` — Cek metadata terbaru & link aktif YT/TT',
@@ -1352,6 +1495,15 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '│ ▸ *.kurs* `<jml> <dari> <ke>` · *.kripto* `<koin>` — Kurs & kripto',
     '│ ▸ *.convert* `<nilai> <dari> <ke>` · *.kbbi* `<kata>` · *.wiki*',
     '│ ▸ *.fotolive* · *.kompres* · *.kompresvid* · *.mutevid* · *.mediainfo*',
+    '│ ▸ *.tourl* / *.img2link* / *.vid2link* — Ubah foto/video/media jadi link publik',
+    '│ ▸ *.qrlink* — Upload media jadi link sekaligus kirim QR Code',
+    '│ ▸ *.blurbg* `[9:16|1:1|4:5|16:9]` — Bingkai foto estetik blur background',
+    '│ ▸ *.vid2gif* — Ubah video pendek jadi GIF/MP4 looping halus',
+    '│ ▸ *.lacak* `<nomor|ip|url>` — Metadata nomor telepon, operator, area & cek IP/URL',
+    '│ ▸ *.gitclone* `<link repo github>` · *.gitfile* `<repo> <path>` — Clone ZIP & ambil file raw',
+    '│ ▸ *.public* `[nama-web]` · *.updatesite* `<slug>` — Reply HTML/ZIP → domain web live',
+    '│ ▸ *.mysite* · *.delsite* `<slug>` — Lihat statistik view & hapus web yang di-host',
+    '│ ▸ *.dracin* `[judul|baru|top]` — Info, sinopsis, rating & link resmi Drama China',
     '│ ▸ *.blur* · *.bw* · *.rotate* · *.flip* · *.invert* · *.sepia* · *.pixelate* · *.circle* · *.resize*',
     '│ ▸ *.unshort* · *.cekweb* · *.cekssl* · *.cekip* · *.webmeta*',
     '│ ▸ *.github* · *.npm* · *.jwt* · *.epoch* · *.json* · *.regex* · *.uuid*',
@@ -1364,8 +1516,11 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     '╰────────────────────',
     '',
     '╭─「 *GACHA NOKOS WA, TEMP MAIL & AKUN* 」',
-    '│ ▸ *.gachanokos* / *.nokos* `[negara]` — Gacha nomor virtual (OTP publik live)',
-    '│ ▸ *.ceksms* `[nomor]` — Cek SMS & kode OTP terbaru dari nokos aktif',
+    '│ ▸ *.nokosapp* `[wa|google|fb|ig|tg|...]` — Menu & gacha nokos fresh khusus aplikasi',
+    '│ ▸ *.gachanokos* / *.nokos* `[negara|list]` — Gacha nokos fresh (+62 & dunia)',
+    '│ ▸ *.nokosid* — Gacha cepat nomor fresh *Indonesia (+62)*',
+    '│ ▸ *.nokoslist* `[negara] [hal]` — Daftar banyak nomor fresh per negara',
+    '│ ▸ *.ceksms* `[nomor]` — Cek SMS & OTP masuk *(khusus <= 5 menit lalu)*',
     '│ ▸ *.tempmail* / *.gachamail* — Buat email sementara aktif (inbox live)',
     '│ ▸ *.cekmail* — Cek kotak masuk & ekstrak OTP email sementara',
     '│ ▸ *.gmailtemp* `[email/nama]` — Generator dot-trick & alias Gmail sementara',
@@ -1444,6 +1599,7 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
       rows: [
         { id: '.hd', title: 'Enhance Gambar HD (.hd)', description: 'Kirim / reply foto jadi HD (.hd doc untuk dokumen)' },
         { id: '.s', title: 'Stiker Foto (.s)', description: 'Foto caption .s atau reply foto jadi stiker' },
+        { id: '.stikerly', title: 'Cari Pack Sticker.ly (.stiker)', description: 'Ketik .stiker <nama> → preview foto → pilih & kirim pack' },
         { id: '.sa', title: 'Audio Sticker (.sa)', description: 'Stiker bersuara: link TikTok, MP4, atau foto+audio' },
         { id: '.smeme', title: 'Stiker Meme (.smeme)', description: 'Tambahkan teks atas|bawah ke foto/stiker' },
         { id: '.qc', title: 'Quote Chat Sticker (.qc)', description: 'Buat stiker gelembung chat gelap' },
@@ -1462,7 +1618,8 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         { id: '.uc', title: 'Download UC Cloud (.uc)', description: 'Unduh file/video/dokumen UC Drive (Khusus Private Chat)' },
         { id: '.tt', title: 'Download Video TikTok (.tt)', description: 'Unduh video TikTok tanpa watermark' },
         { id: '.ttmp3', title: 'Download Audio TikTok (.ttmp3)', description: 'Unduh audio/MP3 dari link TikTok' },
-        { id: '.vidlirik', title: 'Video Lirik IDE (.vidlirik)', description: 'Video lirik motion grafik IDE dari judul lagu / link TT / YT' },
+        { id: '.song', title: 'Lyrics Motion (.song)', description: 'Video lirik gaya Apple Music (16:9 / 9:16, word-synced)' },
+        { id: '.vidlirik', title: 'Video Lirik IDE (.vidlirik)', description: 'Video lirik motion grafik IDE dari judul lagu / link YouTube' },
         { id: '.ytmp3', title: 'Download YouTube MP3 (.ytmp3)', description: 'Unduh 1 atau banyak audio/MP3 YouTube sekaligus' },
         { id: '.ytmp4', title: 'Download YouTube MP4 (.ytmp4)', description: 'Unduh video YouTube MP4 (link atau judul)' },
         { id: '.cut', title: 'Potong Audio/Video (.cut)', description: 'Cut audio berdasarkan detik/menit ke MP3' },
@@ -1507,6 +1664,8 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         { id: '.ssmobile', title: 'Screenshot Web HP (.ssmobile)', description: 'Capture tampilan website dalam mode layar smartphone' },
         { id: '.ssvid', title: 'Video Scroll Web (.ssvid)', description: 'Rekam scroll halaman web langsung menjadi video MP4' },
         { id: '.renderjs', title: 'Render JS / HTML (.renderjs)', description: 'Eksekusi kode JS/Canvas/HTML ke gambar PNG atau video MP4' },
+        { id: '.renderjsx', title: 'Render JSX ke MP4 (.renderjsx)', description: 'Render kode React JSX / TSX / Remotion langsung jadi MP4' },
+        { id: '.motionjsx', title: 'Motion JSX ke MP4 (.motionjsx)', description: 'Render animasi Framer Motion / motion/react JSX ke MP4' },
         { id: '.jsimg', title: 'Render JS ke IMG (.jsimg)', description: 'Render kode JS / HTML statis menjadi gambar PNG HD' },
         { id: '.jsmp4', title: 'Render JS ke MP4 (.jsmp4)', description: 'Render animasi Canvas/JS/CSS menjadi video MP4 24fps' },
         { id: '.codeimg', title: 'Kode ke Gambar (.codeimg)', description: 'Buat gambar snippet kode estetik bergaya macOS dark' },
@@ -1539,6 +1698,16 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
         { id: '.kompresvid', title: 'Kompres Video (.kompresvid)', description: 'Perkecil ukuran video agar ringan dikirim' },
         { id: '.mutevid', title: 'Bisukan Video (.mutevid)', description: 'Hapus suara/audio dari video secara instan' },
         { id: '.mediainfo', title: 'Info Detail Media (.mediainfo)', description: 'Cek resolusi, codec, durasi & bitrate foto/video/audio' },
+        { id: '.tourl', title: 'Img / Video to Link (.tourl)', description: 'Upload foto/video/audio/dokumen menjadi link publik siap bagikan' },
+        { id: '.qrlink', title: 'Media to Link + QR (.qrlink)', description: 'Upload media menjadi link publik sekaligus gambar QR Code' },
+        { id: '.blurbg', title: 'Blur Background Story (.blurbg)', description: 'Jadikan foto rasio 9:16/1:1/4:5 dengan background blur estetik' },
+        { id: '.vid2gif', title: 'Video ke GIF Loop (.vid2gif)', description: 'Ubah video pendek jadi animasi MP4/GIF looping tanpa suara' },
+        { id: '.lacak', title: 'Lacak Metadata Nomor (.lacak)', description: 'Cek operator, kode area, zona waktu, link WA/TG & IP/URL' },
+        { id: '.gitclone', title: 'Git Clone Repo (.gitclone)', description: 'Download repository GitHub langsung menjadi file ZIP' },
+        { id: '.gitfile', title: 'Ambil File GitHub (.gitfile)', description: 'Unduh 1 file raw dari repo GitHub tanpa clone penuh' },
+        { id: '.public', title: 'Hosting Web Free (.public)', description: 'Reply file HTML/ZIP atau link GitHub jadi domain live tes' },
+        { id: '.mysite', title: 'Daftar Web Hosted (.mysite)', description: 'Lihat semua link website .public aktif & jumlah view' },
+        { id: '.dracin', title: 'Info Drama China (.dracin)', description: 'Trending, rilis baru, cari judul, sinopsis & link resmi' },
         { id: '.unshort', title: 'Lacak Link Asli (.unshort)', description: 'Cek tujuan asli shortlink mencurigakan + judul situs' },
         { id: '.cekweb', title: 'Cek DNS & Web (.cekweb)', description: 'Cek IP, MX, NS domain & status HTTPS' },
         { id: '.remind', title: 'Pengingat Timer (.remind)', description: 'Pasang alarm pengingat di chat (misal .remind 15m ...)' },
@@ -1548,8 +1717,11 @@ function buildMainMenuOptions(waPhone: string, platform: BotPlatform = 'whatsapp
     {
       title: 'GACHA NOKOS, TEMP MAIL & AKUN',
       rows: [
-        { id: '.gachanokos', title: 'Gacha Nokos WA (.gachanokos)', description: 'Putar gacha nomor virtual publik aktif untuk terima SMS OTP' },
-        { id: '.ceksms', title: 'Cek SMS OTP (.ceksms)', description: 'Baca SMS masuk & ekstrak OTP dari nokos aktif' },
+        { id: '.nokosapp', title: 'Menu Nokos App (.nokosapp)', description: 'Nokos fresh untuk WA, Google, Facebook, IG, Telegram, dll' },
+        { id: '.nokosid', title: 'Nokos Indonesia (+62)', description: 'Gacha nomor fresh Indonesia (+62) + daftar alternatif' },
+        { id: '.nokoslist indonesia', title: 'Daftar Banyak Nomor (.nokoslist)', description: 'Tampilkan banyak nomor fresh per negara (halaman)' },
+        { id: '.gachanokos', title: 'Gacha Nokos Fresh (Dunia)', description: 'Putar gacha nomor fresh dari pool Indonesia & dunia' },
+        { id: '.ceksms', title: 'Cek SMS OTP <= 5 Menit (.ceksms)', description: 'Baca SMS masuk terbaru (5 menit terakhir saja)' },
         { id: '.tempmail', title: 'Buat Temp Mail (.tempmail)', description: 'Buat email sementara aktif dengan inbox live' },
         { id: '.cekmail', title: 'Cek Inbox Email (.cekmail)', description: 'Baca pesan masuk & OTP di email sementara Anda' },
         { id: '.gmailtemp', title: 'Gmail Alias / Dot-Trick (.gmailtemp)', description: 'Generate variasi dot-trick & +tag Gmail sementara' },
@@ -2557,6 +2729,7 @@ async function executeIncomingWhatsappCommand(params: {
   sendPlainText?: SendWaPlainText;
   sendButtons?: SendWaButtons;
   sendSticker?: SendWaSticker;
+  sendStickerPack?: SendWaStickerPack;
   sendAudioSticker?: SendWaAudioSticker;
   sendImage?: SendWaImage;
   sendVideo?: SendWaVideo;
@@ -2612,6 +2785,7 @@ async function executeIncomingWhatsappCommand(params: {
     sendText,
     sendPlainText,
     sendSticker,
+    sendStickerPack,
     sendAudioSticker,
     sendImage,
     sendVideo,
@@ -5171,23 +5345,214 @@ async function executeIncomingWhatsappCommand(params: {
     return 'success';
   }
 
-  if (cmd === '.s' || cmd === '.sticker' || cmd === '.stiker') {
+  if (
+    cmd === '.s' ||
+    cmd === '.sticker' ||
+    cmd === '.stiker' ||
+    cmd === '.stikerly' ||
+    cmd === '.stickerly' ||
+    cmd === '.stikerlypick'
+  ) {
     if (!sendSticker) {
       await sendText(waJid, 'Pengirim stiker tidak tersedia saat ini.');
       return 'failed';
     }
+
+    const stickerQuery = restParts.join(' ').trim();
+    const isStickerlyExplicit =
+      cmd === '.stikerly' || cmd === '.stickerly' || cmd === '.stikerlypick';
+    const shouldRunStickerly = isStickerlyExplicit || stickerQuery.length > 0;
+
+    if (shouldRunStickerly) {
+      const sessionKey = `${waJid}:${waPhone}`;
+      const sendPackFromUrl = async (packUrl: string, sendAll: boolean): Promise<'success' | 'failed'> => {
+        const waitKey = await sendText(waJid, 'Mengemas stiker pack dari Sticker.ly...').catch(() => null);
+        try {
+          const pack = await downloadStickerlyPack(packUrl);
+          const limit = sendAll ? STICKERLY_MAX_SEND_LIMIT : STICKERLY_DEFAULT_SEND_LIMIT;
+          const bundle = await buildStickerlyPackBundle(pack, limit);
+          if (!sendStickerPack) {
+            throw new Error('Fitur kirim Sticker Pack native tidak tersedia pada sesi ini.');
+          }
+
+          await sendStickerPack(waJid, {
+            packId: bundle.packId,
+            name: bundle.name,
+            publisher: bundle.publisher,
+            description: bundle.description,
+            coverPng: bundle.coverPng,
+            stickers: bundle.stickers.map((s) => ({
+              data: s.data,
+              emojis: s.emojis,
+            })),
+          });
+
+          const animCount = bundle.stickers.filter((s) => s.isAnimated).length;
+          const moreNote =
+            bundle.totalInPack > bundle.stickers.length
+              ? `│ Catatan : ${bundle.stickers.length} dari ${bundle.totalInPack} stiker (tambah \`all\` untuk hingga ${STICKERLY_MAX_SEND_LIMIT}).`
+              : `│ Isi     : Semua *${bundle.stickers.length}* stiker lengkap`;
+          await sendButtons(waJid, {
+            title: 'STICKER PACK TERKIRIM',
+            body: [
+              `┌─❖ *${bundle.name}*`,
+              `│ Pembuat : @${bundle.authorUsername}`,
+              `│ Tipe    : ${animCount > 0 ? `Animasi (${animCount}/${bundle.stickers.length})` : 'Statis'}`,
+              moreNote,
+              `│ Link    : ${bundle.url}`,
+              '└─────────────────────',
+            ].join('\n'),
+            buttons: [
+              { id: '.stikerly', text: 'Cari Pack Lain' },
+              { id: '.menu', text: 'Menu Utama' },
+            ],
+          });
+          store.addLog(
+            'INFO',
+            'STICKERLY',
+            `Sent native stickerPack "${bundle.name}" (${bundle.stickers.length} stickers) to +${waPhone}`,
+          );
+          return 'success';
+        } catch (err) {
+          await sendText(
+            waJid,
+            `Gagal mengirim stiker pack Sticker.ly: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+          );
+          return 'failed';
+        } finally {
+          if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+        }
+      };
+
+      // Usage guide when .stikerly is sent without query
+      if (!stickerQuery) {
+        await sendButtons(waJid, {
+          title: 'STICKER.LY SEARCH (.stiker)',
+          body: [
+            '┌─❖ *CARA PAKAI*',
+            '│ ▸ `.stiker <nama stiker>` — Cari + foto preview pack',
+            '│ ▸ `.stiker <nomor>` — Unduh & kirim sebagai 1 stiker pack',
+            '│ ▸ `.stiker <nomor> all` — Masukkan hingga 60 stiker dalam 1 pack',
+            '│ ▸ `.stiker https://sticker.ly/s/...` — Download langsung',
+            '│',
+            '│ Contoh: `.stiker cat memes` atau `.stiker kucing lucu`',
+            '│ (Reply foto + `.s` / `.stiker` tetap untuk buat stiker sendiri)',
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: '.stiker cat memes', text: 'Contoh: Cat' },
+            { id: '.stiker anime', text: 'Contoh: Anime' },
+            { id: '.stiker lucu', text: 'Contoh: Lucu' },
+          ],
+        });
+        return 'success';
+      }
+
+      // Direct Sticker.ly pack URL download
+      const urlMatch = stickerQuery.match(/https?:\/\/(?:www\.)?sticker\.ly\/s\/[A-Za-z0-9_-]+/i);
+      if (urlMatch && isStickerlyUrl(urlMatch[0])) {
+        const sendAll = /\ball\b/i.test(stickerQuery);
+        return sendPackFromUrl(urlMatch[0], sendAll);
+      }
+
+      // Numeric selection from last search preview (e.g. ".stiker 2" or ".stiker 2 all" or ".stikerlypick 2")
+      const pickMatch = stickerQuery.match(/^(\d{1,2})(?:\s+(all|semua))?$/i);
+      if (pickMatch) {
+        const idx = Number(pickMatch[1]) - 1;
+        const sendAll = Boolean(pickMatch[2]);
+        const session = getStickerlySession(sessionKey);
+        if (!session || session.packs.length === 0) {
+          await sendText(
+            waJid,
+            'Belum ada hasil pencarian Sticker.ly aktif. Ketik `.stiker <nama stiker>` dulu (contoh: `.stiker cat memes`).',
+          );
+          return 'failed';
+        }
+        const chosen = session.packs[idx];
+        if (!chosen) {
+          await sendText(waJid, `Nomor pack tidak valid. Pilih antara 1 sampai ${session.packs.length}.`);
+          return 'failed';
+        }
+        return sendPackFromUrl(chosen.url, sendAll);
+      }
+
+      // Search Sticker.ly + render visual contact-sheet preview image
+      const waitKey = await sendText(waJid, `Mencari stiker *${stickerQuery}* di Sticker.ly...`).catch(() => null);
+      try {
+        const { packs, total } = await searchStickerlyPacks(stickerQuery, 6);
+        if (packs.length === 0) {
+          await sendText(waJid, `Pack stiker *${stickerQuery}* tidak ditemukan. Coba kata kunci lain.`);
+          return 'failed';
+        }
+        rememberStickerlySession(sessionKey, stickerQuery, packs);
+        const caption = formatStickerlyPreviewCaption(stickerQuery, packs, total);
+
+        if (sendImage) {
+          try {
+            const previewPng = await renderStickerlyPreviewGrid(stickerQuery, packs);
+            await sendImage(waJid, previewPng, caption);
+          } catch {
+            await sendText(waJid, caption);
+          }
+        } else {
+          await sendText(waJid, caption);
+        }
+
+        // Send interactive picker list so user can tap directly without typing
+        await sendButtons(waJid, {
+          title: 'PILIH STIKER PACK',
+          body: `Bebas pilih 1–${packs.length} untuk langsung dikirim sebagai stiker pack:`,
+          listButton: {
+            title: 'Pilih Pack Sticker.ly',
+            sections: [
+              {
+                title: `HASIL: ${stickerQuery.toUpperCase().slice(0, 24)}`,
+                rows: packs.map((p, i) => ({
+                  id: `.stikerlypick ${i + 1}`,
+                  title: `${i + 1}. ${p.name}`.slice(0, 24),
+                  description: `${p.isAnimated ? '[ANIM] ' : ''}@${p.author} · ${p.stickerCount} stiker`.slice(0, 60),
+                })),
+              },
+            ],
+          },
+          buttons: packs.slice(0, 3).map((p, i) => ({
+            id: `.stikerlypick ${i + 1}`,
+            text: `Pack ${i + 1}${p.isAnimated ? ' ✨' : ''}`,
+          })),
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(
+          waJid,
+          `Gagal mencari Sticker.ly: ${err instanceof Error ? err.message : 'kesalahan tidak diketahui'}`,
+        );
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Default photo-to-sticker behavior when replying/attaching an image without text query
     try {
       const imageBuffer = getImageBuffer ? await getImageBuffer() : null;
       if (!imageBuffer || imageBuffer.length === 0) {
         await sendButtons(waJid, {
-          title: 'BUAT STIKER (.s)',
+          title: 'STIKER & STICKER.LY (.stiker)',
           body: [
-            '┌─❖ BUAT STIKER (.s)',
-            '│ ▸ Kirim foto dengan caption .s',
-            '│ ▸ Atau balas (reply) foto lalu ketik .s',
+            '┌─❖ *BUAT STIKER FOTO*',
+            '│ ▸ Kirim / reply foto dengan `.s` atau `.stiker`',
+            '├─────────────────────',
+            '│ *CARI PACK STICKER.LY*',
+            '│ ▸ `.stiker <nama stiker>` — Muncul foto preview & pilih pack',
+            '│ ▸ `.stiker <nomor>` — Download & kirim stiker pack',
+            '│ ▸ `.stiker https://sticker.ly/s/...` — Download dari link',
             '└─────────────────────',
           ].join('\n'),
-          buttons: [{ id: '.menu', text: 'Menu Utama' }],
+          buttons: [
+            { id: '.stiker cat memes', text: 'Cari Cat' },
+            { id: '.stiker anime', text: 'Cari Anime' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
         });
         return 'success';
       }
@@ -6803,20 +7168,228 @@ async function executeIncomingWhatsappCommand(params: {
     }
   }
 
+  if (
+    cmd === '.song' ||
+    cmd === '.songmotion' ||
+    cmd === '.lyricsmotion' ||
+    cmd === '.lirikmotion'
+  ) {
+    let bodyAfterSong = rawText.replace(/^\.(song|songmotion|lyricsmotion|lirikmotion)\b/i, '').trim();
+
+    const parseSongClock = (tok: string): number | null => {
+      const clean = tok.trim().replace(/^[[(]+|[\]),;]+$/g, '');
+      if (!clean) return null;
+      const secOnly = clean.match(/^(\d{1,4})s$/i);
+      if (secOnly) return Math.max(0, Number.parseInt(secOnly[1], 10));
+      const parts = clean.split(/[:.]/);
+      if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1])) {
+        const m = Number.parseInt(parts[0], 10);
+        const s = Number.parseInt(parts[1], 10);
+        if (s >= 60) return null;
+        return m * 60 + s;
+      }
+      if (
+        parts.length === 3 &&
+        /^\d+$/.test(parts[0]) &&
+        /^\d+$/.test(parts[1]) &&
+        /^\d+$/.test(parts[2])
+      ) {
+        const h = Number.parseInt(parts[0], 10);
+        const m = Number.parseInt(parts[1], 10);
+        const s = Number.parseInt(parts[2], 10);
+        if (m >= 60 || s >= 60) return null;
+        return h * 3600 + m * 60 + s;
+      }
+      return null;
+    };
+
+    const formatSongClock = (sec: number): string => {
+      const total = Math.max(0, Math.round(sec));
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    };
+
+    let ratio: SongMotionRatio = '16:9';
+    let fps = 30;
+    let startSec: number | undefined;
+    let endSec: number | undefined;
+
+    // Extract CLI-style flags: --start, --end, --ratio, --fps
+    bodyAfterSong = bodyAfterSong.replace(/--start(?:=|\s+)(\S+)/gi, (_m, val: string) => {
+      const parsed = parseSongClock(val);
+      if (parsed !== null) startSec = parsed;
+      return ' ';
+    });
+    bodyAfterSong = bodyAfterSong.replace(/--end(?:=|\s+)(\S+)/gi, (_m, val: string) => {
+      const parsed = parseSongClock(val);
+      if (parsed !== null) endSec = parsed;
+      return ' ';
+    });
+    bodyAfterSong = bodyAfterSong.replace(/--ratio(?:=|\s+)(16:9|9:16|16x9|9x16|portrait|landscape)/gi, (_m, val: string) => {
+      const norm = val.toLowerCase();
+      ratio = norm === '9:16' || norm === '9x16' || norm === 'portrait' ? '9:16' : '16:9';
+      return ' ';
+    });
+    bodyAfterSong = bodyAfterSong.replace(/--fps(?:=|\s+)(\d{1,2})/gi, (_m, val: string) => {
+      const parsed = Number.parseInt(val, 10);
+      if (Number.isFinite(parsed)) fps = Math.max(15, Math.min(60, parsed));
+      return ' ';
+    });
+
+    // Extract trailing shorthand tokens: 9:16 / 16:9 / portrait / landscape / 30fps / 00:48-01:18 / 00:48 01:18
+    const tokens = bodyAfterSong.trim().split(/\s+/).filter(Boolean);
+    const trailingTimes: number[] = [];
+    for (let pass = 0; pass < 4 && tokens.length > 0; pass += 1) {
+      const last = tokens[tokens.length - 1];
+      const lower = last.toLowerCase();
+      if (lower === '9:16' || lower === '9x16' || lower === 'portrait' || lower === 'vertikal') {
+        ratio = '9:16';
+        tokens.pop();
+        continue;
+      }
+      if (lower === '16:9' || lower === '16x9' || lower === 'landscape') {
+        ratio = '16:9';
+        tokens.pop();
+        continue;
+      }
+      const fpsShort = lower.match(/^(\d{2})fps$/);
+      if (fpsShort) {
+        fps = Math.max(15, Math.min(60, Number.parseInt(fpsShort[1], 10) || 30));
+        tokens.pop();
+        continue;
+      }
+      const rangeMatch = last.match(/^([0-9:.s]+)[-–—]([0-9:.s]+)$/i);
+      if (rangeMatch && startSec === undefined && endSec === undefined) {
+        const a = parseSongClock(rangeMatch[1]);
+        const b = parseSongClock(rangeMatch[2]);
+        if (a !== null && b !== null) {
+          startSec = a;
+          endSec = b;
+          tokens.pop();
+          continue;
+        }
+      }
+      const ts = parseSongClock(last);
+      if (ts !== null && trailingTimes.length < 2 && tokens.length > 1) {
+        trailingTimes.unshift(ts);
+        tokens.pop();
+        continue;
+      }
+      break;
+    }
+
+    if (trailingTimes.length === 2 && startSec === undefined && endSec === undefined) {
+      startSec = trailingTimes[0];
+      endSec = trailingTimes[1];
+    } else if (trailingTimes.length === 1 && startSec === undefined) {
+      startSec = trailingTimes[0];
+      if (endSec === undefined) endSec = trailingTimes[0] + SONG_DEFAULT_CLIP_SEC;
+    }
+
+    const queryText = tokens.join(' ').trim();
+    if (!queryText) {
+      await sendButtons(waJid, {
+        title: 'LYRICS MOTION (.song)',
+        body: [
+          'Buat video lirik bergaya *Apple Music* lengkap dengan cover art resmi, blur vignette, dan *word-synced lyrics* (BetterLyrics / YTM / Unison / LRCLIB)!',
+          '',
+          '📌 *Cara Pakai:*',
+          '• *.song <judul lagu>*',
+          '• *.song <judul lagu> 00:48 01:18*',
+          '• *.song <judul lagu> 00:48-01:18 9:16*',
+          '• *.song <link youtube> --start 00:40 --end 01:15 --ratio 9:16*',
+          '',
+          `⏱️ Default durasi: *${SONG_DEFAULT_CLIP_SEC}s* (maks *${SONG_MAX_DURATION_SEC}s / 3 menit*).`,
+          '📐 Rasio: *16:9* (`1024×576`, default) atau *9:16* (`1080×1920`).',
+        ].join('\n'),
+        buttons: [
+          { id: '.song Lloyd You feat Lil Wayne 00:00 00:35', text: 'Contoh 16:9' },
+          { id: '.song Lloyd You feat Lil Wayne 00:48 01:18 9:16', text: 'Contoh 9:16' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(
+      waJid,
+      `🎵 Memulai *lyrics-motion* untuk *${queryText}* (${ratio}, ${fps}fps)...`,
+    );
+    let lastStatusSentAt = 0;
+    const startedAt = Date.now();
+    try {
+      const res = await renderSongLyricsMotion({
+        query: queryText,
+        startSec,
+        endSec,
+        ratio,
+        fps,
+        onProgress: async (status) => {
+          const now = Date.now();
+          if (waitKey?.id && editMessage && now - lastStatusSentAt >= 3000) {
+            lastStatusSentAt = now;
+            await editMessage(waitKey, `🎵 *LYRICS MOTION (${ratio})*\n⏳ ${status}`).catch(() => false);
+          }
+        },
+      });
+
+      const syncLabel = res.hasWordTiming ? 'Word-synced' : 'Line-synced (sweep per kata)';
+      const rangeText = `${formatSongClock(res.startSec)} – ${formatSongClock(res.endSec)}${res.wasClampedToEnd ? ' _(batas akhir lagu)_' : ''}`;
+      const caption = [
+        '🎵 *LYRICS MOTION -> MP4*',
+        `🎶 Lagu     : *${res.title}*`,
+        `👤 Artis    : ${res.artist}`,
+        `⏱️ Rentang  : ${rangeText} (${Math.round(res.durationSec)}s)`,
+        `📐 Format   : ${res.ratio} (${res.width}×${res.height} · ${res.fps}fps)`,
+        `📝 Lirik    : ${res.lyricsSource} · ${syncLabel} (${res.lineCount} baris)`,
+        `⚡ Proses   : ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
+      ].join('\n');
+
+      if (sendVideo) {
+        await sendVideo(waJid, res.buffer, caption);
+      } else {
+        await sendText(waJid, caption);
+      }
+      store.addLog(
+        'INFO',
+        'BOT_SONG',
+        `[${platformLabel}] Rendered .song "${res.artist} - ${res.title}" (${res.ratio}, ${Math.round(res.durationSec)}s, ${res.lyricsSource}/${res.hasWordTiming ? 'word' : 'line'}) for +${waPhone}`,
+      );
+      return 'success';
+    } catch (err) {
+      await sendText(
+        waJid,
+        `❌ Gagal membuat video *.song*: ${err instanceof Error ? err.message : 'kesalahan render'}`,
+      );
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
   if (cmd === '.vidlirik' || cmd === '.lyricvid' || cmd === '.codelirik') {
     const bodyAfterCmd = rawText.replace(/^\.(vidlirik|lyricvid|codelirik)\b/i, '').trim();
     const pipeIdx = bodyAfterCmd.indexOf('|');
     const headPart = (pipeIdx >= 0 ? bodyAfterCmd.slice(0, pipeIdx) : bodyAfterCmd).trim();
     const pipeLyricsPart = pipeIdx >= 0 ? bodyAfterCmd.slice(pipeIdx + 1).trim() : '';
 
-    // Flexible timestamp parser: supports 03.00, 03:00, 1:02:03, 1.02.03, 45s
+    // Flexible timestamp parser: supports 03.00, 03:00, 1:02:03, 1.02.03, 90s, 1m30s, 2m
     const parseFlexTimestamp = (tok: string): number | null => {
-      const t = tok.trim();
+      const t = tok.trim().replace(/^[[(]+|[\]),;]+$/g, '');
       if (!t) return null;
       const secMatch = t.match(/^(\d{1,4})s$/i);
       if (secMatch) {
         const n = Number(secMatch[1]);
         return Number.isFinite(n) && n >= 0 ? n : null;
+      }
+      const minSecMatch = t.match(/^(\d{1,2})m(?:(\d{1,2})s?)?$/i);
+      if (minSecMatch) {
+        const mins = Number(minSecMatch[1]);
+        const secs = minSecMatch[2] ? Number(minSecMatch[2]) : 0;
+        if (!Number.isFinite(mins) || !Number.isFinite(secs) || secs >= 60) return null;
+        return mins * 60 + secs;
       }
       if (/^\d{1,2}[:.]\d{2}(?:[:.]\d{2})?$/.test(t)) {
         const nums = t.split(/[:.]/).map((p) => Number(p));
@@ -6834,7 +7407,7 @@ async function executeIncomingWhatsappCommand(params: {
     };
 
     const formatClock = (sec: number): string => {
-      const s = Math.max(0, Math.floor(sec));
+      const s = Math.max(0, Math.round(sec));
       return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
     };
 
@@ -6842,7 +7415,7 @@ async function executeIncomingWhatsappCommand(params: {
     const quotedUrls = extractUrls(quotedText || '');
     const targetUrl = headUrls[0] || (!headPart ? quotedUrls[0] : '') || '';
 
-    // Extract optional start/end timestamps or range (e.g. "negoro angin 03.00 04.00" or "03:00-04:00")
+    // Extract optional start/end timestamps or range (e.g. "negoro angin 03.00 04.30", "03:00-04:30", "03:00 sd 04:30")
     let startSec: number | undefined;
     let endSec: number | undefined;
     let requestedDurationSec: number | undefined;
@@ -6852,11 +7425,13 @@ async function executeIncomingWhatsappCommand(params: {
       .replace(targetUrl, ' ')
       .trim();
     const tokens = textForParsing.split(/\s+/).filter(Boolean);
+    const isRangeSeparator = (tok: string): boolean =>
+      /^(-|–|—|sd|s\/d|sampai|to|ke)$/i.test(tok.trim());
 
-    // Check trailing range token like "03.00-04.00" or "03:00-04:00"
+    // 1. Check trailing inline range token like "03.00-04.30" or "03:00–04:30"
     if (tokens.length >= 1) {
-      const last = tokens[tokens.length - 1];
-      const rangeParts = last.split('-');
+      const last = tokens[tokens.length - 1].replace(/^[[(]+|[\]),;]+$/g, '');
+      const rangeParts = last.split(/[-–—]/);
       if (rangeParts.length === 2) {
         const a = parseFlexTimestamp(rangeParts[0]);
         const b = parseFlexTimestamp(rangeParts[1]);
@@ -6868,7 +7443,21 @@ async function executeIncomingWhatsappCommand(params: {
       }
     }
 
-    // Check trailing two timestamp tokens like "03.00 04.00" or "01:10 02:00"
+    // 2. Check trailing three tokens with separator like "01:00 - 02:30" or "01.00 sd 02.30"
+    if (startSec === undefined && endSec === undefined && tokens.length >= 3) {
+      const tEnd = parseFlexTimestamp(tokens[tokens.length - 1]);
+      const sep = tokens[tokens.length - 2];
+      const tStart = parseFlexTimestamp(tokens[tokens.length - 3]);
+      if (tStart !== null && tEnd !== null && isRangeSeparator(sep)) {
+        startSec = tStart;
+        endSec = tEnd;
+        tokens.pop();
+        tokens.pop();
+        tokens.pop();
+      }
+    }
+
+    // 3. Check trailing two timestamp tokens like "03.00 04.30" or "01:10 02:40"
     if (startSec === undefined && endSec === undefined && tokens.length >= 2) {
       const tEnd = parseFlexTimestamp(tokens[tokens.length - 1]);
       const tStart = parseFlexTimestamp(tokens[tokens.length - 2]);
@@ -6880,37 +7469,47 @@ async function executeIncomingWhatsappCommand(params: {
       }
     }
 
-    // Check single leading or trailing duration token like "25s"
+    // 4. Check single leading or trailing duration token like "90s" or "2m"
     if (startSec === undefined && endSec === undefined && tokens.length >= 1) {
-      const leadMatch = tokens[0].match(/^(\d{1,3})s$/i);
-      const trailMatch = tokens[tokens.length - 1].match(/^(\d{1,3})s$/i);
-      if (leadMatch && (targetUrl || tokens.length >= 2)) {
-        requestedDurationSec = Math.max(6, Math.min(120, Number.parseInt(leadMatch[1], 10) || 25));
+      const leadRaw = tokens[0].replace(/^[[(]+|[\]),;]+$/g, '');
+      const trailRaw = tokens[tokens.length - 1].replace(/^[[(]+|[\]),;]+$/g, '');
+      const parseDurationTok = (raw: string): number | null => {
+        if (/^(\d{1,3})s$/i.test(raw) || /^(\d{1,2})m(?:(\d{1,2})s?)?$/i.test(raw)) {
+          return parseFlexTimestamp(raw);
+        }
+        return null;
+      };
+      const leadDur = parseDurationTok(leadRaw);
+      const trailDur = parseDurationTok(trailRaw);
+      if (leadDur !== null && (targetUrl || tokens.length >= 2)) {
+        requestedDurationSec = Math.max(6, Math.min(VIDLIRIK_MAX_DURATION_SEC, leadDur));
         tokens.shift();
-      } else if (trailMatch && (targetUrl || tokens.length >= 2)) {
-        requestedDurationSec = Math.max(6, Math.min(120, Number.parseInt(trailMatch[1], 10) || 25));
+      } else if (trailDur !== null && (targetUrl || tokens.length >= 2)) {
+        requestedDurationSec = Math.max(6, Math.min(VIDLIRIK_MAX_DURATION_SEC, trailDur));
         tokens.pop();
       }
     }
 
     const searchQuery = targetUrl ? '' : tokens.join(' ').trim();
+    const maxMinutesLabel = Math.round(VIDLIRIK_MAX_DURATION_SEC / 60);
 
     if (!targetUrl && !searchQuery) {
       await sendButtons(waJid, {
         title: 'VIDEO LIRIK MOTION GRAFIK (.vidlirik)',
         body: [
           '┌─❖ *BAXDEV VIDLIRIK · ANTIGRAVITY IDE*',
-          '│ Ubah lagu TikTok / YouTube menjadi video',
-          '│ *MP4 9:16 · 60fps* motion grafik IDE 3D!',
-          '│ Lirik otomatis dari *LRCLIB (Tanpa AI)*.',
+          '│ Ubah lagu YouTube menjadi video',
+          '│ *MP4 9:16* motion grafik IDE 3D!',
+          '│ *(30fps · kamera smooth)*',
+          '│ Audio & lirik sama dengan *.song* (BetterLyrics / YTM / Unison / LRCLIB).',
           '│',
           '│ 📌 *Cara Pakai:*',
-          '│ ▸ *.vidlirik negoro angin 03.00 04.00*',
-          '│   ↳ Cari judul + potong menit mulai & akhir (maks 2 menit)',
-          '│ ▸ *.vidlirik negoro angin 01:10-02:00*',
-          '│   ↳ Format titik (`03.00`), titik dua (`03:00`), atau `-`',
-          '│ ▸ *.vidlirik <link tt / yt> [00.10 00.40]*',
-          '│   ↳ Bisa pakai link TikTok atau YouTube',
+          `│ ▸ *.vidlirik negoro angin 01.00 02.30*`,
+          `│   ↳ Cari judul + potong menit mulai & akhir (maks ${maxMinutesLabel} menit)`,
+          '│ ▸ *.vidlirik negoro angin 01:10-02:40*',
+          '│   ↳ Format `01.00`, `01:00`, `-`, `–`, atau `sd`',
+          '│ ▸ *.vidlirik <link youtube> [00.10 01.40]*',
+          '│   ↳ Hanya mendukung judul lagu / link YouTube',
           '│ ▸ *... | baris 1 / baris 2 / baris 3*',
           '│   ↳ Lirik manual (atau reply teks lirik)',
           '└─────────────────────',
@@ -6928,10 +7527,10 @@ async function executeIncomingWhatsappCommand(params: {
         );
         return 'failed';
       }
-      if (endSec - startSec > 120) {
+      if (endSec - startSec > VIDLIRIK_MAX_DURATION_SEC) {
         await sendText(
           waJid,
-          `Durasi maksimal video lirik adalah *2 menit (120 detik)*. Rentang Anda ${Math.round(endSec - startSec)} detik.`,
+          `Durasi maksimal video lirik adalah *${maxMinutesLabel} menit (${VIDLIRIK_MAX_DURATION_SEC} detik)*. Rentang Anda ${Math.round(endSec - startSec)} detik.`,
         );
         return 'failed';
       }
@@ -7003,9 +7602,9 @@ async function executeIncomingWhatsappCommand(params: {
         currentPercent = Math.max(currentPercent, Math.min(99, pct));
       }
       // Keep the log trail clean while updating frame progress in place
-      const isFrameTick = stage.startsWith('Merender 60fps:');
+      const isFrameTick = /^Merender\s+\d+fps:/i.test(stage);
       if (isFrameTick) {
-        const existingIdx = liveLogs.findIndex((l) => l.includes('Merender 60fps:'));
+        const existingIdx = liveLogs.findIndex((l) => /Merender\s+\d+fps:/i.test(l));
         const entry = `[${formatWibClockTime()}] ${stage}`;
         if (existingIdx >= 0) {
           liveLogs[existingIdx] = entry;
@@ -7030,169 +7629,51 @@ async function executeIncomingWhatsappCommand(params: {
       let audioBuffer: Buffer | null = null;
       let resolvedTitle = searchQuery || 'unity';
       let matchedArtistHint: string | undefined;
-      let preferredLrcLibId: number | undefined;
-      let preloadedLrcTracks: LrcLibTrackResult[] | undefined;
-      let sourceLabel = 'TikTok';
+      let preSyncedLyrics: VidLirikPreSyncedLyrics | undefined;
+      let sourceLabel = 'YouTube Music';
 
       if (targetUrl) {
         const validated = validatePlatformMediaUrl(targetUrl);
         if (!validated.valid) {
-          throw new Error('Link tidak valid. Gunakan link TikTok, YouTube, atau ketik judul lagu langsung.');
+          throw new Error('Link tidak valid. Gunakan link YouTube atau ketik judul lagu langsung.');
         }
-
         if (validated.platform === 'tiktok') {
-          sourceLabel = 'TikTok';
-          pushProgress('Mengambil metadata & link audio TikTok...', 9, true);
-          const media = await resolveTikTokMedia(validated.url);
-          resolvedTitle = media.title || 'unity';
-          displayTargetTitle = resolvedTitle.slice(0, 48);
-          pushProgress('Mengunduh & mengonversi audio TikTok...', 14, true);
+          throw new Error(
+            'Link TikTok sudah tidak didukung pada .vidlirik. Gunakan judul lagu atau link YouTube (contoh: .vidlirik negoro angin 01:00 02:30).',
+          );
+        }
+      }
 
-          if (media.binaryBuffer && media.binaryKind === 'audio') {
-            audioBuffer = media.binaryBuffer;
-            if (media.contentType && !media.contentType.includes('mpeg')) {
-              audioBuffer = await extractMp3FromBuffer(media.binaryBuffer, 45);
-            }
-          } else if (media.audioUrl) {
-            const downloaded = await downloadExternalMediaBuffer(media.audioUrl, 40);
-            audioBuffer = downloaded.buffer;
-            if (downloaded.contentType.includes('video/') || !downloaded.contentType.includes('mpeg')) {
-              audioBuffer = await extractMp3FromBuffer(downloaded.buffer, 40);
-            }
-          } else if (media.videoUrl || media.hdVideoUrl || media.wmVideoUrl || media.binaryBuffer) {
-            const vidBuf =
-              media.binaryBuffer ||
-              (await downloadExternalMediaBuffer(
-                media.videoUrl || media.hdVideoUrl || media.wmVideoUrl!,
-                45,
-              )).buffer;
-            audioBuffer = await extractMp3FromBuffer(vidBuf, 45);
-          }
-        } else {
-          sourceLabel = 'YouTube';
-          pushProgress('Mengambil stream audio YouTube...', 9, true);
-          const [resolved, metaArr] = await Promise.all([
-            resolveYoutubeAudio(validated.url),
-            searchYoutubeMetadataCandidates(validated.url, 1, { fastDirectOnly: true }).catch(() => []),
-          ]);
-          resolvedTitle = metaArr[0]?.title || resolved.title || 'unity';
-          matchedArtistHint = metaArr[0]?.channel || undefined;
-          displayTargetTitle = resolvedTitle.slice(0, 48);
-          pushProgress('Mengunduh audio YouTube...', 14, true);
-          tempDownloadPath = await downloadToTempFile({
-            url: resolved.audioUrl,
-            maxSizeMb: 45,
-          });
-          const rawBuf = (await import('node:fs')).readFileSync(tempDownloadPath);
-          const isMp3 =
-            !resolved.provider.includes('YTMP4') &&
-            (rawBuf.subarray(0, 3).toString('ascii') === 'ID3' ||
-              (rawBuf[0] === 0xff && (rawBuf[1] & 0xe0) === 0xe0));
-          audioBuffer = isMp3 ? rawBuf : await extractMp3FromBuffer(rawBuf, 45);
-        }
-      } else {
-        // Joint song search: match YouTube studio/audio candidates against LRCLIB synced tracks by duration & version
-        sourceLabel = 'YouTube Search';
-        pushProgress(`Mencari "${searchQuery}" di YouTube & LRCLIB...`, 8, true);
+      const songQuery = targetUrl || searchQuery;
+      const resolvedSong = await resolveSongTrackAndLyrics({
+        query: songQuery,
+        skipLyrics: Boolean(manualLyrics && manualLyrics.length > 0),
+        requireSyncedLyrics: false,
+        onProgress: (status) => {
+          pushProgress(status, status.includes('lirik') ? 16 : status.includes('audio') ? 13 : 9, true);
+        },
+      });
 
-        const [ytInitial, lrcSearch] = await Promise.all([
-          searchYoutubeMetadataCandidates(searchQuery, 6),
-          manualLyrics && manualLyrics.length > 0
-            ? Promise.resolve({ tracks: [] as LrcLibTrackResult[], queries: [], lastError: null })
-            : searchLrcLibTracks({ searchQueryHint: searchQuery }).catch(() => ({
-                tracks: [] as LrcLibTrackResult[],
-                queries: [],
-                lastError: null,
-              })),
-        ]);
-        if (lrcSearch.tracks.length > 0) {
-          preloadedLrcTracks = lrcSearch.tracks;
-        }
+      audioBuffer = resolvedSong.audioBuffer;
+      resolvedTitle = resolvedSong.title || songQuery;
+      matchedArtistHint = resolvedSong.artist !== 'Unknown Artist' ? resolvedSong.artist : undefined;
+      sourceLabel = `YTM · ${resolvedSong.audioProvider}`;
+      displayTargetTitle = resolvedTitle.slice(0, 48);
 
-        // Also query "<artist> <track> topic" to surface official studio audio matching LRCLIB duration (avoiding MV intros)
-        let combinedYt = [...ytInitial];
-        const topSyncedLrc = lrcSearch.tracks.find(
-          (t) =>
-            !t.instrumental &&
-            Number(t.duration || 0) >= 45 &&
-            t.syncedLyrics &&
-            t.syncedLyrics.trim().length > 40 &&
-            t.artistName &&
-            t.trackName,
-        );
-        if (topSyncedLrc) {
-          const topicQuery = `${topSyncedLrc.artistName} ${topSyncedLrc.trackName} topic`;
-          const ytTopic = await searchYoutubeMetadataCandidates(topicQuery, 5).catch(() => []);
-          const seenIds = new Set(combinedYt.map((c) => c.videoId));
-          for (const item of ytTopic) {
-            if (item.videoId && !seenIds.has(item.videoId)) {
-              seenIds.add(item.videoId);
-              combinedYt.push(item);
-            }
-          }
-        }
-
-        if (combinedYt.length === 0) {
-          throw new Error(`Lagu "${searchQuery}" tidak ditemukan di YouTube.`);
-        }
-
-        const rankedPairs =
-          preloadedLrcTracks && preloadedLrcTracks.length > 0
-            ? pickBestYoutubeSyncCandidates({
-                ytCandidates: combinedYt,
-                lrcTracks: preloadedLrcTracks,
-                userQuery: searchQuery,
-              })
-            : combinedYt.map((candidate) => ({ candidate, preferredLrcTrack: null, score: 0 }));
-
-        pushProgress(`Ditemukan ${rankedPairs.length} kandidat, memilih versi paling sinkron...`, 11, true);
-        let resolved: Awaited<ReturnType<typeof resolveYoutubeAudio>> | null = null;
-        let resolvedWatchUrl = '';
-        let chosenCandidate = rankedPairs[0].candidate;
-        let chosenLrc = rankedPairs[0].preferredLrcTrack;
-        let lastErr: unknown = null;
-        for (const pair of rankedPairs) {
-          const cand = pair.candidate;
-          try {
-            resolvedWatchUrl = cand.youtubeUrl;
-            resolved = await resolveYoutubeAudio(cand.youtubeUrl);
-            chosenCandidate = cand;
-            chosenLrc = pair.preferredLrcTrack;
-            if (!resolved.title || resolved.title === 'YouTube Audio') {
-              resolved = { ...resolved, title: cand.title };
-            }
-            break;
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-        if (!resolved) {
-          throw lastErr instanceof Error ? lastErr : new Error(`Gagal mengunduh lagu "${searchQuery}" dari YouTube.`);
-        }
-        resolvedTitle = chosenCandidate.title || resolved.title || searchQuery;
-        matchedArtistHint = chosenCandidate.channel || undefined;
-        preferredLrcLibId = chosenLrc?.id;
-        displayTargetTitle = resolvedTitle.slice(0, 48);
-        pushProgress(`Mengunduh audio (${chosenCandidate.durationText})...`, 15, true);
-        try {
-          tempDownloadPath = await downloadToTempFile({
-            url: resolved.audioUrl,
-            maxSizeMb: 45,
-          });
-        } catch {
-          if (!resolvedWatchUrl) throw new Error('Gagal mengunduh stream audio YouTube.');
-          resolved = await resolveYoutubeAudio(resolvedWatchUrl, { bypassCache: true });
-          tempDownloadPath = await downloadToTempFile({
-            url: resolved.audioUrl,
-            maxSizeMb: 45,
-          });
-        }
-        const rawBuf = (await import('node:fs')).readFileSync(tempDownloadPath);
-        const isMp3 =
-          !resolved.provider.includes('YTMP4') &&
-          (rawBuf.subarray(0, 3).toString('ascii') === 'ID3' ||
-            (rawBuf[0] === 0xff && (rawBuf[1] & 0xe0) === 0xe0));
-        audioBuffer = isMp3 ? rawBuf : await extractMp3FromBuffer(rawBuf, 45);
+      if (resolvedSong.structuredLyrics?.lines?.length) {
+        preSyncedLyrics = {
+          lines: resolvedSong.structuredLyrics.lines.map((l) => ({
+            start: l.start,
+            end: l.end,
+            text: l.text,
+          })),
+          source: resolvedSong.lyricsSource || 'lyrics-motion',
+          hasWordTiming: Boolean(resolvedSong.hasWordTiming),
+          songTitle:
+            resolvedSong.artist && resolvedSong.artist !== 'Unknown Artist'
+              ? `${resolvedSong.artist} - ${resolvedSong.title}`
+              : resolvedSong.title,
+        };
       }
 
       if (!audioBuffer || audioBuffer.length < 1024) {
@@ -7200,15 +7681,14 @@ async function executeIncomingWhatsappCommand(params: {
       }
 
       displayTargetTitle = resolvedTitle.slice(0, 48);
-      pushProgress('Audio siap, memulai proses render...', 20, true);
+      pushProgress('Audio & lirik siap, memulai proses render...', 20, true);
 
       const result = await renderVidLirikVideo({
         audioMp3Buffer: audioBuffer,
         metaTitle: resolvedTitle,
         searchQueryHint: searchQuery || undefined,
         artistHint: matchedArtistHint,
-        preferredLrcLibId,
-        preloadedLrcTracks,
+        preSyncedLyrics,
         manualLyrics,
         requestedDurationSec,
         startSec,
@@ -7219,26 +7699,36 @@ async function executeIncomingWhatsappCommand(params: {
       const safeFileBase =
         result.plan.slug.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28) || 'vidlirik';
 
+      const actualStartSec = result.trimStartSec ?? startSec ?? 0;
+      const actualEndSec = result.actualEndSec ?? actualStartSec + result.durationSec;
       const rangeLine =
-        startSec !== undefined && endSec !== undefined
-          ? `\n│ Potongan : ${formatClock(startSec)} – ${formatClock(endSec)}`
+        (startSec !== undefined && endSec !== undefined) || actualStartSec > 0
+          ? `\n│ Potongan : ${formatClock(actualStartSec)} – ${formatClock(actualEndSec)}${
+              result.wasClampedToEnd ? ' (batas akhir lagu)' : ''
+            }`
           : '';
       const lyricSourceLabel =
-        result.plan.source === 'lrclib'
-          ? 'LRCLIB · Synced LRC (Tanpa AI)'
-          : result.plan.source === 'lrclib-plain'
-            ? 'LRCLIB · Beat Sync (Estimasi)'
-            : 'Lirik Manual + Beat Sync';
+        result.plan.source === 'lyrics-motion'
+          ? `${result.plan.lyricsProvider || 'lyrics-motion'} · ${
+              result.plan.hasWordTiming ? 'Word-synced' : 'Line-synced'
+            } (sama dgn .song)`
+          : result.plan.source === 'lrclib'
+            ? 'LRCLIB · Synced LRC (Fallback)'
+            : result.plan.source === 'lrclib-plain'
+              ? 'LRCLIB · Beat Sync (Estimasi)'
+              : 'Lirik Manual + Beat Sync';
       const syncWarningLine =
         result.plan.source === 'lrclib' &&
         typeof result.plan.durationDiffSec === 'number' &&
         result.plan.durationDiffSec > 10
           ? `\n│ Catatan  : ⚠️ Durasi audio beda ${Math.round(result.plan.durationDiffSec)}s dari LRC (cek intro MV)`
-          : result.plan.source === 'lrclib' &&
-              typeof result.plan.durationDiffSec === 'number' &&
-              result.plan.durationDiffSec <= 3
-            ? `\n│ Sync     : Akurat (selisih ±${result.plan.durationDiffSec.toFixed(1)}s)`
-            : '';
+          : result.plan.source === 'lyrics-motion'
+            ? `\n│ Sync     : Sinkron (pipeline .song)`
+            : result.plan.source === 'lrclib' &&
+                typeof result.plan.durationDiffSec === 'number' &&
+                result.plan.durationDiffSec <= 3
+              ? `\n│ Sync     : Akurat (selisih ±${result.plan.durationDiffSec.toFixed(1)}s)`
+              : '';
       const formatMiniClock = (sec: number) => {
         const s = Math.max(0, sec);
         const mins = Math.floor(s / 60);
@@ -13315,6 +13805,18 @@ async function executeIncomingWhatsappCommand(params: {
 
   if (
     cmd === '.renderjs' ||
+    cmd === '.renderjsx' ||
+    cmd === '.motionjsx' ||
+    cmd === '.motionmp4' ||
+    cmd === '.jsxmotion' ||
+    cmd === '.framermp4' ||
+    cmd === '.jsx' ||
+    cmd === '.jsximg' ||
+    cmd === '.jsxmp4' ||
+    cmd === '.tsx' ||
+    cmd === '.tsximg' ||
+    cmd === '.tsxmp4' ||
+    cmd === '.reactmp4' ||
     cmd === '.remotion' ||
     cmd === '.remotionimg' ||
     cmd === '.remotionmp4' ||
@@ -13327,11 +13829,39 @@ async function executeIncomingWhatsappCommand(params: {
     cmd === '.web2mp4'
   ) {
     let bodyAfterCmd = rawText.replace(/^\.[a-z0-9_-]+\b/i, '').trim();
+    const isMotionCommand =
+      cmd === '.motionjsx' ||
+      cmd === '.motionmp4' ||
+      cmd === '.jsxmotion' ||
+      cmd === '.framermp4';
+    const isJsxCommand =
+      isMotionCommand ||
+      cmd === '.renderjsx' ||
+      cmd === '.jsx' ||
+      cmd === '.jsximg' ||
+      cmd === '.jsxmp4' ||
+      cmd === '.tsx' ||
+      cmd === '.tsximg' ||
+      cmd === '.tsxmp4' ||
+      cmd === '.reactmp4';
 
     let format: RenderJsFormat =
-      cmd === '.jsimg' || cmd === '.html2img' || cmd === '.web2img' || cmd === '.remotionimg'
+      cmd === '.jsimg' ||
+      cmd === '.html2img' ||
+      cmd === '.web2img' ||
+      cmd === '.remotionimg' ||
+      cmd === '.jsximg' ||
+      cmd === '.tsximg'
         ? 'img'
-        : cmd === '.jsmp4' || cmd === '.html2mp4' || cmd === '.web2mp4' || cmd === '.remotionmp4'
+        : isMotionCommand ||
+            cmd === '.jsmp4' ||
+            cmd === '.html2mp4' ||
+            cmd === '.web2mp4' ||
+            cmd === '.remotionmp4' ||
+            cmd === '.renderjsx' ||
+            cmd === '.jsxmp4' ||
+            cmd === '.tsxmp4' ||
+            cmd === '.reactmp4'
           ? 'mp4'
           : 'auto';
 
@@ -13339,9 +13869,9 @@ async function executeIncomingWhatsappCommand(params: {
     let height: number | undefined;
     let durationSec: number | undefined;
 
-    // Parse optional leading mode/size flags e.g. ".renderjs mp4 5s ..." or ".renderjs --16:9 ..."
+    // Parse optional leading mode/size/duration flags e.g. ".motionjsx 6s 9:16 ..." or ".renderjs mp4 5s ..."
     for (let pass = 0; pass < 4; pass += 1) {
-      const mFlag = bodyAfterCmd.match(/^(?:--)?(img|png|jpg|mp4|video|16:9|9:16|1:1|([1-9]|10)s)\b\s*/i);
+      const mFlag = bodyAfterCmd.match(/^(?:--)?(img|png|jpg|mp4|video|16:9|9:16|1:1|([1-9]|1[0-9]|20)s)\b\s*/i);
       if (!mFlag) break;
       const tok = mFlag[1].toLowerCase();
       if (tok === 'img' || tok === 'png' || tok === 'jpg') {
@@ -13358,16 +13888,18 @@ async function executeIncomingWhatsappCommand(params: {
         width = 720;
         height = 720;
       } else if (tok.endsWith('s')) {
-        durationSec = Math.max(1, Math.min(10, Number.parseInt(tok, 10) || 4));
+        durationSec = Math.max(1, Math.min(20, Number.parseInt(tok, 10) || 4));
         format = 'mp4';
       }
       bodyAfterCmd = bodyAfterCmd.slice(mFlag[0].length);
     }
 
-    // Support demo preset: ".renderjs demo galaxy"
+    // Support demo preset: ".motionjsx demo", ".renderjsx demo jsx", or ".renderjs demo galaxy"
     const demoMatch = bodyAfterCmd.match(/^demo(?:\s+([a-z0-9_-]+))?$/i);
     if (demoMatch) {
-      const demoKey = (demoMatch[1] || 'galaxy').toLowerCase();
+      const demoKey = (
+        demoMatch[1] || (isMotionCommand ? 'motion' : isJsxCommand ? 'jsx' : 'galaxy')
+      ).toLowerCase();
       const demo = RENDER_JS_DEMOS[demoKey];
       if (!demo) {
         await sendText(
@@ -13380,7 +13912,7 @@ async function executeIncomingWhatsappCommand(params: {
       if (format === 'auto') format = demo.format;
     }
 
-    // Prioritize replied/attached code file (.js/.html/.svg/.txt) over quoted caption text
+    // Prioritize replied/attached code file (.js/.jsx/.tsx/.html/.svg/.txt) over quoted caption text
     const resolvedRender = await resolveTextOrRepliedFile(bodyAfterCmd, 100_000);
     if (resolvedRender.binaryRejected) {
       await sendText(waJid, `❌ ${resolvedRender.binaryRejected}`);
@@ -13388,7 +13920,7 @@ async function executeIncomingWhatsappCommand(params: {
     }
     let codeInput = resolvedRender.text;
 
-    // Strip markdown code fences if user pasted ```js ... ```
+    // Strip markdown code fences if user pasted ```jsx ... ```
     const fenceMatch = codeInput.match(/^```[a-z0-9_-]*[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n)?```$/i);
     if (fenceMatch) {
       codeInput = fenceMatch[1].trim();
@@ -13396,36 +13928,40 @@ async function executeIncomingWhatsappCommand(params: {
 
     if (!codeInput) {
       await sendButtons(waJid, {
-        title: 'BAXDEV RENDER JS, REMOTION & HTML ENGINE',
+        title: isMotionCommand
+          ? 'BAXDEV MOTION JSX -> VIDEO MP4'
+          : 'BAXDEV RENDER JSX, REMOTION, JS & HTML ENGINE',
         body: [
-          'Jalankan & render kode *Remotion (React/TSX) / JavaScript / Canvas 2D / HTML+CSS* menjadi *Gambar PNG* atau *Video MP4*!',
+          'Jalankan & render kode *Motion JSX (`motion/react` / `framer-motion`) / React / Remotion / Canvas 2D / HTML+CSS* menjadi *Video MP4* atau *Gambar PNG*!',
           '',
           '📌 *Cara Pakai:*',
-          '• *.renderjs <kode>* / *.remotion <kode>* — Auto pilih PNG atau MP4',
-          '• *.jsimg <kode>* / *.html2img <html/js>* — Paksa output Gambar PNG',
-          '• *.jsmp4 [5s] <kode>* / *.remotionmp4* — Paksa output Video MP4 (1–10 detik)',
-          '• Reply pesan/file *.js / .jsx / .tsx / .html* dengan *.renderjs* atau *.remotion*',
+          '• *.motionjsx [5s] [9:16|16:9|1:1] <kode>* — Render animasi `motion/react` / `framer-motion` ke *MP4*',
+          '• *.renderjsx [5s] [9:16|16:9|1:1] <kode jsx>* — Render JSX langsung ke *MP4* (1–20 detik)',
+          '• *.jsxmp4 <kode>* / *.tsxmp4 <kode>* / *.reactmp4 <kode>* — Paksa output MP4',
+          '• *.jsx <kode>* / *.jsximg <kode>* — Auto atau paksa output PNG',
+          '• *.renderjs <kode>* / *.remotion <kode>* — Support JS, Canvas & Remotion',
+          '• Reply pesan/file *.jsx / .tsx / .js / .html* dengan *.motionjsx* atau *.renderjsx*',
           '',
-          '🎬 *Support Remotion API:* `AbsoluteFill`, `useCurrentFrame`, `useVideoConfig`, `interpolate`, `interpolateColors`, `spring`, `Easing`, `Sequence`, `Series`, `Loop`, `Freeze`, `Composition`, `Still`, `registerRoot`, `Img`',
+          '🎬 *Support Motion & Remotion API:* `motion.div`, `initial`, `animate`, `transition` (spring, delay, repeat, keyframes), `AnimatePresence`, `AbsoluteFill`, `useCurrentFrame`, `useVideoConfig`, `interpolate`, `spring`, `Sequence`, atau snippet `<div style={{...}}>Halo</div>` langsung!',
           '🎨 *Variabel Canvas siap pakai:* `canvas`, `ctx`, `W`, `H`, serta `function draw(t, frame, ctx)`!',
         ].join('\n'),
         listButton: {
-          title: 'Coba Demo Render JS',
+          title: 'Coba Demo Motion / JSX / JS',
           sections: [
             {
               title: 'PRESET DEMO INTERAKTIF (IMG & MP4)',
               rows: Object.entries(RENDER_JS_DEMOS).map(([key, d]) => ({
                 id: `.renderjs demo ${key}`,
                 title: `${d.label}`,
-                description: `Jalankan demo .renderjs demo ${key} -> output ${d.format.toUpperCase()}`,
+                description: `Jalankan demo ${key} -> output ${d.format.toUpperCase()}`,
               })),
             },
           ],
         },
         buttons: [
+          { id: '.motionjsx demo motion', text: 'Demo Motion MP4' },
+          { id: '.renderjsx demo jsx', text: 'Demo JSX MP4' },
           { id: '.renderjs demo remotion', text: 'Demo Remotion MP4' },
-          { id: '.renderjs demo galaxy', text: 'Demo Galaxy MP4' },
-          { id: '.renderjs demo card', text: 'Demo Card IMG' },
         ],
       });
       return 'failed';
@@ -13434,8 +13970,12 @@ async function executeIncomingWhatsappCommand(params: {
     const waitKey = await sendText(
       waJid,
       format === 'img'
-        ? '🖼️ Sedang merender kode JS/HTML menjadi gambar PNG...'
-        : '⚙️ Sedang mengeksekusi & merender kode JS/HTML (IMG / MP4)...',
+        ? '🖼️ Sedang merender kode JSX/JS/HTML menjadi gambar PNG...'
+        : isMotionCommand
+          ? '🎬 Sedang merender Motion JSX (`motion/react` / `framer-motion`) menjadi video MP4...'
+          : isJsxCommand
+            ? '🎬 Sedang mengompilasi & merender JSX/TSX menjadi video MP4...'
+            : '⚙️ Sedang mengeksekusi & merender kode JS/JSX/HTML (IMG / MP4)...',
     );
 
     try {
@@ -13443,8 +13983,18 @@ async function executeIncomingWhatsappCommand(params: {
       const logsLine = res.consoleLogs.length
         ? `\n💬 Log : _${res.consoleLogs.slice(0, 3).join(' | ').slice(0, 180)}_`
         : '';
+      const headerLabel =
+        res.kind === 'mp4'
+          ? isMotionCommand
+            ? '🎬 *MOTION JSX -> VIDEO MP4*'
+            : isJsxCommand
+              ? '🎬 *RENDER JSX -> VIDEO MP4*'
+              : '🎬 *RENDER JS -> VIDEO MP4*'
+          : isJsxCommand
+            ? '🖼️ *RENDER JSX -> GAMBAR PNG*'
+            : '🖼️ *RENDER JS -> GAMBAR PNG*';
       const caption = [
-        res.kind === 'mp4' ? '🎬 *RENDER JS -> VIDEO MP4*' : '🖼️ *RENDER JS -> GAMBAR PNG*',
+        headerLabel,
         `📐 Resolusi : ${res.width}×${res.height}${res.kind === 'mp4' ? ` · ${res.durationSec}s` : ''}`,
         `⏱️ Proses   : ${(res.elapsedMs / 1000).toFixed(1)}s${logsLine}`,
       ].join('\n');
@@ -13460,10 +14010,10 @@ async function executeIncomingWhatsappCommand(params: {
       } else {
         await sendText(waJid, caption, res.buffer);
       }
-      store.addLog('INFO', 'BOT_RENDERJS', `[${platformLabel}] Rendered ${res.kind} (${res.width}x${res.height}) for +${waPhone} in ${res.elapsedMs}ms`);
+      store.addLog('INFO', 'BOT_RENDERJS', `[${platformLabel}] Rendered ${isMotionCommand ? 'MotionJSX->' : isJsxCommand ? 'JSX->' : ''}${res.kind} (${res.width}x${res.height}) for +${waPhone} in ${res.elapsedMs}ms`);
       return 'success';
     } catch (err) {
-      await sendText(waJid, `❌ Gagal merender JS: ${err instanceof Error ? err.message : 'error eksekusi'}`);
+      await sendText(waJid, `❌ Gagal merender ${isMotionCommand ? 'Motion JSX' : isJsxCommand ? 'JSX' : 'JS'}: ${err instanceof Error ? err.message : 'error eksekusi'}`);
       return 'failed';
     } finally {
       if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
@@ -13658,46 +14208,341 @@ async function executeIncomingWhatsappCommand(params: {
     return 'success';
   }
 
-  if (cmd === '.gachanokos' || cmd === '.nokos' || cmd === '.gachawa') {
-    const countryFilter = restParts.join(' ').trim();
+  const sendNokosAppMenu = async () => {
+    const apps = listNokosApps();
+    const byCat = {
+      chat: apps.filter((a) => a.category === 'chat' || a.category === 'google'),
+      social: apps.filter((a) => a.category === 'social'),
+      market: apps.filter((a) => a.category === 'market' || a.category === 'ewallet'),
+      other: apps.filter((a) => a.category === 'gaming' || a.category === 'other'),
+    };
+    const fmt = (list: typeof apps) =>
+      list.map((a) => `│ ▸ *${a.name}* — \`.nokosapp ${a.aliases[0]}\``);
+
+    await sendButtons(waJid, {
+      title: 'MENU NOKOS APP FRESH (.nokosapp)',
+      subtitle: 'WhatsApp · Google · Facebook · IG · TG · Dll',
+      body: [
+        '┌─❖ *CHAT, GOOGLE & SOSMED*',
+        ...fmt(byCat.chat),
+        ...fmt(byCat.social),
+        '├─────────────────────',
+        '│ *MARKETPLACE & E-WALLET*',
+        ...fmt(byCat.market),
+        '├─────────────────────',
+        '│ *GAMING & LAINNYA*',
+        ...fmt(byCat.other),
+        '├─────────────────────',
+        '│ Tip negara spesifik: `.nokosapp wa indonesia`',
+        '│ Daftar banyak nomor  : `.nokoslist indonesia`',
+        `│ Filter SMS otomatis  : *hanya <= ${NOKOS_MAX_SMS_AGE_MINUTES} menit terakhir*`,
+        '└─────────────────────',
+      ].join('\n'),
+      listButton: {
+        title: 'Pilih Aplikasi Nokos',
+        sections: [
+          {
+            title: 'CHAT, GOOGLE & SOSMED',
+            rows: [...byCat.chat, ...byCat.social].map((a) => ({
+              id: `.nokosapp ${a.aliases[0]}`,
+              title: `${a.name} (.nokosapp ${a.aliases[0]})`,
+              description: a.tip,
+            })),
+          },
+          {
+            title: 'MARKETPLACE, E-WALLET & LAINNYA',
+            rows: [...byCat.market, ...byCat.other].map((a) => ({
+              id: `.nokosapp ${a.aliases[0]}`,
+              title: `${a.name} (.nokosapp ${a.aliases[0]})`,
+              description: a.tip,
+            })),
+          },
+        ],
+      },
+      buttons: [
+        { id: '.nokosapp wa', text: 'WhatsApp' },
+        { id: '.nokosapp google', text: 'Google' },
+        { id: '.nokosapp fb', text: 'Facebook' },
+      ],
+    });
+  };
+
+  const sendNokosGachaCard = async (res: Awaited<ReturnType<typeof gachaLiveNokos>>) => {
+    const {
+      picked,
+      messages,
+      hiddenOldCount,
+      hiddenUndatedCount,
+      totalAvailable,
+      freshCount,
+      countriesScanned,
+      app,
+      alternatives,
+    } = res;
+
+    const freshTag = picked.freshLabel ? ` [${picked.freshLabel}]` : '';
+    const msgStat =
+      typeof picked.totalMessages === 'number' ? ` · ${picked.totalMessages} SMS total` : '';
+    const smsLines =
+      messages.length > 0
+        ? messages.slice(0, 5).map((m, i) => {
+            const otpPart = m.otp ? ` | OTP: *${m.otp}*` : '';
+            const appTag = m.matchedApp ? `[${m.matchedApp}] ` : '';
+            return `│ ${i + 1}. ${appTag}${m.sender} (${m.time})${otpPart}\n│    ${m.text.slice(0, 100)}`;
+          })
+        : [
+            `│ Belum ada SMS masuk dalam *${NOKOS_MAX_SMS_AGE_MINUTES} menit terakhir*.` +
+              (hiddenOldCount + hiddenUndatedCount > 0
+                ? `\n│ (${hiddenOldCount + hiddenUndatedCount} SMS lama disembunyikan)`
+                : ''),
+          ];
+
+    const altLines =
+      alternatives.length > 0
+        ? [
+            '├─────────────────────',
+            `│ Alternatif Fresh Lain (${alternatives.length} dari ${totalAvailable}):`,
+            ...alternatives.slice(0, 5).map((n, i) => {
+              const badge = n.freshLabel ? ` [${n.freshLabel}]` : '';
+              return `│ ${i + 1}. ${n.displayNumber}${badge} (${n.country})`;
+            }),
+          ]
+        : [];
+
+    const fallbackNote =
+      res.requestedCountry && res.requestedCountryMatched === false
+        ? `\n│ Negara "${res.requestedCountry}" kosong, dialihkan ke pool fresh aktif.`
+        : '';
+    const scannedLine =
+      countriesScanned.length > 1
+        ? `\n│ Pool Negara: ${countriesScanned.slice(0, 5).join(', ')}`
+        : '';
+    const listCmd = `.nokoslist ${picked.countrySlug}`;
+
+    const headerTitle = app
+      ? `NOKOS ${app.shortName.toUpperCase()} · ${picked.country.toUpperCase()}`
+      : `NOKOS FRESH ${picked.country.toUpperCase()}`;
+
+    await sendButtons(waJid, {
+      title: headerTitle,
+      body: [
+        `┌─❖ ${app ? `OPTIMAL UNTUK ${app.name.toUpperCase()}` : 'HASIL GACHA NOMOR FRESH LIVE'}`,
+        `│ Nomor     : *${picked.displayNumber}*${freshTag}`,
+        `│ Negara    : *${picked.country}*`,
+        `│ Provider  : ${picked.provider}${msgStat}`,
+        `│ Cek WA    : ${picked.waCheckUrl}`,
+        `│ Pool Aktif: *${totalAvailable} nomor* (${freshCount} fresh)${scannedLine}${fallbackNote}`,
+        ...(app ? [`│ Tip ${app.shortName}: ${app.tip}`] : []),
+        '├─────────────────────',
+        `│ Inbox SMS (<= ${NOKOS_MAX_SMS_AGE_MINUTES} menit lalu saja):`,
+        ...smsLines,
+        ...altLines,
+        '├─────────────────────',
+        `│ List lengkap: \`${listCmd}\` | Menu app: \`.nokosapp\``,
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [
+        { id: '.ceksms', text: 'Cek SMS (5 Mnt)' },
+        { id: app ? `.nokosapp ${app.aliases[0]}` : '.nokosid', text: app ? `Gacha ${app.shortName} Lagi` : 'Nokos Indonesia' },
+        { id: listCmd, text: 'List Banyak Nomor' },
+      ],
+    });
+  };
+
+  if (
+    cmd === '.nokosapp' ||
+    cmd === '.nokosapps' ||
+    cmd === '.appnokos' ||
+    cmd === '.menunokos'
+  ) {
+    if (restParts.length === 0 || /^(list|menu|help)$/i.test(restParts[0])) {
+      await sendNokosAppMenu();
+      return 'success';
+    }
+    const appQuery = restParts[0];
+    const countryQuery = restParts.slice(1).join(' ').trim();
     const waitKey = await sendText(
       waJid,
-      `Memutar gacha nokos aktif${countryFilter ? ` (${countryFilter})` : ''}...`,
+      `Mencari nokos fresh untuk *${appQuery}*${countryQuery ? ` (${countryQuery})` : ''}...`,
     ).catch(() => null);
     try {
-      const res = await gachaLiveNokos(waPhone, countryFilter);
-      const { picked, messages, totalAvailable } = res;
-      const smsLines =
-        messages.length > 0
-          ? messages.slice(0, 3).map((m, i) => {
-              const otpPart = m.otp ? ` [OTP: ${m.otp}]` : '';
-              return `│ ${i + 1}. ${m.sender}${otpPart}: ${m.text.slice(0, 90)}`;
-            })
-          : ['│ (Belum ada SMS terbaru di cache, tekan Cek SMS OTP untuk refresh)'];
+      const res = await gachaNokosForApp(waPhone, appQuery, countryQuery || undefined);
+      await sendNokosGachaCard(res);
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal gacha nokos app: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
 
+  if (cmd === '.nokoslist' || cmd === '.listnokos') {
+    const tokens = restParts.filter(Boolean);
+    let page = 1;
+    if (tokens.length > 0 && /^\d+$/.test(tokens[tokens.length - 1])) {
+      page = Math.max(1, Number(tokens.pop()));
+    }
+    const countryFilter = tokens.join(' ').trim() || 'indonesia';
+    const waitKey = await sendText(
+      waJid,
+      `Memuat daftar banyak nomor fresh (${countryFilter}) halaman ${page}...`,
+    ).catch(() => null);
+    try {
+      const listRes = await listNokosNumbersByCountry(countryFilter, page, 15);
+      const numLines = listRes.numbers.map((n, idx) => {
+        const no = (listRes.page - 1) * listRes.pageSize + idx + 1;
+        const badge = n.freshLabel ? ` [${n.freshLabel}]` : '';
+        const smsInfo = typeof n.totalMessages === 'number' ? ` · ${n.totalMessages} SMS` : '';
+        return `│ ${no}. *${n.displayNumber}*${badge}${smsInfo}`;
+      });
+      const nextPage = listRes.page < listRes.totalPages ? listRes.page + 1 : 1;
       await sendButtons(waJid, {
-        title: 'GACHA NOKOS VIRTUAL (.nokos)',
+        title: `DAFTAR NOKOS ${listRes.countryLabel.toUpperCase()} (HAL ${listRes.page}/${listRes.totalPages})`,
         body: [
-          '┌─❖ HASIL GACHA NOMOR VIRTUAL LIVE',
-          `│ Nomor     : *${picked.displayNumber}*`,
-          `│ Negara    : ${picked.country}`,
-          `│ Provider  : ${picked.provider}`,
-          `│ Cek WA    : ${picked.waCheckUrl}`,
-          `│ Pool Aktif: ${totalAvailable} nomor tersedia`,
+          `┌─❖ TOTAL *${listRes.totalAvailable} NOMOR* (${listRes.freshCount} FRESH)`,
+          ...numLines,
           '├─────────────────────',
-          '│ Inbox SMS Terbaru:',
-          ...smsLines,
-          '├─────────────────────',
-          '│ Info: Nomor virtual publik bersifat bersama (shared inbox),',
-          '│ cocok untuk verifikasi/testing. Gunakan .ceksms untuk cek OTP baru.',
+          `│ Cek SMS (<= 5 mnt): \`.ceksms <nomor>\``,
+          `│ Halaman lain      : \`.nokoslist ${countryFilter} ${nextPage}\``,
+          '│ Ganti negara      : `.nokos list` | App: `.nokosapp`',
           '└─────────────────────',
         ].join('\n'),
         buttons: [
-          { id: '.ceksms', text: 'Cek SMS OTP' },
-          { id: '.gachanokos', text: 'Gacha Nokos Lagi' },
-          { id: '.tempmail', text: 'Buat Temp Mail' },
+          { id: `.nokoslist ${countryFilter} ${nextPage}`, text: nextPage === 1 ? 'Kembali Hal 1' : `Halaman ${nextPage}` },
+          { id: `.nokos ${countryFilter}`, text: 'Gacha Acak Fresh' },
+          { id: '.nokosapp', text: 'Menu Nokos App' },
         ],
       });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memuat daftar nokos: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (
+    cmd === '.gachanokos' ||
+    cmd === '.gachanokosid' ||
+    cmd === '.nokos' ||
+    cmd === '.nokosid' ||
+    cmd === '.gachawa'
+  ) {
+    const rawFilter = restParts.join(' ').trim();
+    const isCountryList = /^(list|negara|countries|help)$/i.test(rawFilter);
+    const isAppMenu = /^apps?$/i.test(rawFilter);
+
+    if (isAppMenu) {
+      await sendNokosAppMenu();
+      return 'success';
+    }
+
+    if (isCountryList) {
+      const countries = listSupportedNokosCountries();
+      const lines = countries.map((c) => `│ ▸ *${c.name}* (${c.dial}) — \`.nokos ${c.code}\` | \`.nokoslist ${c.code}\``);
+      await sendButtons(waJid, {
+        title: 'DAFTAR NEGARA NOKOS (.nokos)',
+        body: [
+          '┌─❖ *NEGARA NOKOS FRESH LIVE TERSEDIA*',
+          ...lines,
+          '├─────────────────────',
+          '│ Ketik *.nokoslist <negara>* untuk banyak nomor sekaligus,',
+          '│ *.nokosid* untuk *Indonesia (+62)*, atau *.nokosapp* untuk WA/Google/FB.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.nokoslist indonesia', text: 'List +62 Fresh' },
+          { id: '.nokosapp', text: 'Menu Nokos App' },
+          { id: '.nokos', text: 'Gacha Fresh' },
+        ],
+      });
+      return 'success';
+    }
+
+    // Shortcut: ".nokos <negara> list [page]"
+    const listSubMatch = rawFilter.match(/^(.+?)\s+list(?:\s+(\d+))?$/i);
+    if (listSubMatch) {
+      const cFilter = listSubMatch[1].trim();
+      const pg = listSubMatch[2] ? Math.max(1, Number(listSubMatch[2])) : 1;
+      const waitKey = await sendText(waJid, `Memuat daftar banyak nomor fresh (${cFilter})...`).catch(() => null);
+      try {
+        const listRes = await listNokosNumbersByCountry(cFilter, pg, 15);
+        const numLines = listRes.numbers.map((n, idx) => {
+          const no = (listRes.page - 1) * listRes.pageSize + idx + 1;
+          const badge = n.freshLabel ? ` [${n.freshLabel}]` : '';
+          return `│ ${no}. *${n.displayNumber}*${badge}`;
+        });
+        const nextPage = listRes.page < listRes.totalPages ? listRes.page + 1 : 1;
+        await sendButtons(waJid, {
+          title: `DAFTAR NOKOS ${listRes.countryLabel.toUpperCase()} (${listRes.page}/${listRes.totalPages})`,
+          body: [
+            `┌─❖ TOTAL *${listRes.totalAvailable} NOMOR* (${listRes.freshCount} FRESH)`,
+            ...numLines,
+            '├─────────────────────',
+            `│ Cek SMS (<= 5 mnt): \`.ceksms <nomor>\``,
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [
+            { id: `.nokoslist ${cFilter} ${nextPage}`, text: nextPage === 1 ? 'Hal 1' : `Halaman ${nextPage}` },
+            { id: `.nokos ${cFilter}`, text: 'Gacha Fresh' },
+            { id: '.nokosapp', text: 'Menu App' },
+          ],
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `Gagal memuat daftar: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Shortcut: ".nokos app <app> [country]" or ".nokos wa/google/fb"
+    if (restParts.length > 0 && /^app$/i.test(restParts[0]) && restParts[1]) {
+      const waitKey = await sendText(waJid, `Mencari nokos fresh untuk *${restParts[1]}*...`).catch(() => null);
+      try {
+        const res = await gachaNokosForApp(waPhone, restParts[1], restParts.slice(2).join(' ') || undefined);
+        await sendNokosGachaCard(res);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `Gagal gacha nokos app: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+    const maybeDirectApp =
+      cmd === '.gachawa'
+        ? resolveNokosApp('whatsapp')
+        : restParts.length >= 1 && !['id', 'indo', 'indonesia'].includes(restParts[0].toLowerCase())
+          ? resolveNokosApp(restParts[0])
+          : null;
+    if (maybeDirectApp) {
+      const cArg = cmd === '.gachawa' ? rawFilter : restParts.slice(1).join(' ');
+      const waitKey = await sendText(waJid, `Mencari nokos fresh untuk *${maybeDirectApp.name}*...`).catch(() => null);
+      try {
+        const res = await gachaNokosForApp(waPhone, maybeDirectApp.key, cArg || undefined);
+        await sendNokosGachaCard(res);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `Gagal gacha nokos: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    const countryFilter =
+      cmd === '.nokosid' || cmd === '.gachanokosid' ? 'indonesia' : rawFilter;
+    const waitKey = await sendText(
+      waJid,
+      `Memutar gacha nokos fresh${countryFilter ? ` (${countryFilter})` : ' (Indonesia & dunia)'}...`,
+    ).catch(() => null);
+    try {
+      const res = await gachaLiveNokos(waPhone, countryFilter);
+      await sendNokosGachaCard(res);
       return 'success';
     } catch (err) {
       await sendText(waJid, `Gagal gacha nokos: ${err instanceof Error ? err.message : 'error'}`);
@@ -13710,6 +14555,7 @@ async function executeIncomingWhatsappCommand(params: {
   if (cmd === '.ceksms' || cmd === '.ceknokos') {
     const rawNum = restParts.join('').replace(/\D/g, '');
     const saved = getLastNokosForUser(waPhone);
+    const lastApp = getLastNokosAppForUser(waPhone);
     const targetNumber = rawNum || saved?.number || '';
 
     if (!targetNumber) {
@@ -13717,43 +14563,63 @@ async function executeIncomingWhatsappCommand(params: {
         title: 'CEK INBOX SMS NOKOS (.ceksms)',
         body: [
           '┌─❖ BELUM ADA NOKOS AKTIF',
-          '│ Putar .gachanokos terlebih dahulu atau ketik:',
-          '│ ▸ .ceksms <nomor> (contoh: .ceksms 13322015482)',
+          '│ Putar .nokosid / .nokosapp / .gachanokos terlebih dahulu atau ketik:',
+          '│ ▸ .ceksms <nomor> (contoh: .ceksms 6287744913415)',
+          `│ Catatan: Hanya SMS *<= ${NOKOS_MAX_SMS_AGE_MINUTES} menit terakhir* yang ditampilkan.`,
           '└─────────────────────',
         ].join('\n'),
         buttons: [
-          { id: '.gachanokos', text: 'Gacha Nokos WA' },
-          { id: '.menu', text: 'Menu Utama' },
+          { id: '.nokosid', text: 'Nokos Indonesia' },
+          { id: '.nokosapp', text: 'Menu Nokos App' },
+          { id: '.gachanokos', text: 'Gacha Fresh' },
         ],
       });
       return 'failed';
     }
 
-    const waitKey = await sendText(waJid, `Mengambil inbox SMS +${targetNumber}...`).catch(() => null);
+    const waitKey = await sendText(
+      waJid,
+      `Mengambil SMS <= ${NOKOS_MAX_SMS_AGE_MINUTES} menit terakhir untuk +${targetNumber}...`,
+    ).catch(() => null);
     try {
-      const messages = await fetchNokosInboxMessages({
-        number: targetNumber,
-        provider: !rawNum && saved ? saved.provider : undefined,
-      });
+      const matchesSaved = !rawNum || (saved && saved.number === rawNum);
+      const inbox = await fetchNokosInboxFiltered(
+        {
+          number: targetNumber,
+          provider: matchesSaved && saved ? saved.provider : undefined,
+          inboxUrl: matchesSaved && saved ? saved.inboxUrl : undefined,
+        },
+        NOKOS_MAX_SMS_AGE_MINUTES,
+      );
+      const hiddenTotal = inbox.hiddenOldCount + inbox.hiddenUndatedCount;
       const lines =
-        messages.length > 0
-          ? messages.slice(0, 6).map((m, idx) => {
+        inbox.messages.length > 0
+          ? inbox.messages.slice(0, 8).map((m, idx) => {
               const otpBadge = m.otp ? ` | OTP: *${m.otp}*` : '';
-              return `│ ${idx + 1}. [${m.sender}] (${m.time})${otpBadge}\n│    ${m.text.slice(0, 140)}`;
+              const appTag = m.matchedApp ? `[${m.matchedApp}] ` : '';
+              return `│ ${idx + 1}. ${appTag}[${m.sender}] (${m.time})${otpBadge}\n│    ${m.text.slice(0, 140)}`;
             })
-          : ['│ Belum ada SMS masuk yang terbaca saat ini. Coba refresh 10-15 detik lagi.'];
+          : [
+              `│ Belum ada SMS masuk dalam *${NOKOS_MAX_SMS_AGE_MINUTES} menit terakhir*.`,
+              hiddenTotal > 0
+                ? `│ (${hiddenTotal} SMS lama disembunyikan agar OTP tetap fresh)`
+                : '│ Kirim OTP sekarang lalu tekan Refresh SMS dalam 10–15 detik.',
+            ];
 
       await sendButtons(waJid, {
-        title: `INBOX SMS +${targetNumber}`,
+        title: `INBOX <= ${NOKOS_MAX_SMS_AGE_MINUTES} MNT · +${targetNumber}`,
         body: [
-          `┌─❖ INBOX LIVE +${targetNumber}`,
+          `┌─❖ INBOX FRESH +${targetNumber}${lastApp && matchesSaved ? ` (${lastApp.shortName})` : ''}`,
           ...lines,
+          ...(inbox.messages.length > 0 && hiddenTotal > 0
+            ? [`│ (${hiddenTotal} SMS lama > ${NOKOS_MAX_SMS_AGE_MINUTES} mnt disembunyikan)`]
+            : []),
           '└─────────────────────',
         ].join('\n'),
         buttons: [
           { id: '.ceksms', text: 'Refresh SMS' },
-          { id: '.gachanokos', text: 'Gacha Nomor Baru' },
-          { id: '.menu', text: 'Menu Utama' },
+          { id: '.nokosapp', text: 'Menu Nokos App' },
+          { id: '.gachanokos', text: 'Ganti Nomor Fresh' },
         ],
       });
       return 'success';
@@ -13912,6 +14778,825 @@ async function executeIncomingWhatsappCommand(params: {
         ],
       });
       return 'success';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (
+    cmd === '.tourl' ||
+    cmd === '.tolink' ||
+    cmd === '.img2link' ||
+    cmd === '.vid2link' ||
+    cmd === '.imglink' ||
+    cmd === '.vidlink' ||
+    cmd === '.linkmedia' ||
+    cmd === '.qrlink' ||
+    cmd === '.link2qr'
+  ) {
+    const wantsQr = cmd === '.qrlink' || cmd === '.link2qr';
+    let targetBuf: Buffer | null = null;
+    let hintKind = 'media';
+
+    if (getImageBuffer) {
+      targetBuf = await getImageBuffer();
+      if (targetBuf) hintKind = 'image';
+    }
+    if (!targetBuf && getVideoBuffer) {
+      targetBuf = await getVideoBuffer();
+      if (targetBuf) hintKind = 'video';
+    }
+    if (!targetBuf && getAudioBuffer) {
+      targetBuf = await getAudioBuffer();
+      if (targetBuf) hintKind = 'audio';
+    }
+    if (!targetBuf && getStickerBuffer) {
+      targetBuf = await getStickerBuffer();
+      if (targetBuf) hintKind = 'sticker';
+    }
+    if (!targetBuf && getShareMedia) {
+      const shared = await getShareMedia();
+      if (shared) {
+        targetBuf = shared.buffer;
+        hintKind = shared.kind;
+      }
+    }
+
+    if (!targetBuf) {
+      await sendButtons(waJid, {
+        title: wantsQr ? 'MEDIA KE LINK + QR (.qrlink)' : 'IMG / VIDEO TO LINK (.tourl)',
+        body: [
+          '┌─❖ CARA PAKAI',
+          `│ Reply foto, video, audio, stiker, atau dokumen lalu ketik *${cmd}*`,
+          '│ atau kirim media langsung dengan caption *' + cmd + '*.',
+          '│ Batas ukuran file: maksimal *25 MB*.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.blurbg', text: 'Blur BG Foto' },
+          { id: '.vid2gif', text: 'Video ke GIF' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(waJid, `Mengupload ${hintKind} ke link publik...`).catch(() => null);
+    try {
+      const customName = restParts.join('_').trim() || undefined;
+      const uploaded = await uploadMediaToPublicLink(targetBuf, { hintKind, filename: customName });
+      const bodyLines = [
+        '┌─❖ *MEDIA BERHASIL DIUPLOAD*',
+        `│ Jenis    : ${uploaded.kindLabel}`,
+        `│ Ukuran   : ${uploaded.sizeLabel}`,
+        `│ MIME     : ${uploaded.mime}`,
+        `│ Server   : ${uploaded.host}`,
+        `│ Masa     : ${uploaded.expiryNote}`,
+        '├─────────────────────',
+        `│ Link     : ${uploaded.url}`,
+        ...(uploaded.directUrl !== uploaded.url ? [`│ Direct   : ${uploaded.directUrl}`] : []),
+        '└─────────────────────',
+      ];
+
+      if (wantsQr && sendImage) {
+        const qrBuf = await generateQrPngBuffer(uploaded.directUrl);
+        await sendImage(waJid, qrBuf, bodyLines.join('\n'));
+      } else {
+        await sendButtons(waJid, {
+          title: 'MEDIA TO LINK (.tourl)',
+          body: bodyLines.join('\n'),
+          buttons: [
+            { id: `.qr ${uploaded.directUrl}`, text: 'Buat QR Code' },
+            { id: `.short ${uploaded.directUrl}`, text: 'Perpendek Link' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal upload media ke link: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.blurbg' || cmd === '.storybg') {
+    const imgBuf = getImageBuffer ? await getImageBuffer() : null;
+    if (!imgBuf) {
+      await sendText(
+        waJid,
+        'Reply foto atau kirim foto dengan caption *.blurbg* `[9:16|1:1|4:5|16:9]`.',
+      );
+      return 'failed';
+    }
+    const aspect = parseBlurAspect(restParts[0]);
+    const waitKey = await sendText(waJid, `Membuat foto blur background (${aspect})...`).catch(() => null);
+    try {
+      const rendered = await renderBlurBackgroundImage(imgBuf, aspect);
+      if (sendImage) {
+        await sendImage(
+          waJid,
+          rendered.buffer,
+          `Foto Blur Background (${rendered.aspect} · ${rendered.width}x${rendered.height})\nWatermark: BAXDEV`,
+        );
+      } else {
+        const fallbackUp = await uploadMediaToPublicLink(rendered.buffer, { hintKind: 'image', filename: 'blurbg' });
+        await sendText(waJid, `Foto Blur Background (${rendered.aspect}): ${fallbackUp.url}`);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal memproses foto blurbg: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.vid2gif') {
+    const vidBuf = getVideoBuffer ? await getVideoBuffer() : null;
+    if (!vidBuf) {
+      await sendText(waJid, 'Reply video pendek atau kirim video dengan caption *.vid2gif* (maks 12 detik).');
+      return 'failed';
+    }
+    const waitKey = await sendText(waJid, 'Mengubah video menjadi animasi looping (GIF/MP4)...').catch(() => null);
+    try {
+      const gifMp4 = await convertVideoToLoopGifMp4(vidBuf, 12);
+      if (sendVideo) {
+        await sendVideo(
+          waJid,
+          gifMp4,
+          'Video berhasil diubah ke animasi looping tanpa suara (.vid2gif).',
+        );
+      } else {
+        const fallbackUp = await uploadMediaToPublicLink(gifMp4, { hintKind: 'video', filename: 'vid2gif' });
+        await sendText(waJid, `Animasi looping (.vid2gif): ${fallbackUp.url}`);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengubah video ke GIF: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (
+    cmd === '.lacak' ||
+    cmd === '.lacakno' ||
+    cmd === '.lacaknomor' ||
+    cmd === '.cekno' ||
+    cmd === '.ceknomor' ||
+    cmd === '.phonelookup'
+  ) {
+    const query = restParts.join(' ').trim();
+    if (!query) {
+      await sendButtons(waJid, {
+        title: 'LACAK METADATA NOMOR (.lacak)',
+        body: [
+          '┌─❖ *PENGGUNAAN*',
+          '│ ▸ `.lacak 081234567890` — Metadata nomor telepon Indonesia',
+          '│ ▸ `.lacak +14155550199` — Metadata nomor internasional',
+          '│ ▸ `.lacak 8.8.8.8` — Lacak geolokasi IP / domain',
+          '│ ▸ `.lacak https://...` — Lacak redirect link asli',
+          '├─────────────────────',
+          '│ Menampilkan: format E.164, validitas, negara, jenis nomor,',
+          '│ operator prefix, kode area (PSTN), zona waktu & link publik.',
+          '│ *Catatan:* Lokasi GPS real-time & akun pribadi tidak dapat dilacak.',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.nokosid', text: 'Nokos Indonesia' },
+          { id: '.tourl', text: 'Img/Vid to Link' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'failed';
+    }
+
+    // Smart delegation: URL -> redirect trace
+    if (cmd === '.lacak' && /^https?:\/\//i.test(query)) {
+      const waitKey = await sendText(waJid, 'Melacak tujuan asli URL...').catch(() => null);
+      try {
+        const traced = await traceShortLink(query);
+        const hopLines = traced.hops.map((h, i) => `│ ${i + 1}. [${h.status}] ${h.url}`);
+        await sendButtons(waJid, {
+          title: 'LACAK URL (.lacak)',
+          body: [
+            '┌─❖ HASIL PELACAKAN LINK',
+            `│ Tujuan Akhir: ${traced.finalUrl}`,
+            ...(traced.title ? [`│ Judul Situs : ${traced.title}`] : []),
+            ...hopLines,
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [{ id: '.menu', text: 'Menu Utama' }],
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `Gagal melacak URL: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Smart delegation: IPv4 address -> IP geo lookup
+    if (cmd === '.lacak' && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(query)) {
+      const waitKey = await sendText(waJid, `Melacak metadata IP ${query}...`).catch(() => null);
+      try {
+        const geo = await lookupIpGeo(query);
+        await sendButtons(waJid, {
+          title: `LACAK IP ${geo.ip}`,
+          body: [
+            '┌─❖ *GEOLOKASI & ISP*',
+            `│ IP     : *${geo.ip}*`,
+            `│ Negara : ${geo.country}`,
+            `│ Kota   : ${geo.city}`,
+            `│ Region : ${geo.region}`,
+            `│ ISP    : ${geo.isp}`,
+            `│ Org    : ${geo.org}`,
+            `│ ASN    : ${geo.asn}`,
+            `│ Zona   : ${geo.timezone}`,
+            ...(geo.lat !== undefined && geo.lon !== undefined ? [`│ Koord. : ${geo.lat}, ${geo.lon}`] : []),
+            '└─────────────────────',
+          ].join('\n'),
+          buttons: [{ id: '.menu', text: 'Menu Utama' }],
+        });
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `Gagal melacak IP: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    try {
+      const info = lookupPhoneMetadata(query);
+      await sendButtons(waJid, {
+        title: `METADATA ${info.e164}`,
+        body: formatPhoneLookupBody(info),
+        buttons: [
+          { id: `.ceksms ${info.digits}`, text: 'Cek SMS (Nokos)' },
+          { id: `.qr ${info.quickLinks.whatsapp}`, text: 'QR WhatsApp' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal membaca metadata nomor: ${err instanceof Error ? err.message : 'format tidak valid'}`);
+      return 'failed';
+    }
+  }
+
+  if (cmd === '.gitclone' || cmd === '.clone' || cmd === '.ghclone' || cmd === '.githubdl') {
+    const repoArg = restParts[0]?.trim() || '';
+    const branchArg = restParts[1]?.trim() || undefined;
+    if (!repoArg) {
+      await sendButtons(waJid, {
+        title: 'GIT CLONE GITHUB (.gitclone)',
+        body: [
+          '┌─❖ *CARA PAKAI*',
+          '│ ▸ `.gitclone https://github.com/owner/repo`',
+          '│ ▸ `.gitclone owner/repo`',
+          '│ ▸ `.gitclone owner/repo main` (branch spesifik)',
+          '│ Hasil berupa file *.zip* + metadata repo lengkap.',
+          '│ Jika repo berisi `index.html`, langsung bisa di-deploy ke *.public*!',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.public', text: 'Info Hosting .public' },
+          { id: '.mysite', text: 'Web Saya' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'failed';
+    }
+
+    const waitKey = await sendText(waJid, `Meng-clone repository GitHub \`${repoArg}\`...`).catch(() => null);
+    try {
+      const cloned = await cloneGitHubRepoToZip(waPhone, repoArg, branchArg);
+      const sizeLabel = cloned.zipSizeBytes > 0
+        ? `${(cloned.zipSizeBytes / (1024 * 1024)).toFixed(2)} MB`
+        : `~${(cloned.repoSizeKb / 1024).toFixed(2)} MB`;
+
+      const infoBody = [
+        '┌─❖ *GITHUB CLONE BERHASIL*',
+        `│ Repo     : *${cloned.fullName}*`,
+        `│ Branch   : ${cloned.branch}`,
+        `│ Bahasa   : ${cloned.language}`,
+        `│ Bintang  : ${cloned.stars.toLocaleString('id-ID')} | Fork: ${cloned.forks.toLocaleString('id-ID')}`,
+        `│ Update   : ${cloned.pushedAt}`,
+        `│ Ukuran   : ${sizeLabel}`,
+        `│ Static   : ${cloned.hasIndexHtml ? 'Ya (ada index.html, siap .public!)' : 'Tidak / Backend'}`,
+        `│ Deskripsi: ${cloned.description.slice(0, 140)}`,
+        `│ Link     : ${cloned.htmlUrl}`,
+        '└─────────────────────',
+      ].join('\n');
+
+      if (cloned.tooLarge || !cloned.zipBuffer) {
+        await sendButtons(waJid, {
+          title: `REPO ${cloned.fullName}`,
+          body: [
+            infoBody,
+            '',
+            'Ukuran repo terlalu besar untuk dikirim via chat (batas 35 MB).',
+            `Unduh langsung ZIP: ${cloned.downloadUrl}`,
+          ].join('\n'),
+          buttons: [
+            { id: `.github ${cloned.fullName}`, text: 'Info Repo' },
+            { id: '.menu', text: 'Menu Utama' },
+          ],
+        });
+        return 'success';
+      }
+
+      await sendDocument(waJid, cloned.zipBuffer, cloned.zipFileName, 'application/zip', infoBody);
+      await sendButtons(waJid, {
+        title: `AKSI CEPAT · ${cloned.repo}`,
+        body: cloned.hasIndexHtml
+          ? 'Repo ini memiliki *index.html*. Tekan tombol di bawah untuk langsung hosting gratis di *.public*!'
+          : 'File ZIP sudah dikirim. Ingin cek info repo atau hosting file HTML/ZIP lain?',
+        buttons: [
+          { id: `.public gitlast`, text: 'Deploy ke .public' },
+          { id: `.github ${cloned.fullName}`, text: 'Info GitHub' },
+          { id: '.mysite', text: 'Web Hosted Saya' },
+        ],
+      });
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal gitclone: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.gitfile' || cmd === '.ghfile' || cmd === '.ghraw') {
+    const firstArg = restParts[0]?.trim() || '';
+    const secondArg = restParts[1]?.trim() || undefined;
+    const thirdArg = restParts[2]?.trim() || undefined;
+    if (!firstArg) {
+      await sendText(
+        waJid,
+        [
+          'Format `.gitfile`:',
+          '▸ `.gitfile owner/repo path/file.ext [branch]`',
+          '▸ `.gitfile https://github.com/owner/repo/blob/main/index.html`',
+        ].join('\n'),
+      );
+      return 'failed';
+    }
+    const waitKey = await sendText(waJid, 'Mengambil file raw dari GitHub...').catch(() => null);
+    try {
+      const file = await fetchGitHubRawFile(firstArg, secondArg, thirdArg);
+      const caption = [
+        `📄 *${file.owner}/${file.repo}* (${file.branch})`,
+        `Path: \`${file.filePath}\` · ${(file.sizeBytes / 1024).toFixed(1)} KB`,
+        `Raw: ${file.rawUrl}`,
+      ].join('\n');
+      await sendDocument(waJid, file.buffer, file.fileName, file.isText ? 'text/plain' : 'application/octet-stream', caption);
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengambil file GitHub: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
+    } finally {
+      if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+    }
+  }
+
+  if (cmd === '.mysite' || cmd === '.mysites' || cmd === '.listsites') {
+    const sites = listSitesForOwner(waPhone);
+    if (sites.length === 0) {
+      await sendButtons(waJid, {
+        title: 'WEB HOSTING SAYA (.mysite)',
+        body: [
+          '┌─❖ BELUM ADA WEB AKTIF',
+          '│ Reply file *.html* atau *.zip* dengan perintah *.public [nama-web]*',
+          '│ untuk mendapatkan domain tes gratis secara instan!',
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: '.public', text: 'Cara Pakai .public' },
+          { id: '.gitclone', text: 'Git Clone' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    }
+    const lines = sites.slice(0, 12).map((s, i) => {
+      const kb = (s.site.totalBytes / 1024).toFixed(1);
+      const exp = new Date(s.site.expiresAt).toLocaleDateString('id-ID');
+      const views = s.site.views ?? 0;
+      return `│ ${i + 1}. *${s.site.slug}* (${s.site.fileCount} file · ${kb} KB · ${views} view · exp ${exp})\n│    ${s.url}`;
+    });
+    await sendButtons(waJid, {
+      title: `WEB HOSTED SAYA (${sites.length})`,
+      body: [
+        '┌─❖ *DAFTAR DOMAIN TES AKTIF*',
+        ...lines,
+        '├─────────────────────',
+        '│ Hapus site: `.delsite <slug>`',
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [
+        { id: `.delsite ${sites[0].site.slug}`, text: 'Hapus Terbaru' },
+        { id: `.qr ${sites[0].url}`, text: 'QR Web Terbaru' },
+        { id: '.menu', text: 'Menu Utama' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (cmd === '.delsite') {
+    const slug = restParts.join(' ').trim();
+    if (!slug) {
+      await sendText(waJid, 'Format: `.delsite <slug>` — Cek slug dengan `.mysite`.');
+      return 'failed';
+    }
+    const res = deleteSiteForOwner(waPhone, slug, isOwner || isAdmin);
+    if (!res.deleted) {
+      await sendText(waJid, `Gagal menghapus site: ${res.reason || 'tidak ditemukan'}`);
+      return 'failed';
+    }
+    await sendButtons(waJid, {
+      title: 'SITE DIHAPUS (.delsite)',
+      body: `Site *${slug}* berhasil dihapus dari hosting.`,
+      buttons: [
+        { id: '.mysite', text: 'Web Hosted Saya' },
+        { id: '.menu', text: 'Menu Utama' },
+      ],
+    });
+    return 'success';
+  }
+
+  if (
+    cmd === '.public' ||
+    cmd === '.host' ||
+    cmd === '.hosting' ||
+    cmd === '.deploy' ||
+    cmd === '.pubhtml' ||
+    cmd === '.webhost' ||
+    cmd === '.updatesite'
+  ) {
+    const arg0 = (restParts[0] || '').trim().toLowerCase();
+    const isUpdateCmd = cmd === '.updatesite' || arg0 === 'update' || arg0 === 'replace';
+    const updateSlug =
+      cmd === '.updatesite'
+        ? restParts[0]?.trim() || ''
+        : arg0 === 'update' || arg0 === 'replace'
+          ? restParts[1]?.trim() || ''
+          : '';
+    if (isUpdateCmd && !updateSlug) {
+      await sendText(waJid, 'Format update: reply file `.html`/`.zip` lalu ketik `.updatesite <slug>`. Cek slug di `.mysite`.');
+      return 'failed';
+    }
+
+    // Subcommand: .public list
+    if (!isUpdateCmd && (arg0 === 'list' || arg0 === 'ls' || arg0 === 'mysite')) {
+      const sites = listSitesForOwner(waPhone);
+      if (sites.length === 0) {
+        await sendText(waJid, 'Belum ada web aktif. Reply file `.html`/`.zip` lalu ketik `.public [nama-web]`.');
+        return 'success';
+      }
+      const lines = sites.slice(0, 12).map((s, i) => `│ ${i + 1}. *${s.site.slug}* (${s.site.views ?? 0} view)\n│    ${s.url}`);
+      await sendButtons(waJid, {
+        title: `DAFTAR WEB (.public list)`,
+        body: ['┌─❖ *WEB AKTIF MILIKMU*', ...lines, '└─────────────────────'].join('\n'),
+        buttons: [
+          { id: `.delsite ${sites[0].site.slug}`, text: 'Hapus Terbaru' },
+          { id: '.menu', text: 'Menu Utama' },
+        ],
+      });
+      return 'success';
+    }
+
+    // Subcommand: .public del <slug>
+    if (!isUpdateCmd && (arg0 === 'del' || arg0 === 'delete' || arg0 === 'rm' || arg0 === 'hapus')) {
+      const targetSlug = restParts.slice(1).join(' ').trim();
+      if (!targetSlug) {
+        await sendText(waJid, 'Format: `.public del <slug>`');
+        return 'failed';
+      }
+      const delRes = deleteSiteForOwner(waPhone, targetSlug, isOwner || isAdmin);
+      await sendText(
+        waJid,
+        delRes.deleted
+          ? `Site *${targetSlug}* berhasil dihapus.`
+          : `Gagal menghapus site: ${delRes.reason || 'tidak ditemukan'}`,
+      );
+      return delRes.deleted ? 'success' : 'failed';
+    }
+
+    const sendDeploySuccess = async (deployed: Awaited<ReturnType<typeof deployHtmlSite>>) => {
+      const expDate = new Date(deployed.site.expiresAt).toLocaleDateString('id-ID', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+      const sizeKb = (deployed.site.totalBytes / 1024).toFixed(1);
+      const previewNotice = deployed.isPreviewDomain
+        ? [
+            '├─────────────────────',
+            '│ ⚠️ *Catatan:* Server sedang di domain preview privat (`ais-dev-`).',
+            '│ Set env `PUBLIC_SITE_URL` ke domain publik/deploy agar terbuka',
+            '│ langsung tanpa login dari HP mana pun.',
+          ]
+        : [];
+      await sendButtons(waJid, {
+        title: isUpdateCmd ? `WEB DIPERBARUI · ${deployed.site.slug}` : `WEB LIVE · ${deployed.site.slug}`,
+        body: [
+          `┌─❖ *${isUpdateCmd ? 'UPDATE SITE BERHASIL' : 'HOSTING BERHASIL (DOMAIN GRATIS TES)'}*`,
+          `│ Judul   : *${deployed.site.title.slice(0, 60)}*`,
+          `│ Slug    : \`${deployed.site.slug}\``,
+          `│ Sumber  : ${deployed.site.sourceType.toUpperCase()} (${deployed.site.fileCount} file · ${sizeKb} KB)`,
+          `│ View    : ${deployed.site.views ?? 0} kunjungan`,
+          `│ Aktif   : hingga *${expDate}* (7 hari)`,
+          '├─────────────────────',
+          `│ URL Web : *${deployed.url}*`,
+          `│ Short   : ${deployed.shortUrl}`,
+          ...previewNotice,
+          '├─────────────────────',
+          `│ Update  : \`.updatesite ${deployed.site.slug}\` | Hapus: \`.delsite ${deployed.site.slug}\``,
+          '└─────────────────────',
+        ].join('\n'),
+        buttons: [
+          { id: `.qr ${deployed.url}`, text: 'QR Code Web' },
+          { id: `.ss ${deployed.url}`, text: 'Screenshot Web' },
+          { id: '.mysite', text: 'List Web Saya' },
+        ],
+      });
+    };
+
+    // Subcommand: .public gitlast [slug]
+    if (!isUpdateCmd && arg0 === 'gitlast') {
+      const last = getLastClonedRepoForUser(waPhone);
+      if (!last || !last.zipBuffer) {
+        await sendText(waJid, 'Belum ada repo hasil `.gitclone` yang tersimpan. Jalankan `.gitclone <url>` dulu.');
+        return 'failed';
+      }
+      const slugHint = restParts.slice(1).join('-').trim() || last.repo;
+      const waitKey = await sendText(waJid, `Deploying repo *${last.fullName}* ke hosting...`).catch(() => null);
+      try {
+        const deployed = await deployZipSite({
+          ownerId: waPhone,
+          zipBuffer: last.zipBuffer,
+          slugHint,
+          fileName: last.zipFileName,
+          sourceType: 'github',
+          sourceLabel: last.fullName,
+        });
+        await sendDeploySuccess(deployed);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `Gagal deploy repo: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Subcommand: .public https://github.com/owner/repo [slug]
+    if (!isUpdateCmd && restParts[0] && /(?:^https?:\/\/(?:www\.)?github\.com\/|^github\.com\/)/i.test(restParts[0])) {
+      const repoUrl = restParts[0];
+      const slugHint = restParts.slice(1).join('-').trim() || undefined;
+      const waitKey = await sendText(waJid, `Mengambil & men-deploy repo GitHub \`${repoUrl}\`...`).catch(() => null);
+      try {
+        const cloned = await cloneGitHubRepoToZip(waPhone, repoUrl);
+        if (!cloned.zipBuffer || cloned.tooLarge) {
+          throw new Error('Repo terlalu besar untuk di-host otomatis (maksimal 15 MB ZIP).');
+        }
+        const deployed = await deployZipSite({
+          ownerId: waPhone,
+          zipBuffer: cloned.zipBuffer,
+          slugHint: slugHint || cloned.repo,
+          fileName: cloned.zipFileName,
+          sourceType: 'github',
+          sourceLabel: cloned.fullName,
+        });
+        await sendDeploySuccess(deployed);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `Gagal deploy GitHub ke .public: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    // Primary flow: reply/attach .html or .zip document
+    const slugHint = isUpdateCmd ? undefined : restParts.join('-').trim() || undefined;
+    const shared = getShareMedia ? await getShareMedia() : null;
+    if (shared && shared.buffer && shared.buffer.length > 0) {
+      const fname = (shared.fileName || '').toLowerCase();
+      const mime = (shared.mimetype || '').toLowerCase();
+      const isZip =
+        fname.endsWith('.zip') ||
+        mime.includes('zip') ||
+        (shared.buffer.length >= 4 &&
+          shared.buffer[0] === 0x50 &&
+          shared.buffer[1] === 0x4b &&
+          (shared.buffer[2] === 0x03 || shared.buffer[2] === 0x05));
+      const isHtml =
+        fname.endsWith('.html') ||
+        fname.endsWith('.htm') ||
+        mime.includes('html') ||
+        (!isZip && /<!doctype|<html\b|<body\b|<head\b/i.test(shared.buffer.subarray(0, 1024).toString('utf8')));
+
+      if (isZip || isHtml) {
+        const waitKey = await sendText(
+          waJid,
+          `${isUpdateCmd ? 'Memperbarui' : 'Meng-upload & men-deploy'} ${isZip ? 'ZIP website' : 'file HTML'} ke hosting...`,
+        ).catch(() => null);
+        try {
+          const deployed = isZip
+            ? await deployZipSite({
+                ownerId: waPhone,
+                zipBuffer: shared.buffer,
+                slugHint: slugHint || shared.fileName,
+                updateSlug: updateSlug || undefined,
+                isAdmin: isOwner || isAdmin,
+                fileName: shared.fileName,
+                sourceType: 'zip',
+                sourceLabel: shared.fileName,
+              })
+            : await deployHtmlSite({
+                ownerId: waPhone,
+                html: shared.buffer.toString('utf8'),
+                slugHint: slugHint || shared.fileName,
+                updateSlug: updateSlug || undefined,
+                isAdmin: isOwner || isAdmin,
+                fileName: shared.fileName,
+                sourceLabel: shared.fileName,
+              });
+          await sendDeploySuccess(deployed);
+          return 'success';
+        } catch (err) {
+          await sendText(waJid, `Gagal deploy ke .public: ${err instanceof Error ? err.message : 'error'}`);
+          return 'failed';
+        } finally {
+          if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+        }
+      }
+    }
+
+    // Fallback: raw HTML pasted directly in args or replied message text
+    const rawHtmlCandidate = (quotedText || (isUpdateCmd ? '' : restParts.join(' ')) || '').trim();
+    if (/<!doctype|<html\b|<body\b|<div\b|<style\b|<script\b|<h1\b/i.test(rawHtmlCandidate)) {
+      const waitKey = await sendText(waJid, 'Men-deploy kode HTML ke hosting...').catch(() => null);
+      try {
+        const deployed = await deployHtmlSite({
+          ownerId: waPhone,
+          html: rawHtmlCandidate,
+          slugHint: quotedText ? slugHint : undefined,
+          updateSlug: updateSlug || undefined,
+          isAdmin: isOwner || isAdmin,
+          fileName: 'index.html',
+          sourceLabel: 'HTML Paste',
+        });
+        await sendDeploySuccess(deployed);
+        return 'success';
+      } catch (err) {
+        await sendText(waJid, `Gagal deploy HTML: ${err instanceof Error ? err.message : 'error'}`);
+        return 'failed';
+      } finally {
+        if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
+      }
+    }
+
+    const baseUrl = getPublicSiteBaseUrl();
+    await sendButtons(waJid, {
+      title: 'HOSTING & DOMAIN GRATIS (.public)',
+      body: [
+        '┌─❖ *CARA PAKAI*',
+        '│ 1. Reply file *.html* atau *.zip* → ketik `.public [nama-web]`',
+        '│ 2. Reply teks/kode HTML → ketik `.public [nama-web]`',
+        '│ 3. Deploy repo GitHub → `.public https://github.com/user/repo`',
+        '│ 4. Deploy hasil clone terakhir → `.public gitlast`',
+        '│ 5. Kelola web: `.mysite` | `.delsite <slug>`',
+        '├─────────────────────',
+        `│ Format URL : ${baseUrl}/site/<nama-web>/`,
+        '│ Batas      : HTML 5 MB · ZIP 15 MB (ekstrak 25 MB, 250 file)',
+        '│ Masa aktif : 7 hari (otomatis bersih setelah expired)',
+        '└─────────────────────',
+      ].join('\n'),
+      buttons: [
+        { id: '.mysite', text: 'Web Hosted Saya' },
+        { id: '.gitclone', text: 'Git Clone Repo' },
+        { id: '.menu', text: 'Menu Utama' },
+      ],
+    });
+    return 'failed';
+  }
+
+  if (cmd === '.dracin' || cmd === '.cdrama' || cmd === '.dramachina') {
+    const query = restParts.join(' ').trim();
+    const qLower = query.toLowerCase();
+
+    const sendDracinCard = async (caption: string, posterUrl: string | null | undefined) => {
+      if (posterUrl && sendImage) {
+        const posterBuf = await downloadDracinPoster(posterUrl);
+        if (posterBuf) {
+          await sendImage(waJid, posterBuf, caption);
+          return;
+        }
+      }
+      await sendText(waJid, caption);
+    };
+
+    const waitKey = await sendText(
+      waJid,
+      query ? `Mencari Drama China *${query}*...` : 'Mengambil daftar Drama China populer...',
+    ).catch(() => null);
+
+    try {
+      // .dracin (empty) | .dracin top | .dracin populer | .dracin trending
+      if (!query || /^(top|populer|popular|trending|hot)$/i.test(qLower)) {
+        const { items, seasonLabel } = await fetchDracinSeasonal('popular', 10);
+        if (items.length === 0) {
+          await sendText(waJid, 'Belum ada data Drama China saat ini. Coba lagi sebentar.');
+          return 'failed';
+        }
+        rememberDracinList(waPhone, items);
+        const caption = formatDracinListCaption(
+          `DRAMA CHINA POPULER (${seasonLabel})`,
+          `Menampilkan ${items.length} judul terpopuler pilihan musim ini`,
+          items,
+        );
+        await sendDracinCard(caption, items[0]?.posterUrl);
+        return 'success';
+      }
+
+      // .dracin baru | .dracin terbaru | .dracin rilis | .dracin new
+      if (/^(baru|terbaru|rilis|new|latest|update)$/i.test(qLower)) {
+        const { items, seasonLabel } = await fetchDracinSeasonal('new', 10);
+        if (items.length === 0) {
+          await sendText(waJid, 'Belum ada data rilis terbaru Drama China.');
+          return 'failed';
+        }
+        rememberDracinList(waPhone, items);
+        const caption = formatDracinListCaption(
+          `DRAMA CHINA TERBARU (${seasonLabel})`,
+          `Menampilkan ${items.length} rilis terbaru musim ini`,
+          items,
+        );
+        await sendDracinCard(caption, items[0]?.posterUrl);
+        return 'success';
+      }
+
+      // .dracin detail <slug|tvmaze:id>
+      if (qLower.startsWith('detail ')) {
+        const slug = query.slice('detail '.length).trim();
+        const detail = await fetchDracinDetail(slug);
+        await sendDracinCard(formatDracinDetailCaption(detail), detail.posterUrl);
+        return 'success';
+      }
+
+      // .dracin <angka> → open item from user's last .dracin list
+      if (/^\d{1,2}$/.test(qLower)) {
+        const idx = Number(qLower) - 1;
+        const lastItems = getLastDracinList(waPhone);
+        const picked = lastItems[idx];
+        if (!picked) {
+          await sendText(
+            waJid,
+            lastItems.length === 0
+              ? 'Belum ada daftar `.dracin` tersimpan. Ketik `.dracin` dulu atau `.dracin <judul>`.'
+              : `Nomor tidak valid. Pilih antara 1 sampai ${lastItems.length}.`,
+          );
+          return 'failed';
+        }
+        const detail = await fetchDracinDetail(picked.slug);
+        await sendDracinCard(formatDracinDetailCaption(detail), detail.posterUrl || picked.posterUrl);
+        return 'success';
+      }
+
+      // .dracin <judul> → search + auto-open top match with other candidates listed
+      const matches = await searchDracin(query, 8);
+      if (matches.length === 0) {
+        await sendText(waJid, `Drama China dengan judul *${query}* tidak ditemukan. Coba kata kunci lain.`);
+        return 'failed';
+      }
+      rememberDracinList(waPhone, matches);
+      const top = matches[0];
+      try {
+        const detail = await fetchDracinDetail(top.slug);
+        await sendDracinCard(
+          formatDracinDetailCaption(detail, matches.slice(1, 5)),
+          detail.posterUrl || top.posterUrl,
+        );
+      } catch {
+        const caption = formatDracinListCaption(
+          `HASIL CARI DRACIN: ${query.toUpperCase()}`,
+          `Ditemukan ${matches.length} hasil cocok`,
+          matches,
+        );
+        await sendDracinCard(caption, top.posterUrl);
+      }
+      return 'success';
+    } catch (err) {
+      await sendText(waJid, `Gagal mengambil data Drama China: ${err instanceof Error ? err.message : 'error'}`);
+      return 'failed';
     } finally {
       if (waitKey?.id) void deleteMessage?.(waitKey).catch(() => false);
     }

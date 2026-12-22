@@ -2052,6 +2052,25 @@ class WhatsappBotManager {
                 this.rememberBotMessageId(sent?.key?.id);
                 return toWaKeyLike(sent?.key);
               },
+              sendStickerPack: async (jid, payload, opts) => {
+                const activeQuoted = resolveQuotedArg(jid, opts);
+                const sent = await sock.sendMessage(
+                  jid,
+                  {
+                    stickerPack: {
+                      name: payload.name,
+                      publisher: payload.publisher,
+                      ...(payload.description ? { description: payload.description } : {}),
+                      cover: payload.coverPng,
+                      stickers: payload.stickers,
+                      ...(payload.packId ? { packId: payload.packId } : {}),
+                    },
+                  },
+                  activeQuoted ? { quoted: activeQuoted } : undefined,
+                );
+                this.rememberBotMessageId(sent?.key?.id);
+                return toWaKeyLike(sent?.key);
+              },
               sendAudioSticker: async (jid, payload, opts) => {
                 const uploadOpts = {
                   upload: sock.waUploadToServer,

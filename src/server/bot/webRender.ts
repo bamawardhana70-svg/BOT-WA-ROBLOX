@@ -6,7 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { chromium, type Browser, type BrowserContext } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import sharp from 'sharp';
 import { resolveFfmpegPath } from '../audio/ffmpeg.js';
 import {
@@ -29,6 +29,38 @@ const MAX_CONCURRENT_JOBS = 2;
 const jobWaiters: Array<() => void> = [];
 
 export type InstallableBrowserTarget = 'chromium-headless-shell' | 'chromium' | 'firefox';
+
+async function injectBaxdevWatermark(page: Page): Promise<void> {
+  await page
+    .evaluate(() => {
+      if (document.getElementById('__baxdev_wm')) return;
+      const el = document.createElement('div');
+      el.id = '__baxdev_wm';
+      el.textContent = 'BAXDEV';
+      Object.assign(el.style, {
+        position: 'fixed',
+        right: '14px',
+        bottom: '12px',
+        zIndex: '2147483647',
+        fontFamily: 'system-ui, -apple-system, sans-serif',
+        fontSize: '11px',
+        fontWeight: '700',
+        lineHeight: '1',
+        letterSpacing: '0.2em',
+        color: 'rgba(255, 255, 255, 0.62)',
+        background: 'rgba(9, 9, 11, 0.36)',
+        border: '1px solid rgba(255, 255, 255, 0.14)',
+        borderRadius: '6px',
+        padding: '4px 8px',
+        textShadow: '0 1px 4px rgba(0, 0, 0, 0.65)',
+        backdropFilter: 'blur(4px)',
+        pointerEvents: 'none',
+        userSelect: 'none',
+      });
+      (document.body || document.documentElement).appendChild(el);
+    })
+    .catch(() => {});
+}
 
 export async function acquireRenderSlot(): Promise<void> {
   if (activeRenderJobs < MAX_CONCURRENT_JOBS) {
@@ -638,6 +670,7 @@ export async function captureWebsiteMedia(
         return Math.max(0, Math.min(8000, (doc?.scrollHeight || body?.scrollHeight || 0) - window.innerHeight));
       });
 
+      await injectBaxdevWatermark(page);
       for (let i = 0; i < totalFrames; i += 1) {
         if (totalScrollable > 20) {
           const progress = i / Math.max(1, totalFrames - 1);
@@ -667,6 +700,7 @@ export async function captureWebsiteMedia(
       };
     }
 
+    await injectBaxdevWatermark(page);
     const rawShot = await page.screenshot({
       type: 'png',
       fullPage: mode === 'full',
@@ -871,6 +905,158 @@ export const RemotionDemo = () => {
   );
 };`,
   },
+  jsx: {
+    label: 'JSX Animated Card (MP4)',
+    format: 'mp4',
+    code: `import { useCurrentFrame, useVideoConfig, interpolate, spring } from 'remotion';
+
+export default function BaxDevJsxCard() {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const enter = spring({ frame, fps, config: { damping: 12, stiffness: 110 } });
+  const glow = 0.45 + 0.35 * Math.sin(frame / 6);
+  const progress = interpolate(frame, [0, 95], [0, 100], { extrapolateRight: 'clamp' });
+
+  return (
+    <div style={{
+      width: '100vw',
+      height: '100vh',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      background: 'radial-gradient(circle at 20% 20%, #0f2e12 0%, #050705 70%)',
+      fontFamily: 'system-ui, sans-serif',
+      color: '#ffffff',
+    }}>
+      <div style={{
+        width: 560,
+        padding: '44px 48px',
+        borderRadius: 28,
+        background: 'rgba(12, 18, 12, 0.88)',
+        border: '1px solid rgba(140, 254, 0, 0.45)',
+        boxShadow: \`0 24px 90px rgba(140, 254, 0, \${(glow * 0.35).toFixed(2)})\`,
+        transform: \`scale(\${(0.84 + enter * 0.16).toFixed(3)}) translateY(\${((1 - enter) * 32).toFixed(1)}px)\`,
+        opacity: Math.min(1, enter * 1.3),
+      }}>
+        <div style={{ fontSize: 14, letterSpacing: 4, color: '#8cfe00', fontWeight: 800 }}>
+          BAXDEV · JSX TO MP4
+        </div>
+        <div style={{ fontSize: 48, fontWeight: 900, margin: '14px 0 8px', lineHeight: 1.05 }}>
+          Render JSX Jadi Video
+        </div>
+        <div style={{ fontSize: 18, color: '#a3b3a3', marginBottom: 28 }}>
+          Frame #{frame} · {fps} FPS · React + Remotion
+        </div>
+        <div style={{ height: 10, borderRadius: 99, background: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
+          <div style={{
+            height: '100%',
+            width: \`\${progress.toFixed(1)}%\`,
+            background: 'linear-gradient(90deg, #8cfe00, #22c55e)',
+            borderRadius: 99,
+          }} />
+        </div>
+      </div>
+    </div>
+  );
+}`,
+  },
+  motion: {
+    label: 'Motion JSX Kinetic Card (MP4)',
+    format: 'mp4',
+    code: `import React from 'react';
+import { motion } from 'motion/react';
+
+export default function MotionShowcase() {
+  const tags = ['Framer Motion', 'JSX -> MP4', '24 FPS Deterministic'];
+  return (
+    <div style={{
+      width: '100%',
+      height: '100%',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      background: 'radial-gradient(circle at 20% 20%, #1a2e05, #09090b 65%)',
+      fontFamily: 'system-ui, -apple-system, sans-serif',
+      color: '#fff',
+      overflow: 'hidden',
+      position: 'relative',
+    }}>
+      <motion.div
+        initial={{ scale: 0.7, opacity: 0.25, rotate: 0 }}
+        animate={{ scale: [0.85, 1.15, 0.85], opacity: [0.25, 0.55, 0.25], rotate: [0, 180] }}
+        transition={{ duration: 4, repeat: Infinity, ease: 'easeInOut' }}
+        style={{
+          position: 'absolute',
+          width: 420,
+          height: 420,
+          borderRadius: '50%',
+          background: 'radial-gradient(circle, rgba(140,254,0,0.35), transparent 70%)',
+        }}
+      />
+      <motion.div
+        initial={{ opacity: 0, y: 48, scale: 0.88 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ type: 'spring', duration: 0.9, stiffness: 130, damping: 14 }}
+        style={{
+          position: 'relative',
+          width: 560,
+          padding: 40,
+          borderRadius: 28,
+          background: 'rgba(12, 16, 12, 0.86)',
+          border: '1px solid rgba(140, 254, 0, 0.45)',
+          boxShadow: '0 24px 80px rgba(0, 0, 0, 0.6)',
+        }}
+      >
+        <motion.div
+          initial={{ opacity: 0, x: -24 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.6, delay: 0.15 }}
+          style={{ fontSize: 13, letterSpacing: 4, color: '#8cfe00', fontWeight: 800 }}
+        >
+          BAXDEV · MOTION JSX
+        </motion.div>
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.65, delay: 0.25 }}
+          style={{ fontSize: 50, fontWeight: 900, lineHeight: 1.05, margin: '14px 0 10px' }}
+        >
+          Kinetic React Motion
+        </motion.div>
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: 0.6, delay: 0.4 }}
+          style={{ fontSize: 18, color: '#a1a1aa', marginBottom: 24 }}
+        >
+          Animasi halus berbasis spring & keyframes langsung jadi MP4.
+        </motion.div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {tags.map((label, idx) => (
+            <motion.span
+              key={label}
+              initial={{ opacity: 0, y: 16, scale: 0.9 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              transition={{ duration: 0.45, delay: 0.5 + idx * 0.15 }}
+              style={{
+                padding: '8px 14px',
+                borderRadius: 12,
+                background: 'rgba(140, 254, 0, 0.12)',
+                border: '1px solid rgba(140, 254, 0, 0.35)',
+                color: '#d9f99d',
+                fontSize: 13,
+                fontWeight: 700,
+              }}
+            >
+              {label}
+            </motion.span>
+          ))}
+        </div>
+      </motion.div>
+    </div>
+  );
+}`,
+  },
 };
 
 function looksAnimatedCode(code: string): boolean {
@@ -880,7 +1066,7 @@ function looksAnimatedCode(code: string): boolean {
       !/<Composition\b/.test(code) &&
       !/\buseCurrentFrame\b/.test(code);
     if (hasStillOnly) return false;
-    if (/\b(?:useCurrentFrame|interpolate|spring|Sequence|Series|Loop|Composition|registerRoot)\b/.test(code)) {
+    if (/\b(?:useCurrentFrame|interpolate|spring|Sequence|Series|Loop|Composition|registerRoot|motion\/react|framer-motion|AnimatePresence)\b|<motion\.[a-zA-Z0-9]+/.test(code)) {
       return true;
     }
   }
@@ -910,6 +1096,9 @@ const IMPORTMAP_BUILTIN_MODULES = new Set([
   'react-dom',
   'react-dom/client',
   'remotion',
+  'motion',
+  'motion/react',
+  'framer-motion',
 ]);
 
 function looksLikeEsModuleCode(code: string): boolean {
@@ -1081,8 +1270,18 @@ ${upgraded}
 
   let preparedCode = rawCode;
   if (useModule) {
+    // Auto-wrap bare JSX snippet (e.g. <div style={{...}}>Halo</div>) into a default component
+    let sourceForTranspile = rawCode;
+    const trimmedRaw = rawCode.trim();
+    if (
+      isTsOrJsx &&
+      trimmedRaw.startsWith('<') &&
+      !/\b(?:export|import|registerRoot|function)\b/.test(trimmedRaw)
+    ) {
+      sourceForTranspile = `import React from 'react';\nexport default function BaxDevJsxScene() {\n  return (\n    <>\n${rawCode}\n    </>\n  );\n}`;
+    }
     // Check Node-only modules BEFORE esbuild so users get our friendly Indonesian message
-    const prechecked = isTsOrJsx ? await transpileTsxToEsm(rawCode) : rawCode;
+    const prechecked = isTsOrJsx ? await transpileTsxToEsm(sourceForTranspile) : sourceForTranspile;
     preparedCode = validateAndRewriteModuleImports(prechecked, isRemotionOrReact);
   }
 
@@ -1277,7 +1476,7 @@ export async function renderJsToMedia(
 
   let width = Math.max(320, Math.min(1280, options.width || 720));
   let height = Math.max(320, Math.min(1280, options.height || 720));
-  const durationSec = Math.max(1, Math.min(10, options.durationSec || 4));
+  const durationSec = Math.max(1, Math.min(20, options.durationSec || 4));
   const requestedFormat = options.format || 'auto';
   let targetKind: 'img' | 'mp4' =
     requestedFormat === 'auto' ? (looksAnimatedCode(code) ? 'mp4' : 'img') : requestedFormat;
@@ -1366,6 +1565,7 @@ export async function renderJsToMedia(
         }
       });
       await page.waitForTimeout(200);
+      await injectBaxdevWatermark(page);
       const pngBuffer = await page.screenshot({ type: 'png', animations: 'allow' });
       return {
         kind: 'img',
@@ -1386,7 +1586,7 @@ export async function renderJsToMedia(
         : 24;
     const totalFrames =
       remotionMeta?.durationInFrames && !options.durationSec
-        ? Math.max(12, Math.min(240, Math.round(remotionMeta.durationInFrames)))
+        ? Math.max(12, Math.min(480, Math.round(remotionMeta.durationInFrames)))
         : durationSec * fps;
     const actualDurationSec = Number((totalFrames / fps).toFixed(1));
     const framePaths: string[] = [];
@@ -1394,6 +1594,7 @@ export async function renderJsToMedia(
       () => Boolean((window as unknown as { __baxdevManualStep?: boolean }).__baxdevManualStep),
     );
 
+    await injectBaxdevWatermark(page);
     for (let i = 0; i < totalFrames; i += 1) {
       if (usesManualDraw) {
         const tSec = i / fps;
@@ -1527,6 +1728,7 @@ export async function renderCodeCardImage(rawCode: string, title = 'baxdev-snipp
         height: Math.min(2000, Math.ceil(box.height + 96)),
       });
     }
+    await injectBaxdevWatermark(page);
     return await page.screenshot({ type: 'png' });
   } finally {
     if (context) await context.close().catch(() => {});
@@ -1939,6 +2141,7 @@ ${trimmed}
       const fps = 15;
       const totalFrames = durationSec * fps;
       const framePaths: string[] = [];
+      await injectBaxdevWatermark(page);
       for (let i = 0; i < totalFrames; i += 1) {
         const frameFile = safeResolveInDir(workDir, `frame_${String(i + 1).padStart(4, '0')}.jpg`);
         const frameBuf = await page.screenshot({ type: 'jpeg', quality: 88, animations: 'allow' });
@@ -1961,6 +2164,7 @@ ${trimmed}
       };
     }
 
+    await injectBaxdevWatermark(page);
     const rawShot = await page.screenshot({
       type: 'png',
       fullPage: mode === 'full',
